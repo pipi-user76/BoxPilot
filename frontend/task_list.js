@@ -93,7 +93,7 @@ const state = {
   total: 0,
   items: [],
   selected: new Set(),
-  detailTab: "overview",
+  detailTab: "steps",
 };
 
 let selectedTaskId = initialParams.get("task");
@@ -209,6 +209,10 @@ function targetLabel(task) {
   const params = task.params || {};
   const summary = task.result?.summary || {};
   if (task.task_type === "WEB_DIGEST") {
+    const label = String(summary.label || "").trim();
+    if (label && !HOSTLIKE.test(label) && !/未找到|找不到|404|not found|page not found|访问失败/i.test(label)) {
+      return label.slice(0, 24);
+    }
     const title = cleanTitle(summary.title);
     return title && !HOSTLIKE.test(title) ? title : "网页资料整理";
   }
@@ -466,7 +470,6 @@ function renderResultSummary(task) {
   if (summary.kind === "failure") outcome = "failed";
 
   const section = element("section", "detail-section");
-  section.append(element("h3", "", "任务结论"));
   const panel = element("div", "result-summary");
   panel.dataset.outcome = outcome;
   panel.append(
@@ -500,7 +503,7 @@ function renderResultSummary(task) {
       readability: "Readability 去噪",
     };
     grid.append(
-      resultGridItem("页面标题", summary.title || "未获取"),
+      resultGridItem("页面标题", summary.label || summary.title || "未获取"),
       resultGridItem("正文提取", extractionLabels[summary.extraction] || "Readability 去噪"),
       resultGridItem("正文词数", `${summary.words ?? 0} 词`),
       resultGridItem("预计阅读", `${summary.reading_time_minutes ?? 1} 分钟`),
@@ -517,6 +520,12 @@ function renderResultSummary(task) {
     }
     if (summary.field_count) {
       grid.append(resultGridItem("自定义字段", `${summary.field_count} 个 / ${summary.field_rows ?? 0} 行`));
+    }
+    if (summary.degraded) {
+      panel.append(element("p", "detail-note", "模型导读暂不可用，以下为正文统计与整理产物。"));
+    }
+    if (summary.conclusion) {
+      panel.append(element("p", "result-conclusion", summary.conclusion));
     }
   } else if (summary.kind === "web_compare") {
     grid.append(
@@ -1603,7 +1612,7 @@ function stepSection(task) {
 function renderDetail(task) {
   currentTask = task;
   document.body.classList.remove("inspection-open");
-  const tab = state.detailTab || "overview";
+  const tab = state.detailTab === "artifacts" ? "artifacts" : "steps";
   elements.detail.replaceChildren();
   const close = element("button", "icon-button detail-close", "×");
   close.type = "button";
@@ -1654,7 +1663,6 @@ function renderDetail(task) {
 
   const tabs = element("div", "detail-tabs");
   const tabDefs = [
-    ["overview", "任务结论"],
     ["steps", `执行步骤 ${task.steps.length}`],
     ["artifacts", `任务产物 ${task.artifacts.length}`],
   ];
@@ -1683,6 +1691,40 @@ function renderDetail(task) {
     document.body.classList.add("csv-open", "detail-open");
     content.append(heading, meta, detailActions, renderCsvWorkspace(task));
     elements.detail.append(content);
+    loadTaskChat(task.id);
+    return;
+  }
+
+  if (task.task_type === "WEB_DIGEST") {
+    content.append(heading, meta, detailActions);
+    const pane = element("div", "detail-pane compare-pane");
+    if (task.error_code) {
+      const failure = failureCard(task);
+      if (failure) {
+        failure.classList.add("digest-failure");
+        pane.append(failure);
+      }
+    }
+    let artifactMenu = null;
+    if (task.artifacts.length) {
+      const menu = document.createElement("details");
+      menu.className = "artifact-menu";
+      const summary = document.createElement("summary");
+      summary.textContent = `任务产物（${task.artifacts.length}）`;
+      const popup = element("div", "artifact-popup");
+      popup.append(artifactSection(task));
+      menu.append(summary, popup);
+      artifactMenu = menu;
+    }
+    if (artifactMenu) pane.append(artifactMenu);
+    pane.append(chatSection(task, {
+      title: "就这个网页继续提问",
+      placeholder: "例如：这篇内容主要讲了什么？",
+    }));
+    content.append(pane);
+    elements.detail.append(content);
+    document.body.classList.remove("compare-open", "csv-open", "inspection-open");
+    document.body.classList.add("digest-open");
     loadTaskChat(task.id);
     return;
   }
@@ -1737,30 +1779,7 @@ function renderDetail(task) {
   content.append(heading, meta, detailActions, tabs);
 
   const pane = element("div", "detail-pane");
-  if (tab === "overview") {
-    if (task.status === "RUNNING") {
-      const startedAt = task.started_at ? new Date(task.started_at).getTime() : Date.now();
-      const seconds = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
-      const text = seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
-      pane.append(element("p", "running-note", `已运行 ${text}；步骤长时间无响应会自动超时结束。`));
-    }
-    const resultSummary = renderResultSummary(task);
-    if (resultSummary) pane.append(resultSummary);
-    if (task.error_message) {
-      const isFailureSummary = task.result?.summary?.kind === "failure";
-      const error = element("section", "detail-section");
-      if (!isFailureSummary) {
-        error.append(element("h3", "", "错误信息"), element("p", "error-text", task.error_message));
-        if (task.error_code) error.append(element("small", "error-code", `错误码：${task.error_code}`));
-      }
-      const failedStep = task.steps?.find((step) => step.error_message && step.output);
-      if (failedStep) error.append(technicalDetails(failedStep.output));
-      if (error.childElementCount) pane.append(error);
-    }
-    if (!resultSummary && !task.error_message && task.status !== "RUNNING") {
-      pane.append(element("p", "detail-note", "任务没有额外结论，切换到执行步骤查看过程。"));
-    }
-  } else if (tab === "steps") {
+  if (tab === "steps") {
     const steps = element("ol", "step-list");
     task.steps.forEach((step) => steps.append(renderStep(step)));
     pane.append(steps);
@@ -1785,7 +1804,7 @@ function renderDetail(task) {
 }
 
 async function selectTask(taskId) {
-  if (taskId !== selectedTaskId) state.detailTab = "overview";
+  if (taskId !== selectedTaskId) state.detailTab = "steps";
   selectedTaskId = taskId;
   document.body.classList.add("detail-open");
   document.querySelectorAll(".task-row").forEach((row) => {

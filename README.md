@@ -2,7 +2,7 @@
 
 BoxPilot 是基于 AIO Sandbox 的轻量任务执行工作台，支持网页资料整理、多网页对比、CSV 数据分析、代码仓库体检和网页检查与验收。系统按固定步骤执行任务，保存执行记录、报告、截图与原始证据，并支持围绕任务结果向 AI 提问、将资料归档到知识库。
 
-适用于重复检查、批量处理、协作查看结果及保留证据的场景。任务执行与 AI 解读分开：检查结论由规则和观测数据生成，AI 用于解释结果与辅助分析。
+适用于重复检查、批量处理、协作查看结果及保留证据的场景。任务执行与 AI 解读分开：检查结论由规则和观测数据生成，AI 用于解释结果、生成网页导读与辅助分析。
 
 ## 当前进度
 
@@ -11,7 +11,7 @@ BoxPilot 是基于 AIO Sandbox 的轻量任务执行工作台，支持网页资�
 | 模块 | 当前实现 |
 |---|---|
 | 全部任务 | 状态筛选、服务端搜索与分页、批次筛选、标签、取消、重试、批量删除及产物打包下载 |
-| 网页资料整理 `WEB_DIGEST` | 提取去噪正文与列表条目、保留截图；支持预设或自定义阅读目标、字段采集、批量提交及任务问答 |
+| 网页资料整理 `WEB_DIGEST` | 提取去噪正文与列表条目、保留截图；支持 LLM 导读与首条摘要、预设或自定义阅读目标、字段采集、批量提交及任务问答 |
 | 多网页对比 `WEB_COMPARE` | 从网页资料整理入口创建，对 2–10 个地址按维度分析，报告标注来源，保留各来源正文、截图与结构化条目 |
 | CSV 数据分析 `CSV_ANALYSIS` | 上传 1–5 个 CSV，生成表画像、完整度、重复行、列角色、推荐视图与中文报告；支持多数据集切换、多种图表、放大与 SVG/PNG 下载、AI 解读及追问 |
 | 代码仓库体检 `REPO_CHECK` | 对允许的仓库主机执行克隆、环境准备和预设测试命令，保存报告及失败日志；支持离线演示 `demo://python` |
@@ -78,7 +78,7 @@ AI 对话不会重新访问网页、执行网页操作或修改检查结论。�
 
 | 任务 | 主要产物及内容 |
 |---|---|
-| 网页资料整理 | `article.md` 正文、`screenshot.png` 截图、`web-digest.json` 统计与元数据；列表页可增加 `items.json` / `items.csv`，按需增加 `reading.md` 目标精读、`fields.json` / `fields.csv` 字段采集 |
+| 网页资料整理 | `article.md` 正文、`digest.md` 导读、`screenshot.png` 截图、`web-digest.json` 统计与元数据；列表页可增加 `items.json` / `items.csv`，按需增加 `reading.md` 目标精读、`fields.json` / `fields.csv` 字段采集 |
 | 多网页对比 | `compare.md` / `compare.json` 对比分析；各来源 `source-N.md`、`source-N.png`、`source-N.items.json` |
 | CSV 数据分析 | `summary.json` 保存行列数、完整度、画像、列角色、可用视图及图表数据；`report.md` 保存中文分析报告；多文件结果包含 `datasets[]` |
 | 代码仓库体检 | `check-report.md`、`check-report.json`、`test.log`；按情况保留 `clone.log`、`install.log`、`clone-failure.json` 等证据 |
@@ -151,6 +151,8 @@ uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
 
 对话、目标精读、语义对比和知识库问答依赖有效的外部模型配置。网页基础检查、报告和下载不依赖 LLM；AI 配置缺失或不可用时，提问会明确提示错误。
 
+网页资料整理在模型导读失败时，会从正文前 1–2 句提取简短摘要，仍保留正文、截图和统计产物；不会把“正文信息”等占位文本当作摘要。模型不可用时任务可以成功，但结果会标记降级，提问会提示导读不可用。
+
 | 配置 | 用途 |
 |---|---|
 | `LLM_BASE_URL` | 服务商提供的 OpenAI 兼容 API 地址 |
@@ -189,25 +191,57 @@ TRUST_PROXY_DNS=false
 
 ### 已有服务器更新
 
-在实际代码目录执行，以下路径和服务名对应仓库的 systemd 示例：
+当前协作服务器使用手动 tar 包更新，不依赖服务器上的 Git 仓库。升级前必须备份数据库和代码，不要删除 `/var/lib/boxpilot`，也不要执行任何数据库初始化。
+
+本地打包（Windows PowerShell，在项目根目录执行）：
+
+```powershell
+$stamp = "20261129-1610"
+$tar = "$env:TEMP\boxpilot-$stamp.tar.gz"
+
+tar --exclude=.venv --exclude=.git --exclude=runtime --exclude=data `
+    --exclude=.env --exclude=__pycache__ --exclude="*.pyc" `
+    -czf $tar .
+
+scp -i .\runtime\deploy_key $tar "admin@服务器地址:/tmp/boxpilot-$stamp.tar.gz"
+```
+
+服务器解压与重启（`STAMP` 改成实际上传文件名中的时间戳）：
 
 ```bash
+STAMP=20261129-1610
+TAR=/tmp/boxpilot-$STAMP.tar.gz
+
+sudo mkdir -p /var/lib/boxpilot/backups
+sudo cp /var/lib/boxpilot/data/boxpilot.db \
+  /var/lib/boxpilot/backups/boxpilot-$STAMP.db
+sudo tar -czf /var/lib/boxpilot/backups/code-$STAMP.tar.gz -C /opt/boxpilot .
+sudo systemctl stop boxpilot
+
+# 保留已有数据库路径；缺失时只追加，不覆盖现有值
+sudo grep -q '^DATABASE_PATH=' /etc/boxpilot.env || \
+  echo 'DATABASE_PATH=/var/lib/boxpilot/data/boxpilot.db' | sudo tee -a /etc/boxpilot.env
+
 cd /opt/boxpilot
-git status --short
-git pull --ff-only origin main
-uv sync --locked
-sudo systemctl restart boxpilot
+sudo rm -rf backend frontend deploy docs tests scripts
+sudo tar -xzf "$TAR" -C /opt/boxpilot
+sudo chown -R boxpilot:boxpilot /opt/boxpilot
+sudo -u boxpilot bash -lc 'cd /opt/boxpilot && uv sync'
+
+sudo systemctl daemon-reload
+sudo systemctl start boxpilot
+sleep 2
 curl -fsS http://127.0.0.1:8000/health
 ```
 
-拉取前确认工作区没有未处理改动；Git 操作和依赖安装使用代码目录的所属账号。首次升级到新版网页检查或重建沙箱时，还要为实际运行的容器执行检查器安装步骤。
+`.env` 不随代码包传输，服务器继续使用 `/etc/boxpilot.env`。首次升级到新版网页检查或重建沙箱时，还要为实际运行的容器执行检查器安装步骤；部署失败时用 `sudo journalctl -u boxpilot -n 80 --no-pager` 查看日志。
 
 ### 前端资源与刷新稳定性
 
 前端 JS/CSS 引用带内容哈希版本；后端 `/ui/` 响应设置 `Cache-Control: no-store`，并提供 `X-BoxPilot-UI-Version`。服务器需完整部署同一提交并重启后端，不能只上传部分 JS 或 CSS。
 
 - nginx 的 `/ui/` 应指向当前版本后端；自行托管静态文件时，必须同步同版本完整资源，保证 HTML 和 `version.json` 不被旧缓存覆盖。
-- 后续修改前端资源时，先运行 `python scripts/version_frontend.py`，将生成的 HTML 引用和 `frontend/version.json` 与源码一起提交。本次仅更新 README，无需重新生成资源版本。
+- 修改前端资源后，先运行 `python scripts/version_frontend.py`，将生成的 HTML 引用和 `frontend/version.json` 与源码一起提交。
 - 部署后在**持有目标版本代码**的本机或服务器运行：
 
 ```powershell
@@ -322,5 +356,6 @@ data/ artifacts/ logs/   运行数据、产物和日志，部署时使用独立�
 - 沙箱网络出口可能导致仓库克隆、解释器或依赖安装失败；报告会保留原因，仓库体检应仅用于可信仓库及预设命令。
 - URL 检查限制内网目标与危险地址，文件与下载校验路径和产物登记；生产仍需沙箱隔离及网络访问控制，具体见安全文档。
 - 出现“对话模型暂时不可用 / 未配置”时，核对实际运行进程的模型地址、密钥、主模型、备用模型和知识库模型配置，重启后再试；提交代码不会同步私人密钥。
+- 网页资料整理的单页导读优先使用 LLM；模型不可用时回退正文前 1–2 句，结果仍成功但会标记降级。教程页等非商品列表页如果没有足够的 `price/stock/rating` 条目，会回退正文提取，不再把侧栏重复链接当成商品表格；旧任务结果不会因代码更新自动回填，需要新建任务或重试后查看。
 - 刷新后界面不一致时，先运行前端资源校验，再检查视口、浏览器缩放、保存的布局偏好及旧缓存。前端资源生成步骤应与部署一起执行。
 - 应用日志默认写入 `logs/boxpilot.jsonl`（5 MB × 3 轮转）；生产示例使用 `/var/lib/boxpilot/logs/boxpilot.jsonl`，也可用 `journalctl -u boxpilot -f` 查看服务日志。

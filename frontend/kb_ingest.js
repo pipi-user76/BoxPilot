@@ -133,7 +133,7 @@
       button.disabled = false;
       button.textContent = "添加到知识库";
       button.classList.remove("is-ingested");
-      button.title = "把任务结论、报告和产物存入知识库";
+      button.title = "把任务报告、对话记录和产物存入知识库";
     }
   };
 

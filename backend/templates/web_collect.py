@@ -116,6 +116,27 @@ def _count_words(markdown: str) -> int:
     return len(_CJK.findall(plain)) + len(_WORD.findall(plain))
 
 
+def _brief_text(markdown: str, limit: int = 180) -> str:
+    """从正文抽取前两句话，作为模型导读失败时的可读摘要。"""
+    plain = re.sub(r"```.*?```", " ", markdown, flags=re.S)
+    plain = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", plain)
+    plain = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", plain)
+    plain = re.sub(r"^\s{0,3}#{1,6}\s*", "", plain, flags=re.M)
+    plain = re.sub(r"[*_`>#]", "", plain)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    if not plain:
+        return ""
+    sentences = [part.strip() for part in re.split(r"(?<=[。！？.!?])\s*", plain) if part.strip()]
+    picked = ""
+    for sentence in sentences:
+        if picked and len(picked) + len(sentence) > limit:
+            break
+        picked += sentence
+        if len(picked) >= limit:
+            break
+    return picked[:limit].strip()
+
+
 GOAL_PRESETS = {
     "notes": "整理成学习笔记：提炼概念、关键结论和可执行要点，按主题分节。",
     "steps": "整理成步骤教程：按操作顺序列出前置条件、每一步做什么、如何验证。",
@@ -139,6 +160,12 @@ READING_SYSTEM = """你是严谨的阅读助手。只依据给定正文完成用
 FIELDS_SYSTEM = """你是结构化抽取器。按用户给出的字段，从正文中抽取数据。
 只输出 JSON：{"rows":[{"字段名":"值"}]}。找不到的字段填 "无数据"，不要编造。
 一页有多条记录时输出多行；只有一条时输出一行。"""
+
+DIGEST_SYSTEM = """你是网页内容导读助手。只依据给定正文介绍这个页面，不要做多来源对比，不要补充正文没有的信息。
+第一行必须是：标题：<不超过 18 个字的页面主题>
+第二行空行，然后用 2 到 4 句话介绍：这个页面主要讲什么、核心内容或结论是什么、适合谁阅读。
+全文控制在 120 到 260 字，不要使用 Markdown 标题，不要分点，不要写“本文”“该网页”等空泛开头。
+如果正文不足以判断，直接说明“正文信息不足”，不要猜测。"""
 
 
 class WebDigestTemplate:
@@ -181,7 +208,15 @@ class WebDigestTemplate:
         """先尝试结构化抽取；列表页产出条目表，普通页面退回正文整理。"""
         items, selector = self._extract_items()
         if items:
-            return self._write_structured(context, items, selector)
+            # 通用 li 组也会命中教程页的侧栏/标题链接；只有过半条目带商品信号时
+            # 才按列表页处理，否则继续走正文提取，避免把文章变成标题表。
+            commerce = sum(
+                1
+                for item in items
+                if any(str(item.get(key) or "").strip() for key in ("price", "stock", "rating"))
+            )
+            if len(items) >= 4 and commerce >= max(2, (len(items) + 1) // 2):
+                return self._write_structured(context, items, selector)
 
         mode = "readability"
         markdown = ""
@@ -408,11 +443,25 @@ class WebDigestTemplate:
         ]
         return normalized
 
+    @staticmethod
+    def _short_title(title: str) -> str:
+        text = str(title or "").strip()
+        lowered = text.lower()
+        if any(mark in lowered for mark in ("未找到", "404", "not found", "page not found")):
+            return "网页资料整理"
+        for sep in (" | ", " — ", " - ", "：", ":"):
+            if sep in text:
+                head = text.split(sep)[0].strip()
+                if head:
+                    return head[:18]
+        return text[:18] or "网页资料整理"
+
     def _write_report(self, context: TaskContext) -> StepOutcome:
         """生成轻量元数据报告；正文本身在 article.md，截图在 screenshot.png。"""
         markdown = context.state["article"]
         words = _count_words(markdown)
         reading_minutes = max(1, round(words / 300))
+        brief = _brief_text(markdown)
         screenshot_bytes = context.state["screenshot_spec"].size_bytes
 
         extra_artifacts: list[ArtifactSpec] = []
@@ -422,6 +471,9 @@ class WebDigestTemplate:
         field_rows: list[dict[str, str]] = []
         fields = self._declared_fields(context)
         llm_ready = bool(self.llm and getattr(self.llm, "available", lambda: False)())
+        digest_label = ""
+        digest_text = ""
+        digest_error = ""
 
         goal = self._goal_instruction(context)
         if goal:
@@ -455,6 +507,59 @@ class WebDigestTemplate:
                 field_rows = self._extract_fields(fields, markdown, context)
             except LLMError as exc:
                 notes.append(f"字段抽取失败：{exc.code}")
+
+        if not llm_ready:
+            digest_error = "LLM_NOT_CONFIGURED"
+            notes.append("未配置模型，已跳过内容导读")
+        else:
+            try:
+                intro = self.llm.chat(
+                    [
+                        {"role": "system", "content": DIGEST_SYSTEM},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"页面标题：{context.state['title'] or '未获取'}\n"
+                                f"页面地址：{context.state['url']}\n\n"
+                                f"正文（最多 12000 字）：\n{markdown[:12000]}"
+                            ),
+                        },
+                    ],
+                    max_tokens=700,
+                )
+                lines = intro.text.strip().splitlines()
+                if lines and re.match(r"^标题[：:]", lines[0].strip()):
+                    digest_label = re.sub(r"^标题[：:]\s*", "", lines[0].strip())[:24]
+                    digest_text = "\n".join(lines[1:]).strip()
+                else:
+                    digest_text = intro.text.strip()
+                if not digest_text or digest_text.strip(" 。.!！?？\n") in {
+                    "正文信息",
+                    "正文信息不足",
+                    "暂无",
+                    "无",
+                }:
+                    digest_text = ""
+                    digest_error = "EMPTY_SUMMARY"
+                    notes.append("内容导读为空，已跳过")
+                else:
+                    digest = self._header(context, words, "内容导读") + digest_text + "\n"
+                    spec = context.artifact_store.write_bytes(
+                        context.task_id,
+                        "digest.md",
+                        digest.encode("utf-8"),
+                        "text/markdown; charset=utf-8",
+                    )
+                    extra_artifacts.append(
+                        ArtifactSpec("digest.md", spec.content_type, spec.size_bytes)
+                    )
+                    notes.append("已生成内容导读")
+            except LLMError as exc:
+                digest_error = exc.code
+                notes.append(f"内容导读生成失败：{exc.code}")
+            except Exception as exc:  # noqa: BLE001 - 导读失败不应让整理任务失败
+                digest_error = "SUMMARY_FAILED"
+                notes.append(f"内容导读生成失败：{type(exc).__name__}")
 
         report = {
             "url": context.state["url"],
@@ -490,6 +595,13 @@ class WebDigestTemplate:
             "screenshot_bytes": screenshot_bytes,
             "reading": {"goal": goal_label, "words": reading_words},
             "fields": {"declared": len(fields), "rows": len(field_rows)},
+            "summary": {
+                "label": digest_label or self._short_title(context.state["title"]),
+                "conclusion": digest_text or brief,
+                "degraded": bool(digest_error),
+                "error": digest_error,
+                "excerpt": brief,
+            },
             "notes": notes,
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
@@ -518,5 +630,10 @@ class WebDigestTemplate:
                 "reading_words": reading_words,
                 "field_count": len(fields),
                 "field_rows": len(field_rows),
+                "label": digest_label or self._short_title(context.state["title"]),
+                "conclusion": digest_text or brief,
+                "degraded": bool(digest_error),
+                "summary_error": digest_error,
+                "excerpt": brief,
             },
         )
