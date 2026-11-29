@@ -1,399 +1,326 @@
 # BoxPilot
 
-BoxPilot 是基于 AIO Sandbox 的轻量任务执行工作台。后端接收任务、按固定步骤调用沙箱并记录状态、步骤与产物，最终通过 HTTP 提供查询和下载。
+BoxPilot 是基于 AIO Sandbox 的轻量任务执行工作台，支持网页资料整理、多网页对比、CSV 数据分析、代码仓库体检和网页检查与验收。系统按固定步骤执行任务，保存执行记录、报告、截图与原始证据，并支持围绕任务结果向 AI 提问、将资料归档到知识库。
 
-## 快速使用源码包
-
-解压后进入本 README 所在目录，准备 Python 3.13、uv 和 Docker，按下方步骤启动 AIO Sandbox 及后端。数据库自动创建，采用单进程、单 Worker 运行。
-
-`samples/normal.csv` 是包含 99 条商品明细的模拟超市数据，含 8 个品类、3 条重复行、10 个缺失单元格，预期完整度为 99.1%。`baseline.csv` 是三行基础样例，另提供缺失重复样例和空文件。
-
-此包包含源码、静态页面、依赖锁定文件、测试及使用说明。运行环境依赖由 `uv sync --locked` 安装，运行时数据由服务生成。
-
-## 项目定位
-
-浏览器能打开网页，Git 客户端能拉仓库，为什么还需要这个项目？区别在于“看一次”和“反复按同一标准检查并留下记录”。
-
-适合用 BoxPilot 的场景：
-
-- 同一套检查要周期性重复，例如每次发版前确认页面标题、截图和仓库测试结果。
-- 多人协作时需要统一口径，避免每个人看到的结果和结论不一致。
-- 检查结论需要留档，产物包含截图、报告和原始日志，可回溯到具体任务。
-- 需要批量或无人值守执行，例如一次提交多个页面验收。
-
-不适合的场景：
-
-- 只想临时看一眼网页或仓库，直接用浏览器和 Git 客户端更快。
-- 需要人工判断的探索性工作，固定步骤反而限制发挥。
+适用于重复检查、批量处理、协作查看结果及保留证据的场景。任务执行与 AI 解读分开：检查结论由规则和观测数据生成，AI 用于解释结果与辅助分析。
 
 ## 当前进度
 
-更新时间：2026-11-28。工作台按功能拆成独立页面：侧栏进入“网页资料整理 / CSV 数据分析 / 代码仓库体检 / 网页应用验收 / 知识库 / 定时任务 / 账号管理”，每个页面只列本类任务；“创建任务”用两列分组悬浮框按类型收集参数，CSV 支持 1–5 个文件上传，提交后直接回到对应列表。SQLite 已迁移到 schema v10（任务、步骤、产物、用户、定时任务/通知、知识库/文档/会话/切片、标签/批注），网页整理、网页对比、CSV、仓库体检、网页验收五个模板沿用统一 API、调度器和沙箱适配器；任务按用户隔离，服务器采用 systemd + nginx，环境变量放 `/etc/boxpilot.env`。
+更新日期：**2026-11-29**。
 
-| 模块 | 状态 | 当前实现 |
-|---|---|---|
-| FastAPI 与任务 API | 已完成 | 创建、搜索分页列表、详情、取消、重试、批量删除、清理、产物预览与下载 |
-| AIO Sandbox 适配 | 已完成 | Shell、文件、浏览器、trafilatura/Readability 正文提取、整页截图、上传和下载 |
-| 任务调度 | 已完成 | 固定步骤、状态流转、失败停止、串行执行锁、步骤边界取消、失败重试、步骤与任务超时兜底 |
-| 结构化日志 | 已完成 | JSON Lines 输出到 stdout 与 `logs/boxpilot.jsonl`（5 MB × 3 轮转） |
-| 网页资料整理 `WEB_DIGEST` | 已完成 | `article.md` 去噪正文、整页 `screenshot.png`、`web-digest.json`（词数、阅读时长、标题数、链接数、图片数） |
-| 网页对比 `WEB_COMPARE` | 已完成 | 2–10 个 URL 的对比报告 `compare.md` / `compare.json`，每个来源的 `source-N.md`、`source-N.png`、`source-N.items.json`；详情为“来源/结论 + 产物下拉 + 固定底部对话” |
-| CSV 分析 `CSV_ANALYSIS` | 已完成 | 支持 1–5 个 CSV 上传、表画像/列角色、ECharts SVG 图表、固定 5 色配色、图表点击放大与 SVG/PNG 下载、LLM 可选解读、中文 `report.md`；多文件按数据集分 tab，每个数据集生成全部可用图表 |
-| 仓库体检 `REPO_CHECK` | 已完成 | 白名单仓库、固定测试命令、离线 `demo://python`、失败重试、中文错误说明与失败报告；默认用 uv 在任务目录建独立虚拟环境，按 `requires-python` 选或现场补装 3.13/3.12/3.11/3.10，装完依赖再补 pytest 并尽量把项目装成可编辑包 |
-| 网页验收 `WEB_ACCEPTANCE` | 已完成 | 标题比对、整页截图、`acceptance.json`（预期/实际标题、状态码、加载耗时、截图大小、检查时间） |
-| Web 工作台 | 已完成进阶版 | 功能各自成页，创建任务使用两列分组悬浮框（编号分组 + 标签/字段）；点击任务后进入产物优先布局：收起侧栏文字、任务列表自适应左缩、产物区约占半屏；对比详情的来源/结论与对话分区，输入框固定底部，任务产物改为下拉浮层；六个页面首屏内联底色，避免样式表加载前白屏；状态页签、服务端搜索分页、批量订阅、全选与批量下载、一键下载全部、取消/重试、任务结论、文本与图片预览 |
-| 下载命名 | 已完成 | 任务与压缩包统一为 `类型_目标_时间_短ID`，批量包按任务名分目录 |
-| SQLite 持久化 | 已完成 | schema v10：任务/步骤/产物、用户、定时任务/通知、知识库/文档/消息/切片、标签/批注；WAL 模式；`DATABASE_PATH` 应指向持久化目录 |
-| 账号与数据隔离 | 已完成 | 用户名/密码登录、scrypt 哈希、签名 Cookie，任务按 `owner_id` 隔离，管理员可查看全部 |
-| 知识库与 RAG | 已完成 | 独立三栏页面；文档按会话入库 `session.md`；Chroma 向量 + SQLite FTS5，RRF 融合、查询改写、SSE 流式问答、引用折叠、会话重命名/删除 |
-| 定时任务与通知 | 已完成 | APScheduler + `schedules`/`notifications` 表；cron 五段规则、立即执行、历史记录、站内通知与未读数 |
-| 标签、快照与导出 | 已完成 | 任务标签、知识库文档标签、批注；`GET /tasks/{id}/snapshots`；CSV/Markdown/GB7714 导出 |
-| 服务器部署 | 已完成 | `deploy/bootstrap.sh` 安装依赖，systemd 单进程托管，nginx 反向代理；环境变量放 `/etc/boxpilot.env`，数据库固定到 `/var/lib/boxpilot/data/boxpilot.db` |
-| 10 至 15 个系统样例 | 进行中 | 已有 153 项自动化测试，尚需形成统一验收表和统计报告 |
+| 模块 | 当前实现 |
+|---|---|
+| 全部任务 | 状态筛选、服务端搜索与分页、批次筛选、标签、取消、重试、批量删除及产物打包下载 |
+| 网页资料整理 `WEB_DIGEST` | 提取去噪正文与列表条目、保留截图；支持预设或自定义阅读目标、字段采集、批量提交及任务问答 |
+| 多网页对比 `WEB_COMPARE` | 从网页资料整理入口创建，对 2–10 个地址按维度分析，报告标注来源，保留各来源正文、截图与结构化条目 |
+| CSV 数据分析 `CSV_ANALYSIS` | 上传 1–5 个 CSV，生成表画像、完整度、重复行、列角色、推荐视图与中文报告；支持多数据集切换、多种图表、放大与 SVG/PNG 下载、AI 解读及追问 |
+| 代码仓库体检 `REPO_CHECK` | 对允许的仓库主机执行克隆、环境准备和预设测试命令，保存报告及失败日志；支持离线演示 `demo://python` |
+| 网页检查与验收 `WEB_ACCEPTANCE` | 原“网页应用验收”升级，支持七类基础检查及可选标题检查、单选或多选目标、批量检查、证据报告、截图与任务 AI 助手；保留旧请求和旧产物兼容 |
+| 知识库 | 任务与对话归档、PDF/TXT/Markdown 上传、文档管理、Chroma 向量与 SQLite FTS5 混合检索、带引用的流式问答、会话管理及对话导出 |
+| 定时任务与通知 | 五段 cron 规则、立即执行、执行历史和站内通知，调度记录保存在 SQLite |
+| 账号与登录 | 首次创建管理员、账号管理、签名 Cookie、scrypt 密码哈希、任务按用户隔离；管理员可查看全部任务，知识库按用户隔离 |
+| 执行底座 | 固定步骤、状态流转、串行执行、超时、步骤边界取消、失败重试、产物持久化及 JSON Lines 结构化日志 |
 
-当前已注册 `MOCK`、`CSV_ANALYSIS`、`WEB_DIGEST`、`WEB_COMPARE`、`REPO_CHECK` 和 `WEB_ACCEPTANCE`。未知任务类型会返回明确校验错误，不会生成伪成功任务。
+### 统一分栏与详情关闭
 
-最近验证结果：
+- 全部任务、网页资料整理、CSV 数据分析、代码仓库体检、网页对比、网页检查与验收共用列表/详情分隔线。拖动可调节两侧宽度，支持详情占满工作区；详情右上角 **×** 返回完整任务列表。
+- 分隔线支持键盘左右方向键、Home/End；双击或按 Enter 恢复自动宽度。宽度偏好保存在当前浏览器，随窗口变化限制在可用范围内。
+- 知识库提供“会话列表 / 问答区”和“问答区 / 文档栏”分隔线；关闭问答详情返回会话列表，文档栏保留独立关闭入口。
+- 定时任务、账号管理保留原有列表和弹窗，增加导航与工作区之间的宽度调节。
+- 宽度大于 **860 CSS 像素**时启用拖动分栏；窄屏使用单页详情与关闭返回。浏览器缩放也会影响 CSS 视口宽度。
 
-- 153 项 Python 测试中，1 项真实沙箱集成测试默认跳过。
-- 登录链路已实测：未登录访问工作台 303 跳转登录页；管理员 alice 可见全部 8 条任务，新账号 bob 登录后列表为 0，直接访问 alice 的任务详情与打包接口均返回 404。
-- 真实 `WEB_DIGEST` 优先用 trafilatura 解析原始 DOM，失败时回退到沙箱 Readability/可见文本；列表页仍识别条目，`books.toscrape.com` 抽出 20 条、268 词，产出 5 个文件（正文、条目 JSON、条目 CSV、整页截图、报告）。
-- 批量订阅一次提交多个地址，共享同一批次号；批次可在列表里筛选，详情里可一键重跑。
-- 任务与压缩包按 `类型_目标_时间_短ID` 命名，单个压缩包内的文件也带同一前缀，下载后不会互相覆盖。
-- 真实仓库体检默认建 `.venv` 并现场补装 Python 3.13.6，装完依赖后跑通本项目 44 项测试（1 项跳过）。
-- 真实 CSV 分析会自动识别表型（数值时序、二维交叉、对比清单、纯文本等）、列角色与推荐视图，生成 `summary.json` + 中文 `report.md`，前端用 ECharts 5.5（SVG renderer）渲染折线/柱状/饼图/热力/散点/思维导图，并附可选的中文解读与表内问答；支持 1–5 个 CSV，多文件按数据集切换，使用固定 5 色配色。
-- 真实取消任务在步骤边界落为 `CANCELLED`；失败任务重试沿用同一条任务记录，`attempt` 递增、不新增任务条，旧步骤与产物先清空再重跑；失败结论统一带 `reason` 与 `code`。沙箱不可用、页面打不开、超时这类基础设施失败会自动补跑一次（`AUTO_RETRY_ATTEMPTS`，默认 1，参数错误与登录问题不重试）。
-- 列表分页、搜索、批量清理、文本预览和图片预览均已通过浏览器联调。
-- 健康检查反映运行时状态；服务与 AIO Sandbox 启动后检查 `/health`。
+刷新稳定性采用共享、可重复调用的布局初始化，覆盖首次加载、刷新、浏览器返回和窗口变化；关闭详情会清理当前选择，并忽略迟到的详情请求，避免轮询重新打开详情。静态资源增加内容版本号和部署校验。实现范围见 [统一布局与部署一致性](docs/unified_layout.md)。
+
+## 技术栈与架构
+
+| 层级 | 技术与职责 |
+|---|---|
+| 前端 | 原生 HTML、CSS、JavaScript，无需 Node 构建；ECharts 5.5.1 本地资源用于图表；`layout.js` / `layout.css` 提供共享分栏交互 |
+| 后端 | Python 3.13、FastAPI、Uvicorn、Pydantic / pydantic-settings；`uv` 与 `uv.lock` 管理依赖 |
+| 数据与检索 | SQLite schema v10、WAL；Chroma 向量索引与 SQLite FTS5，RRF 融合检索；产物存文件系统 |
+| 执行环境 | Docker 中的 AIO Sandbox 1.11.0，统一调用 Shell、文件和浏览器能力；新版网页检查使用独立 Playwright 1.56.0 环境 |
+| 网页与文档 | trafilatura 正文提取，Readability / 可见文本回退；pypdf 提取上传 PDF 的文字 |
+| AI | OpenAI 兼容协议的对话与嵌入网关，支持超时、重试、结构化输出校验及可配置备用模型 |
+| 部署 | Ubuntu + systemd 单进程、单 Worker；反向代理提供公网入口；当前协作部署使用 nginx，仓库另保留 Caddy 示例 |
+
+执行链路：浏览器提交参数 → FastAPI 校验并持久化 → 调度器运行任务模板 → AIO Sandbox 执行 → 保存步骤、结论与产物 → 前端展示、下载或继续问答。
+
+## 网页检查与验收
+
+### 检查目标
+
+创建任务时可单选或多选，默认选择“页面状态与最终地址、主体内容展示、图片加载”。“全部检查”选择七类基础目标，标题检查需单独勾选并填写预期标题。
+
+| 目标 | 功能与判定边界 |
+|---|---|
+| 页面状态与最终地址 | 记录响应状态、重定向与最终地址；支持预期域名、路径、允许状态码等规则 |
+| 主体内容展示 | 检查主体内容与错误提示，支持关键区域 CSS 定位、必须出现及禁止出现的文字 |
+| 图片加载 | 检查图片加载失败，支持首屏范围、有限滚动和忽略规则；未进入观察范围的懒加载图片单独处理 |
+| 浏览器脚本异常 | 导航前开始采集脚本异常，支持指定错误与忽略规则；第三方异常不直接等同于业务失败 |
+| 关键资源与接口 | 记录失败请求，支持关键请求匹配、必须出现和允许状态码规则；HTTP 成功不代表业务成功 |
+| 桌面与手机展示 | 在桌面与手机视口记录布局、横向溢出等线索并保留截图，疑似遮挡需要人工复核 |
+| 加载耗时 | 支持响应、DOM、load、ready 指标，1 次或 3 次采样；可配置阈值，未设置阈值时仅供观察 |
+| 页面标题检查（可选） | 按预期标题进行精确或包含匹配；旧版仅标题检查请求继续兼容 |
+
+### 使用流程与结果
+
+1. 进入“网页检查与验收”，点击“创建任务”，填写网页地址；批量检查按每行一个地址填写，可附批次名称、标签与说明。
+2. 勾选检查目标，按需设置业务规则和高级参数；批量地址共用当前配置，每个地址创建独立任务。
+3. 执行后打开详情，在“总览 / 检查项 / 截图 / 产物”中查看结果、问题编号、证据和检查环境。
+4. 右侧 AI 检查助手可解释问题、整理处理顺序或开发问题清单，回答关联任务报告与证据；输入框位于问答区域底部，窄屏可切换检查结果与 AI 问答。
+5. 下载报告或全部产物，必要时重跑任务、重跑批次或添加到知识库。
+
+**执行状态与检查结论分别展示。** “执行完成”表示检查流程已执行，不能据此认为网页验收通过。检查结论使用 `PASS`（通过）、`FAIL`（未通过）、`WARN`（需关注）、`ERROR`（未完成）、`NA`（不适用）；未选目标不计入结论，全部不适用也不算通过。
+
+AI 对话不会重新访问网页、执行网页操作或修改检查结论。当前截图未传给视觉模型，AI 依据结构化证据和报告回答。检查不覆盖复杂登录、下单等业务流程，手机视口模拟也不等于真机测试。完整参数、结果语义与边界见 [网页检查与验收说明](docs/web_inspection.md)。
 
 ## 产物清单
 
-| 模板 | 产物 | 说明 |
-|---|---|---|
-| `WEB_DIGEST` | `article.md`、`items.json`、`items.csv`、`screenshot.png`、`web-digest.json` | 列表页抽条目成表，文章页只留正文、截图和报告；报告含词数、阅读时长、条目数与爬虫元数据 |
-| `WEB_COMPARE` | `compare.md`、`compare.json`、各来源 `source-N.md` / `source-N.png` / `source-N.items.json` | 多页对比报告；详情含来源、结论和逐来源摘要，任务产物以浮层展示，对话固定在底部 |
-| `CSV_ANALYSIS` | `summary.json`、`report.md` | JSON 含行列数、完整度、表画像、列角色、7 种视图的可用性与图表数据、可选 `insight`；多文件含 `datasets[]` 与 `multi_dataset` 表型，每个数据集保留全部可用图表；Markdown 含表型、推荐视图、分析结论与列概览 |
-| `REPO_CHECK` | `check-report.md`、`check-report.json`、`test.log` | 成功时的最小集合；克隆重试过才有 `clone.log`，安装失败才有 `install.log`；`install-result.json` 只留在沙箱 |
-| `WEB_ACCEPTANCE` | `acceptance.json`、`page.png` | JSON 含预期/实际标题、是否通过、状态码、加载耗时、截图大小、检查时间 |
+| 任务 | 主要产物及内容 |
+|---|---|
+| 网页资料整理 | `article.md` 正文、`screenshot.png` 截图、`web-digest.json` 统计与元数据；列表页可增加 `items.json` / `items.csv`，按需增加 `reading.md` 目标精读、`fields.json` / `fields.csv` 字段采集 |
+| 多网页对比 | `compare.md` / `compare.json` 对比分析；各来源 `source-N.md`、`source-N.png`、`source-N.items.json` |
+| CSV 数据分析 | `summary.json` 保存行列数、完整度、画像、列角色、可用视图及图表数据；`report.md` 保存中文分析报告；多文件结果包含 `datasets[]` |
+| 代码仓库体检 | `check-report.md`、`check-report.json`、`test.log`；按情况保留 `clone.log`、`install.log`、`clone-failure.json` 等证据 |
+| 网页检查与验收 | 保留 `acceptance.json` 及实际可得的 `page.png`；新增 `inspection-report.md`、`issues.csv`；按所选目标生成 `navigation.json`、`content-check.json`、`images.json`、`console.json`、`network.json`、`responsive.json`、`performance.json`、`title-check.json`；手机检查增加实际可得的 `mobile.png` |
 
-失败任务同样会留下能解释原因的产物，例如仓库克隆失败时的 `clone-failure.json`。
+网页检查报告含所选目标、各项结论、问题编号、证据与检查环境。没有问题时 `issues.csv` 仍保留表头；无可用截图时记录证据缺失，不生成替代图片。`acceptance.json` 的 `report_version` 区分旧版标题结果和新版多目标结果。
 
-下载时的命名规则：`web-digest_books.toscrape.com_20261123-2204_e24e56ee.zip`。单任务包内是 `web-digest_..._article.md` 这类带前缀的文件；批量包按任务名建目录，目录内保留原文件名。
+单任务及批量下载采用 `类型_目标_时间_短ID` 命名，避免同名报告覆盖。任务失败时也会尽量保留能够解释失败原因的产物。
 
-## 下一步计划
+## 本地启动
 
-| 优先级 | 时间 | 工作内容 | 完成标准 |
-|---|---|---|---|
-| 已完成 | SQLite schema v10 | 默认持久化 `TaskStore` 已接入 | 重启后任务、步骤、产物、知识库与调度记录仍可查询 |
-| 已完成 | 2026-11-16 | 五模板持久化真实沙箱回归 | 网页整理、网页对比、CSV、仓库体检与验收任务成功，重启后详情与产物内容一致 |
-| P1 | 11/13-11/17 | 建立 10 至 15 个统一测试用例和结果登记表 | 记录预期、实际、耗时、成功率及失败原因 |
-| P1 | 11/13-11/17 | 日志落盘检索与演示脚本 | 用 JSON 日志还原一次失败任务的完整经过 |
-| 已完成 | 2026-11-26 | 登录、数据隔离与服务器部署 | 未登录跳转登录页；任务按 `owner_id` 隔离；`deploy/bootstrap.sh` 可在 Ubuntu 上一次性装好 |
-| P2 | 11/25-12/04 | README、设计文档、演示数据、演示视频和发布检查 | 在干净环境按文档启动并完成现场演示 |
+以下命令在 Windows PowerShell 中执行。准备 Git、Python 3.13、[uv](https://docs.astral.sh/uv/) 和已启动的 Docker Desktop。后端使用单进程、单 Worker。
 
-已知限制：沙箱网络受限时，公开仓库克隆可能超时或被拒绝；系统会自动重试一次，并给出中文原因和替代方案，现场演示优先使用 `demo://python`。
-
-## 环境要求
-
-- Windows + Docker Desktop，或 Ubuntu 22.04/24.04（服务器部署见 [docs/deployment.md](docs/deployment.md)）
-- Python 3.13 与 `uv`
-- AIO Sandbox 1.11.0
-- 项目虚拟环境 `.venv`
-
-经实测，AIO Sandbox 容器内运行用户为 `gem`，可写工作区为 `/home/gem`。BoxPilot 使用 `/home/gem/boxpilot/<task_id>` 作为任务目录。
-
-## 启动沙箱
-
-先启动 Docker Desktop，再运行：
+### 1. 获取代码与安装依赖
 
 ```powershell
-.\start_sandbox.bat
+git clone https://github.com/pipi-user76/BoxPilot.git
+cd BoxPilot
+uv sync --locked
 ```
 
-脚本固定镜像版本为 `ghcr.io/agent-infra/sandbox:1.11.0`，只将服务绑定到 `127.0.0.1:8080`。启动后访问 <http://127.0.0.1:8080>。
+已有仓库先检查 `git status`，确认本地改动已妥善处理，再使用 `git pull --ff-only origin main` 更新。
 
-## 安装与启动后端
+### 2. 准备配置
 
-应用启动时自动初始化 SQLite。已有本地容器可通过 `SANDBOX_URL` 指定，请参阅 [SQLite 集成与验收](docs/sqlite_integration.md)。
+首次启动且没有 `.env` 时执行：
 
 ```powershell
-uv sync
-uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000
+Copy-Item .env.example .env
+notepad .env
 ```
 
-访问：
+已有配置继续沿用。默认沙箱地址为 `http://127.0.0.1:8080`，数据库为 `data/boxpilot.db`，产物目录为 `artifacts`，向量目录为 `data/chroma`。模型配置见下文。首次登录可创建管理员，默认启用认证。
 
-- 任务工作台：<http://127.0.0.1:8000/ui/task_list.html>
-- 单个功能页：`/ui/task_list.html?type=WEB_DIGEST`（可换成 `CSV_ANALYSIS`、`REPO_CHECK`、`WEB_ACCEPTANCE`）
-- API 文档：<http://127.0.0.1:8000/docs>
-- 健康检查：<http://127.0.0.1:8000/health>
+### 3. 启动沙箱
 
-如果当前终端无法启动项目虚拟环境，可直接使用：
+以下命令创建名为 `boxpilot-sandbox` 的持久容器，端口仅绑定本机。已有同名容器时使用 `docker start boxpilot-sandbox`。
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+docker run -d --name boxpilot-sandbox --restart unless-stopped --shm-size=1g --security-opt seccomp=unconfined -p 127.0.0.1:8080:8080 ghcr.io/agent-infra/sandbox:1.11.0
 ```
 
-## 验证沙箱
+若沿用其他容器名或端口，将下面的容器名及 `.env` 中的 `SANDBOX_URL` 改为实际值。沙箱使用 `/home/gem/boxpilot/<task_id>` 保存任务工作文件。
+
+### 4. 安装新版网页检查运行环境
+
+**首次使用新版网页检查，或沙箱容器重建后，必须执行此步骤。** 后端依赖安装不会自动准备容器内的检查环境。
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\test_sandbox.py
+docker cp scripts/setup_inspection_sandbox.sh boxpilot-sandbox:/home/gem/setup-inspection.sh
+docker exec boxpilot-sandbox sh /home/gem/setup-inspection.sh
 ```
 
-脚本验证任务目录、文件写入、文件读取、Shell、浏览器导航、页面文本和截图。截图保存在 `artifacts/smoke/smoke.png`。任何一项失败时进程返回非零退出码。
+脚本在容器内创建 `/home/gem/boxpilot-inspection-venv`，安装 Playwright 1.56.0，使用 AIO 自带 Chromium，不改动网页资料整理使用的浏览器服务。成功时输出 `inspection runtime ready`。容器停启保留环境，删除重建容器后需重新安装。特殊 Chromium 路径、镜像源和离线准备方式见 [检查器安装说明](docs/web_inspection.md)。
 
-## 运行测试
+### 5. 启动后端
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-预期结果：`Ran 153 tests ... OK (skipped=1)`。真实沙箱集成测试默认跳过，其余 152 项测试可在未启动 Docker 时执行。
+- 工作台：[http://127.0.0.1:8000/ui/task_list.html](http://127.0.0.1:8000/ui/task_list.html)
+- 登录页：[http://127.0.0.1:8000/ui/login.html](http://127.0.0.1:8000/ui/login.html)
+- API 文档：[http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+- 健康检查：[http://127.0.0.1:8000/health](http://127.0.0.1:8000/health)
 
-运行真实沙箱集成测试：
+单个功能页使用 `/ui/task_list.html?type=WEB_DIGEST`，类型可换成 `CSV_ANALYSIS`、`REPO_CHECK` 或 `WEB_ACCEPTANCE`。静态页面由后端提供，不需要另起前端构建服务。
+
+## AI 与知识库配置
+
+对话、目标精读、语义对比和知识库问答依赖有效的外部模型配置。网页基础检查、报告和下载不依赖 LLM；AI 配置缺失或不可用时，提问会明确提示错误。
+
+| 配置 | 用途 |
+|---|---|
+| `LLM_BASE_URL` | 服务商提供的 OpenAI 兼容 API 地址 |
+| `LLM_API_KEY` | 对应服务商的有效密钥，仅保存在运行环境 |
+| `LLM_MODEL` | 任务分析与对话使用的模型 |
+| `LLM_FALLBACK_MODEL` | 备用对话模型，需同一服务商支持；空字符串关闭，代码默认 `qwen-plus` |
+| `LLM_EMBEDDING_MODEL` | 知识库嵌入模型，必须由当前接口支持 |
+| `KB_LLM_MODEL` | 知识库回答模型，代码默认 `qwen-plus`；使用其他服务商时需改为可用模型或留空复用主模型 |
+| `LLM_TIMEOUT_SECONDS` / `LLM_MAX_RETRIES` | 网关超时与重试；具体功能可能设置更短的请求预算 |
+| `LLM_TEMPERATURE` | 可选，留空时不携带；部分推理模型不接受此参数 |
+| `CHROMA_PATH` | 知识库向量持久化目录 |
+
+修改 `.env` 或服务器环境文件后重启后端。不要把本机密钥提交到 GitHub；队友部署时需要单独配置同等可用的对话、嵌入模型及权限。
+
+知识库默认手动归档：任务详情选择“添加到知识库”，可连同对话保存为一份 `session.md`。支持上传 PDF/TXT/Markdown（默认单文件 10 MB）、多选文档、搜索与删除、索引刷新、流式回答与引用、停止及重生成、导出对话。删除来源任务不会自动删除归档文档。
+
+多网页对比在未配置 LLM 时不能正常执行语义分析；模型请求失败时可能只保留来源摘要并标记 `degraded=true`，不代表已经生成完整对比结论。
+
+## 服务器部署与版本一致性
+
+Ubuntu 初始化与 systemd 示例见 [部署文档](docs/deployment.md) 和 [快速部署](docs/deploy_quickstart.md)。其中保留 Caddy 示例；已有 nginx 部署应沿用实际反向代理配置。初始化脚本尚未自动安装新版检查器，仍需执行上文容器内安装步骤。
+
+持久化配置建议写入 `/etc/boxpilot.env`，由 systemd 的 `EnvironmentFile` 加载：
+
+```dotenv
+DATABASE_PATH=/var/lib/boxpilot/data/boxpilot.db
+ARTIFACT_ROOT=/var/lib/boxpilot/artifacts
+CHROMA_PATH=/var/lib/boxpilot/data/chroma
+LOG_FILE=/var/lib/boxpilot/logs/boxpilot.jsonl
+SANDBOX_URL=http://127.0.0.1:8080
+AUTH_REQUIRED=true
+TRUST_PROXY_DNS=false
+```
+
+另设置固定的随机长字符串 `SESSION_SECRET`；启用 HTTPS 后将 `SESSION_COOKIE_SECURE=true`。上述目录须允许服务账号写入，模型配置也写入服务器环境文件。源码更新不包含运行数据、账号、模型密钥或浏览器宽度偏好；升级前备份持久化目录和环境配置。
+
+### 已有服务器更新
+
+在实际代码目录执行，以下路径和服务名对应仓库的 systemd 示例：
+
+```bash
+cd /opt/boxpilot
+git status --short
+git pull --ff-only origin main
+uv sync --locked
+sudo systemctl restart boxpilot
+curl -fsS http://127.0.0.1:8000/health
+```
+
+拉取前确认工作区没有未处理改动；Git 操作和依赖安装使用代码目录的所属账号。首次升级到新版网页检查或重建沙箱时，还要为实际运行的容器执行检查器安装步骤。
+
+### 前端资源与刷新稳定性
+
+前端 JS/CSS 引用带内容哈希版本；后端 `/ui/` 响应设置 `Cache-Control: no-store`，并提供 `X-BoxPilot-UI-Version`。服务器需完整部署同一提交并重启后端，不能只上传部分 JS 或 CSS。
+
+- nginx 的 `/ui/` 应指向当前版本后端；自行托管静态文件时，必须同步同版本完整资源，保证 HTML 和 `version.json` 不被旧缓存覆盖。
+- 后续修改前端资源时，先运行 `python scripts/version_frontend.py`，将生成的 HTML 引用和 `frontend/version.json` 与源码一起提交。本次仅更新 README，无需重新生成资源版本。
+- 部署后在**持有目标版本代码**的本机或服务器运行：
+
+```powershell
+python scripts/check_frontend_release.py https://你的公网域名
+```
+
+成功时输出“前端版本和全部静态资源一致”。脚本逐一核对版本及 JS/CSS 内容，兼容 Windows/Linux 换行差异；若不一致，检查旧后端进程、旧发布目录、反向代理和 CDN 缓存。
+
+资源校验确认前端代码一致。完整体验还取决于数据库、产物与向量目录、模型服务、沙箱运行环境及浏览器视口；模型回答本身也不是固定文本。详细排查见 [统一布局与部署一致性](docs/unified_layout.md)。
+
+## 测试与验证
+
+```powershell
+uv run python -m unittest discover -s tests -q
+```
+
+2026-11-29 功能版本的回归记录为 **173 项测试，172 项通过、1 项真实沙箱集成测试默认跳过**。默认套件以替身验证业务与接口，不等同于所有外部网站、模型及公网部署均已验证。
+
+真实沙箱冒烟检查：
+
+```powershell
+uv run python scripts/test_sandbox.py
+```
+
+显式启用沙箱集成测试：
 
 ```powershell
 $env:BOXPILOT_RUN_SANDBOX_TESTS='1'
-.\.venv\Scripts\python.exe -m unittest tests.test_sandbox_integration -v
+uv run python -m unittest tests.test_sandbox_integration -v
+Remove-Item Env:BOXPILOT_RUN_SANDBOX_TESTS
 ```
 
-测试临时目录统一放在工作区 `.tmp/`，不使用系统临时目录，以避开 Windows 沙箱对 `tempfile.mkdtemp` 的权限限制。
+新版检查器已使用受控浏览器页面验证重定向、主体文字、图片 404、脚本异常、关键接口 500、手机溢出、三次计时及标题规则；运行方式见 [网页检查验证](docs/web_inspection.md)。分栏交互的浏览器回归覆盖各任务类型、刷新、重复初始化、受限存储、迟到响应、窄屏关闭、知识库双分栏及管理页分隔线。
+
+样例位于 `samples/`：`normal.csv` 为 99 行商品明细，含 3 条重复行及缺失单元格；另有基础、缺失重复及空文件样例。仓库体检离线演示使用 `demo://python`。
 
 ## API 摘要
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| `GET` | `/health` | 应用与沙箱状态 |
-| `POST` | `/tasks` | 创建普通 JSON 任务 |
-| `POST` | `/tasks/batch` | 批量订阅：一次提交多个地址，共享批次号与批次名 |
-| `POST` | `/tasks/csv` | 上传 CSV 并创建分析任务 |
-| `GET` | `/tasks` | 任务列表，支持 `q`、`status`、`task_type`、`page`、`page_size` |
-| `GET` | `/tasks/{id}` | 任务、步骤和产物详情 |
-| `POST` | `/tasks/{id}/cancel` | 取消等待中或运行中的任务 |
-| `POST` | `/tasks/{id}/retry` | 在原任务记录上重试失败、超时或已取消的任务，`attempt` 递增 |
-| `POST` | `/tasks/batch-delete` | 批量删除已结束任务 |
-| `POST` | `/tasks/cleanup` | 按状态和天数清理历史任务 |
-| `GET` | `/tasks/{id}/artifacts` | 任务产物清单 |
-| `GET` | `/tasks/{id}/artifacts/archive` | 一键打包下载，文件名形如 `web-digest_quotes.toscrape.com_20261123-2204_d999048a.zip` |
-| `GET` | `/tasks/artifacts/archive?task_ids=a,b` | 批量打包下载，最多 50 个任务，按任务规范名分目录 |
-| `GET` | `/artifacts/{id}/download` | 下载已登记产物，`?inline=1` 供浏览器内联显示 |
-| `GET` | `/artifacts/{id}/preview` | 文本截断预览或图片预览地址 |
-| `GET` | `/schedules` | 当前用户可见的定时任务 |
-| `POST` | `/schedules` | 创建定时任务：`task_type`、`params`、五段 `cron`、`name` |
-| `PUT` | `/schedules/{id}` | 编辑名称、类型、参数与规则 |
-| `PATCH` | `/schedules/{id}` | 启用或暂停，重新启用时按当前时间计算下一次执行 |
-| `DELETE` | `/schedules/{id}` | 删除定时任务，不影响已创建的历史任务 |
-| `POST` | `/schedules/{id}/run` | 立即执行一次，返回新建任务 |
-| `GET` | `/schedules/{id}/runs` | 该定时任务的历史执行记录 |
-| `GET` | `/notifications` | 站内通知列表与未读数 |
-| `POST` | `/notifications/{id}/read` | 标记单条已读 |
-| `POST` | `/notifications/read-all` | 全部标记已读 |
-| `GET` | `/kb` | 当前用户的知识库列表 |
-| `POST` | `/kb` | 新建知识库：`{name, note}` |
-| `PATCH` | `/kb/{id}` | 重命名知识库：`{name}` |
-| `DELETE` | `/kb/{id}` | 删除知识库及其文档、问答历史与向量 |
-| `GET/POST` | `/kb/{id}/documents` | 文档摘要列表（含 `preview`）/ 从任务或文本入库 |
-| `GET` | `/tasks/{task_id}/kb-documents` | 该任务已入库到哪些知识库 |
-| `POST` | `/kb/{id}/documents/batch` | 从多个任务批量入库（最多 20） |
-| `DELETE` | `/kb/{id}/documents/{doc_id}` | 删除文档并清理向量 |
-| `POST` | `/kb/{id}/documents/{doc_id}/refresh` | 重新切片并刷新向量 |
-| `POST` | `/kb/{id}/ask` | RAG 问答：`{question, top_k}` → 回答与引用 |
-| `GET` | `/kb/{id}/messages` | 该知识库的问答历史 |
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /health` | 应用与沙箱状态 |
+| `POST /tasks` | 创建 JSON 任务 |
+| `POST /tasks/batch` | 批量创建网页任务，单次最多 20 个目标；网页检查参数放在 `inspection_params` |
+| `POST /tasks/csv` | multipart 上传 CSV，字段 `files`，兼容 `file`；1–5 个，单文件最多 5 MB，总计最多 20 MB |
+| `GET /tasks` / `GET /tasks/{id}` | 分页筛选任务列表、任务步骤与产物详情 |
+| `POST /tasks/{id}/cancel` / `retry` | 取消或在原任务记录上重试，重试递增 `attempt` |
+| `GET/POST /tasks/{id}/chat` | 读取任务对话或围绕任务产物继续提问 |
+| `GET /tasks/{id}/artifacts/archive` | 单任务产物打包下载 |
+| `GET /tasks/artifacts/archive` | 按 `task_ids` 批量打包，最多 50 个任务 |
+| `GET /artifacts/{id}/preview` / `download` | 产物预览与下载 |
+| `/kb`、`/kb/{id}/documents`、`/kb/{id}/ask` | 知识库、文档管理与检索问答 |
+| `/schedules`、`/notifications` | 定时任务与站内通知 |
 
-## 定时任务与通知
-
-侧栏“定时任务”进入 `/ui/schedules.html`，和工作台同一套外壳：
-
-- 新建或编辑时选择模板、填写参数，再用“每 N 分钟 / 每小时 / 每天 / 每周”拼出 cron，下方实时显示五段表达式。
-- 列表展示任务名称、类型、规则、下次执行、最近状态与操作；点击名称打开右侧抽屉查看历史执行，每条都可以跳到原任务详情。
-- 调度使用 APScheduler，任务存进 SQLite 的 `schedules` 表，服务重启后继续；触发时先推进 `next_run_at` 再创建任务，避免长任务重复触发。
-- 任务结束、失败或超时都会写一条站内通知；右上角铃铛显示未读数，可单条或全部标记已读。
-
-## 知识库
-
-侧栏“知识库”是一个独立页面，与网页资料整理同级，检索范围是当前知识库里的全部文档，可跨任务、跨批次：
-
-- 新建知识库（按主题区分），每个账号只能看到自己的知识库，管理员也不跨用户；任务详情有“添加到知识库”，可选已有库或当场新建，并勾选是否连同对话一起存入。
-- 默认不自动入库：在任务详情点“添加到知识库”，选择已有知识库或当场新建，并决定是否连同对话一起存入。一次任务只落一条会话记录（`session.md`，含结论、报告、对话与产物清单），不会按产物拆成多条；文档列表用勾选框多选、右侧 × 单个删除。删除任务不会删除文档，而是标记“来源任务已删除”。
-- 入库按标题切片（约 600 字、重叠 80），同时写入 Chroma 向量与 SQLite FTS5；提问时向量与关键词各取 20 条做 RRF 融合，必要时自动改写追问。
-- 支持上传 PDF / TXT / Markdown（默认 10 MB 上限），对话可导出 Markdown。顶部是 42px 高的知识库选择器与操作组（新建/重命名/删除/刷新）；宽屏为「会话 / 对话 / 文档」三栏，窄屏文档栏改为覆盖层。输入框左侧的 ＋ 用于上传，文档栏可从对话头部“文档 N”打开。
-- 连续追问：回答以 SSE 流式返回，可随时停止、重生成或复制；来源在回答下方折叠展示，`[n]` 与来源一一对应。消息带角色标签与卡片边框；左侧会话栏可切换、重命名、删除会话；文档栏展示正文摘要、类型标签，支持搜索、筛选与批量删除。
-- 知识库可删除：确认框展示文档数，删除会清理文档、问答历史与向量；删除后任务详情的“已添加到知识库”灰态会自动恢复。
-- 计划与实现细节见 `docs/kb_upgrade_plan.md`。
-
-## 网页精读、对比与字段采集
-
-- **目标精读**：创建网页整理任务时选预设目标（学习笔记、步骤教程、优缺点对比、参数清单、风险局限）或自定义目标，模型按目标产出 `reading.md`，每条结论标注原文段落；正文超过 10000 字会截断并提示。
-- **网页对比**：在“网页资料整理”的创建弹窗顶部切到“多页对比”，一次填 2–10 个链接，按预设或自定义维度生成一份自然语言分析报告（总体判断、关键差异、适用场景、结论），正文用 `[n]` 标注来源，资料没覆盖的地方会直接说明。产物包括 `compare.md`、`compare.json`，以及每个来源的 `source-N.md`（正文）、`source-N.png`（截图）和 `source-N.items.json`。整次对比只创建一个任务，分析由大模型完成：创建阶段未配置模型会返回 `LLM_NOT_CONFIGURED`；如果已经进入分析但模型连续请求失败，会写入降级来源摘要并标记 `degraded=true`，任务仍可成功，但没有结论和语义标题，需要修复 LLM 配置后重试。打开对比任务时右侧面板会加宽，上方是来源与结论，任务产物收进下拉浮层，下方是固定底部的对话区，开场消息会列出每个来源的标题。
-- **自定义字段**：网页整理任务可声明最多 8 个字段（字段名 + 说明），结果输出 `fields.csv` / `fields.json`，缺失值统一写“无数据”；字段组合可保存为本地模板复用。
-- 问答用当前知识库检索前 6 段，拼进提示词交给 LLM，回答下方可展开引用片段和原网页链接；问答历史随知识库保存。检索条数与阈值固定为默认值，界面不再提供滑块。
-- 除网页任务外，也可以直接上传 PDF、TXT、Markdown 入库；PDF 用 `pypdf` 提取文字，单文件上限 10 MB。
-- 问答区提供“导出对话”，把当前知识库的问答与引用整理成 Markdown 下载。
-- 文档支持删除、批量删除与“刷新向量”（重新切片并重建索引）。
-
-## AI 能力底座
-
-四块基础设施已经就位，具体 AI 功能可以在模板里按需调用：
-
-- **LLM 网关**：`backend/llm.py` 提供 `chat`、`chat_json`、`embed`，兼容 OpenAI 协议，带超时、重试、JSON 校验和 token 用量日志。未配置 `LLM_API_KEY` 时 `available()` 为假，调用方应降级。`LLM_TEMPERATURE` 可留空，推理类模型（如 kimi-k3）不接受该参数。
-- **定时任务**：`schedules` 与 `notifications` 表随 SQLite 迁移到 schema v10；后台线程每 `SCHEDULE_POLL_SECONDS` 秒扫描一次，到期后创建普通任务并推进 `next_run_at`，进程重启不丢。
-- **向量检索**：`backend/rag.py` 把文本分块、调用嵌入接口，向量写入 Chroma；SQLite FTS5 负责关键词检索，问答时两路结果用 RRF 融合，可按 `task_id` 过滤。
-- **沙箱依赖**：`scripts/sandbox_extras.sh` 在容器内建独立虚拟环境并安装 `pandas`、`matplotlib`、`scikit-learn`，默认不随部署执行。
-
-对应环境变量：`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`、`LLM_EMBEDDING_MODEL`、`LLM_TIMEOUT_SECONDS`、`LLM_MAX_RETRIES`、`SCHEDULE_POLL_SECONDS`、`SCHEDULE_MAX_PER_TICK`。
-
-`GET /tasks` 返回 `{items, total, page, page_size, pages, counts}`；`counts` 始终统计全量任务，不受筛选条件影响。取消运行中的任务在“步骤之间”生效，当前步骤不会被强制中断。
-
-`POST /tasks/batch` 接收 `{task_type, targets, batch_name}`，一行一个地址，单次最多 20 个。同一批任务共享 `_batch_id`，按批次号搜索即可筛出整批；详情里的“重跑本批”会按原地址重建一批任务。
-
-下载命名统一为 `类型_目标_时间_短ID`：单任务压缩包内每个文件都带这个前缀，批量包按该名字分目录，同名产物不会互相覆盖。
-
-当前可直接创建的任务示例：
+新版网页检查请求示例：
 
 ```json
 {
-  "task_type": "MOCK",
-  "params": {}
+  "task_type": "WEB_ACCEPTANCE",
+  "params": {
+    "url": "https://example.com",
+    "checks": ["navigation", "content", "images", "title"],
+    "expected_title": "Example Domain",
+    "check_options": {
+      "expected_domain": "example.com",
+      "expected_text": "Example Domain",
+      "title_mode": "exact"
+    }
+  }
 }
 ```
 
-网页资料整理示例：
+完整路由以运行服务的 `/docs` 和代码为准。通用约定见 [接口契约](docs/interface_contract.md)，新版检查字段见 [网页检查参数](docs/web_inspection.md)。
 
-```json
-{
-  "task_type": "WEB_DIGEST",
-  "params": {"url": "http://host.docker.internal:8000/ui/task_list.html"}
-}
-```
-
-CSV 分析使用 `POST /tasks/csv` 的 multipart 表单上传，字段名为 `files`（可重复，兼容旧字段 `file`），一次 1–5 个 `.csv`，单个不超过 5 MB、总计不超过 20 MB。单个文件生成完整画像与多张图表；多个文件按数据集分别分析，详情里用 tab 切换，每个数据集生成全部可用图表。
-
-仓库体检默认就会准备测试环境：克隆后按仓库的 `requires-python` 挑解释器，用 uv 在任务目录建 `.venv`，安装声明依赖、补 pytest，并尝试以可编辑方式安装项目本身。
-
-```json
-{
-  "task_type": "REPO_CHECK",
-  "params": {"repo_url": "https://github.com/pypa/sampleproject"}
-}
-```
-
-只想做浅层检查、跳过下载和安装时，显式传 `"install_deps": false`。安装结果写 `install-result.json`，安装失败时额外保留 `install.log`，结论写进 Markdown 报告。
-
-沙箱镜像自带 3.10 和 3.12。仓库要求 3.13 时，会先用 `uv python install` 现场补装；解释器下载默认走 npmmirror 镜像（`UV_PYTHON_INSTALL_MIRROR`），实测三秒内装好 3.13.6。补装失败才会降级：改用现有最高版本试跑，并在报告里注明结果仅供参考；要严格校验，传 `"allow_version_mismatch": false`。
-
-沙箱直连 PyPI 经常超时，默认已改用阿里云镜像（`UV_INDEX_URL`）；要恢复官方源，把它显式设为空字符串。镜像源只影响下载，不改变测试命令。
-
-完整字段与团队对接约定见 [docs/interface_contract.md](docs/interface_contract.md)。
-
-人工操作步骤见 [docs/manual_testing.md](docs/manual_testing.md)。
-
-服务器部署见 [docs/deployment.md](docs/deployment.md)。
-
-安全边界、信任模型与已知缺口见 [docs/security.md](docs/security.md)，命令注入、SSRF、幂等限流与超时兜底的改进方案见 [docs/security_hardening_plan.md](docs/security_hardening_plan.md)。
-
-当前阶段进展见 [docs/progress_report_2026-11-07.md](docs/progress_report_2026-11-07.md)，纯文本汇报见 [docs/progress_report_2026-11-07.txt](docs/progress_report_2026-11-07.txt)，上一阶段见 [docs/progress_report_2026-11-06.md](docs/progress_report_2026-11-06.md)。
-
-功能评估与进阶规划见 [docs/functional_assessment_2026-11-06.md](docs/functional_assessment_2026-11-06.md)。
-
-## 日志与排查
-
-调度器与接口按 JSON Lines 写日志，默认输出 `logs/boxpilot.jsonl`，单文件 5 MB、保留 3 份。查看最近事件：
-
-```powershell
-Get-Content .\logs\boxpilot.jsonl -Tail 20
-```
-
-按任务过滤：
-
-```powershell
-Select-String -Path .\logs\boxpilot.jsonl -Pattern '<task_id>'
-```
-
-每条记录含 `ts`、`level`、`logger`、`event`；任务事件额外带 `task_id`、`task_type`、`step`、`duration_ms`，失败事件还带 `error_code`、`error_message`。事件清单见 [docs/interface_contract.md](docs/interface_contract.md) 第 8 节。
-
-## 目录说明
+## 目录与文档
 
 ```text
-backend/
-  main.py            FastAPI 应用和公共路由装配
-  config.py          .env / 环境变量与持久化路径
-  db.py              TaskStore 协议与内存测试实现
-  sqlite_store.py    SQLite schema v10（任务、用户、KB、标签、调度、通知）
-  scheduler.py       状态机、固定步骤调度、取消与重试
-  task_chat.py       任务上下文对话与 CSV/对比问答
-  csv_analyzer.py    CSV 画像、列角色、视图与图表数据
-  llm.py             OpenAI 兼容 LLM/Embedding 网关与 fallback
-  rag.py             切片、Chroma 向量、FTS5 与 RRF 检索
-  logging_config.py  JSON Lines 结构化日志
-  sandbox_client.py  Shell/File/Browser 统一调用
-  routes_tasks.py    任务查询、取消/重试、清理、快照与导出
-  routes_csv.py      CSV multipart 上传接口
-  routes_kb.py       知识库、文档、RAG 问答与 SSE
-  routes_schedules.py 定时任务与通知
-  routes_tags.py     标签、批注与任务导出
-  models.py          Pydantic 数据契约
-  storage.py         本地任务产物存储
-  templates/         网页整理/对比、CSV、仓库体检、验收模板
-frontend/
-  login.*            登录与首次创建管理员
-  users.*            管理员账号管理页
-  kb.*               知识库与 RAG 问答页
-  schedules.*        定时任务页
-  create_task.*      旧创建页，已改为跳转到功能页
-  task_list.*        任务列表、创建弹窗、CSV/对比详情与产物预览
-  vendor/            ECharts 5.5.1 本地资源与许可证
-samples/             测试输入与样例
-artifacts/           程序运行产物，不提交真实数据
-logs/                结构化日志，不提交
-scripts/
-  init_db.py         schema 初始化入口（用 python -m scripts.init_db 运行）
-  create_user.py     创建管理员或普通账号
-  reindex_kb.py      重建知识库检索索引
-  sync_document_titles.py 同步文档语义标题
-  test_sandbox.py    真实沙箱冒烟测试
-tests/               单元测试、进阶用例与可选沙箱集成测试
-docs/                接口契约、部署与验收记录
+backend/                 FastAPI、配置、存储、任务调度、AI 与 RAG
+  templates/             网页整理/对比、CSV、仓库体检、网页验收模板
+  inspection.py          检查配置、规则判定与报告生成
+  inspection_worker.py   沙箱内浏览器观测执行器
+frontend/                原生 HTML/CSS/JavaScript 工作台
+  layout.js / layout.css 共享分栏与关闭交互
+  inspection.*           网页检查创建、结果及 AI 界面
+  version.json           前端资源版本与内容哈希
+  vendor/                本地图表资源与许可证
+scripts/                 初始化、账号、沙箱验证与发布辅助脚本
+  setup_inspection_sandbox.sh  新版网页检查运行环境安装
+  version_frontend.py         生成前端资源版本
+  check_frontend_release.py   校验已部署前端资源
+deploy/                  systemd、初始化脚本与反向代理示例
+tests/                   业务、接口、安全、检查规则及资源版本测试
+samples/                 演示输入
+docs/                    设计、接口、部署与阶段记录
+data/ artifacts/ logs/   运行数据、产物和日志，部署时使用独立持久化目录
 ```
 
-## 账号与登录
+- [网页检查与验收](docs/web_inspection.md)
+- [统一布局、刷新稳定性与版本一致性](docs/unified_layout.md)
+- [CSV 图表交互](docs/csv_chart_ux.md)
+- [知识库升级说明](docs/kb_upgrade_plan.md)
+- [SQLite 持久化与集成](docs/sqlite_integration.md)
+- [人工测试步骤](docs/manual_testing.md)
+- [部署与运维](docs/deployment.md)
+- [安全边界](docs/security.md)
 
-- 每个任务记录归属用户（`owner_id`）。普通用户只能看到、取消、重试、下载自己的任务；管理员可以查看全部任务。
-- 登录使用 HttpOnly + SameSite=Lax 的签名 Cookie，默认 7 天；密码用标准库 `scrypt` 加盐哈希，数据库里没有明文。
-- 首次部署打开 `/ui/login.html`，点“创建管理员”即可；之后管理员从侧栏“账号管理”进入 `/ui/users.html` 创建普通用户或管理员，也可以运行 `python -m scripts.create_user <用户名> <密码> [--admin]`。
-- 账号管理页与任务/知识库/定时任务页共用同一套外壳，管理员可以在行内重置密码或删除账号；不能删除当前登录账号，也不能删掉最后一个管理员。重置密码后旧密码立即失效，删除账号不会连带删除其历史任务。
-- 生产环境必须设置 `SESSION_SECRET`，否则每次重启都会让所有会话失效；开启 HTTPS 后再把 `SESSION_COOKIE_SECURE` 设为 `true`。
-- 数据库 schema 当前为 v10：包含任务/步骤/产物、用户、定时任务/通知、知识库/文档/消息/切片、标签/批注，以及 `tasks.owner_id` 数据隔离。迁移由 `backend/sqlite_store.py` 在启动时按 `PRAGMA user_version` 执行。
+`docs/` 中带历史日期的报告和早期设计文档保留作过程记录；当前功能以本 README、上述专项说明及代码为准。
 
-## 安全边界
+## 已知限制与排查
 
-- 沙箱端口只绑定本机回环地址。
-- 未登录时页面跳转到登录页，任务与产物接口返回 401；任务级接口统一校验 `owner_id`，越权访问按 404 处理。
-- Shell 命令经过危险模式检查，并限制在任务工作目录内执行；用户参数统一经 `quote_arg` 转义并拒绝控制字符。
-- 网页任务会解析域名并拒绝回环、内网、链路本地和云元数据地址，端口只允许 80/443。本机代理把域名解析成 `198.18.0.0/15` 的 fake-IP 时，可通过 `TRUST_PROXY_DNS=true` 放行；云服务器建议保持 `false`。
-- 相同任务参数在 300 秒内只创建一次；`POST /tasks` 与 `POST /tasks/csv` 按来源 IP 限流，超限返回 429。
-- 任务 ID、文件名和相对路径均做路径逃逸校验。
-- 下载只允许访问数据库/任务记录中已登记的产物。
-- 黑名单不是完整隔离。代码体检只应运行可信公开仓库和预设测试命令。
-
-## 部署
-
-服务器部署步骤见 [docs/deployment.md](docs/deployment.md)；仓库里的脚本与文档示例可能仍以 Caddy 为例，生产服务器当前使用 nginx，反向代理配置请按实际环境替换。一键脚本：
-
-```bash
-sudo REPO_URL=git@github.com:you/BoxPilot.git bash deploy/bootstrap.sh
-```
-
-脚本会把沙箱、后端和 systemd 服务装好，默认只监听 `127.0.0.1:8000`，再由 nginx 对外提供 HTTP/HTTPS。生产环境注意：
-
-- 环境变量放在 `/etc/boxpilot.env`，由 systemd `EnvironmentFile` 读取；源码包不包含 `.env`。
-- 必须显式设置 `DATABASE_PATH=/var/lib/boxpilot/data/boxpilot.db`。不设置时默认相对路径 `data/boxpilot.db` 会落到 `/opt/boxpilot/data/`，升级后看起来像“数据库被重置”。
-- 数据库、产物放在 `/var/lib/boxpilot`，不要随代码目录覆盖；升级前备份该目录。
-- `SESSION_SECRET` 必须固定；HTTPS 下再设置 `SESSION_COOKIE_SECURE=true`。
-
-## 已知限制
-
-- SQLite 默认运行于单进程、单 Worker。重启时中断任务标记为失败，可手动重试。详见 [SQLite 集成与验收](docs/sqlite_integration.md)。
-- 运行中任务的取消在步骤边界生效，正在执行的 Shell 或浏览器动作不会被强制终止。
-- 当前公开仓库体检可能受沙箱网络出口影响：克隆会失败重试，装依赖也可能超时；离线演示使用 `demo://python`。
-- 沙箱自带 Python 3.10 与 3.12；3.13 在任务开始时按需补装，镜像不可达时才会降级试跑并在报告里标注。
-- 网页对比的结论和语义标题依赖外部模型。未配置或连续请求失败时会降级为来源摘要（`degraded=true`），不会伪造结论；修复 `/etc/boxpilot.env` 中的模型配置并重启后重试任务即可。
+- 使用单进程、单 Worker，避免多个进程重复调度。重启中断的任务会标记失败，可手动重试；取消在步骤边界生效，当前动作不会立即终止。
+- 网页检查是有限时间、有限范围的观测，不能替代完整业务端到端测试、真机测试或人工视觉复核。页面反爬、登录要求和网络波动会影响结果，应结合证据判断。
+- 沙箱网络出口可能导致仓库克隆、解释器或依赖安装失败；报告会保留原因，仓库体检应仅用于可信仓库及预设命令。
+- URL 检查限制内网目标与危险地址，文件与下载校验路径和产物登记；生产仍需沙箱隔离及网络访问控制，具体见安全文档。
+- 出现“对话模型暂时不可用 / 未配置”时，核对实际运行进程的模型地址、密钥、主模型、备用模型和知识库模型配置，重启后再试；提交代码不会同步私人密钥。
+- 刷新后界面不一致时，先运行前端资源校验，再检查视口、浏览器缩放、保存的布局偏好及旧缓存。前端资源生成步骤应与部署一起执行。
+- 应用日志默认写入 `logs/boxpilot.jsonl`（5 MB × 3 轮转）；生产示例使用 `/var/lib/boxpilot/logs/boxpilot.jsonl`，也可用 `journalctl -u boxpilot -f` 查看服务日志。
