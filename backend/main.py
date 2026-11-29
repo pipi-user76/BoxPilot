@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from pathlib import Path
 import secrets
+import json
 import time
 from typing import Iterable
 from urllib.parse import quote
@@ -149,6 +150,8 @@ def create_app(
     app.state.session_secret = session_secret
     # 前端使用原生静态文件，不需要额外启动 Node 服务；访问 /ui 即可打开工作台。
     frontend_dir = Path(__file__).resolve().parents[1] / "frontend"
+    version_file=frontend_dir / 'version.json'
+    ui_version=json.loads(version_file.read_text(encoding='utf-8'))['version'] if version_file.is_file() else 'unversioned'
     if frontend_dir.is_dir():
         app.mount("/ui", StaticFiles(directory=frontend_dir, html=True), name="frontend")
 
@@ -158,6 +161,7 @@ def create_app(
         response = await call_next(request)
         if request.url.path.startswith("/ui/"):
             response.headers["Cache-Control"] = "no-store, must-revalidate"
+            response.headers['X-BoxPilot-UI-Version'] = ui_version
         return response
 
     # 仅限制“创建任务”的入口；列表轮询和健康检查不占用额度。

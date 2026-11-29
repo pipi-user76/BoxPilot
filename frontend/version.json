@@ -1,0 +1,26 @@
+{
+  "version": "764cdc390ac061e0",
+  "assets": {
+    "create_task.js": "17fdfe66e57f77492d4cfa0b47dfff9c1ddcfb4bcce5e8ba35301fb0d7a76e20",
+    "hero.js": "cd8a522b03c7719b2f42143a75cfb330e766653032919ac2088ad66e2f8bd17a",
+    "inspection.css": "67da20165f86421bda3dae44fda5d4888771f8c9f45b5a06327ce86a306b34ac",
+    "inspection.js": "ccc3c98bb5570a09815218181b9bdf369e464eaf9179cdb8025d6f37ba7d5967",
+    "kb.css": "385b78fc777f5293bbead1457bb8b0d499b47beda24620556bae3e45d320f158",
+    "kb.js": "4b662a6a8fc3943348b94f4ab75246cf4232eb21cc40aac299d97269075a25e4",
+    "kb_ingest.js": "5bd9d1ac93e7b1ccf23c3dc553453276357975576767a41f39384f66e80ea2b3",
+    "kb_page.js": "08b30446b98eb6228508181f738a15e4d1f281538a7a85b089d4d94735ee919c",
+    "layout.css": "82e14cef1880d4bceea624e88e859fa6ed101a6577dff00634657edc3ebf4d98",
+    "layout.js": "84ecbd7fd429e706c923ca67a7b006195686c58cdd97cd2da0810436f7fcb11a",
+    "login.css": "99694028484a6aadfb33786a149eaafa6cfaa6cc3c31f983db7b4232c8b61668",
+    "login.js": "e9a9e3d25c907729e0174f8b172db0993c0dcbf2e160b03057e72fe91028c2f1",
+    "nav.js": "8044668947fe6cd2907a058cf93c8f4960719e3235e5efe21de500021917a1d3",
+    "notifications.js": "bceedac78ad8b090e32a2ddb1bf5fcac6118b60dd0360554e0dfc440a2884ff0",
+    "schedules.css": "c223d88d5effb6d6cbb1a46a34c9cd4d12ea22bad794b54920449e42f52b171d",
+    "schedules.js": "66703e75c8040c6625506c3e0918e1f4c33f6f344353d0537f6882394d396644",
+    "styles.css": "dd173d343558168cd4e8f9bfee660c6f446b51ade3f13393cc91168be5fdd987",
+    "task_list.js": "83b1df654bfae14a393f541ab1eb8dd64fbeb6561597ead0af9306fcf35f1c60",
+    "users.css": "de6aa57a06d271f90935bc9c7767c8fcb40718d50d8829868d588ebdcce211b0",
+    "users.js": "8ba1cf3bb015fa7de62fd311243fed9991e822c781751077100283d04670983d",
+    "vendor/echarts.min.js": "e84270bd0cd5bdf60fefc26d00c2a391cb2e81f4d26a7a9ee16185a54773a3cf"
+  }
+}

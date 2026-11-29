@@ -1793,7 +1793,7 @@ async function selectTask(taskId) {
   });
   try {
     const task = await api(`/tasks/${encodeURIComponent(taskId)}`);
-    if(task.task_type === "WEB_ACCEPTANCE" && taskId !== selectedTaskId)return;
+    if(taskId !== selectedTaskId)return;
     lastDetailSignature = JSON.stringify(task);
     renderDetail(task);
   } catch (error) {
@@ -2741,19 +2741,17 @@ elements.createDialog.addEventListener("click", (event) => {
   if (event.target === elements.createDialog) elements.createDialog.close();
 });
 elements.previewClose.addEventListener("click", () => elements.previewDialog.close());
-document.addEventListener("click", (event) => {
-  if (event.target.closest("#detail-close")) {
-    if(currentTask?.task_type === "WEB_ACCEPTANCE")closeInspectionDetail();
-    else document.body.classList.remove("detail-open", "compare-open", "csv-open");
-  }
-});
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") {
-    if(currentTask?.task_type === "WEB_ACCEPTANCE"){
-      if(!document.querySelector('dialog[open]'))closeInspectionDetail();
-    }else document.body.classList.remove("detail-open", "compare-open", "csv-open");
-  }
-});
+function closeTaskDetail(){
+  selectedTaskId=null;currentTask=null;chatTaskId=null;lastDetailSignature='';
+  document.body.classList.remove('detail-open','inspection-open','compare-open','csv-open','layout-resizing');
+  document.querySelectorAll('.task-row[aria-current="true"]').forEach(row=>row.setAttribute('aria-current','false'));
+  const url=new URL(location.href);url.searchParams.delete('task');history.replaceState(null,'',url);
+  window.BoxPilotLayout?.refresh();
+}
+document.addEventListener('boxpilot:close-task',closeTaskDetail);
+document.addEventListener('click',event=>{if(event.target.closest('#detail-close'))closeTaskDetail();});
+document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!document.querySelector('dialog[open]'))closeTaskDetail();});
+
 elements.previewDialog.addEventListener("click", (event) => {
   if (event.target === elements.previewDialog) elements.previewDialog.close();
 });

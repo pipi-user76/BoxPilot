@@ -35,18 +35,6 @@ body.inspection-open .detail-meta {padding:12px;margin-bottom:10px;}
 .inspection-batch[open]>.field{margin-top:12px;}
 #create-dialog.is-inspection #create-batch-targets{box-sizing:border-box;display:block;width:100%;min-width:0;min-height:160px;padding:12px 14px;border:1px solid #d6deeb;border-radius:12px;background:#fff;font:inherit;line-height:1.65;color:#18324c;resize:vertical;}
 #create-dialog.is-inspection #create-batch-targets:focus{outline:0;border-color:#83a2ff;box-shadow:0 0 0 3px #2453e61f;}
-@media(min-width:1081px){body.inspection-open.detail-open .app-shell{grid-template-columns:72px var(--inspection-list-width,clamp(280px,25vw,480px)) minmax(0,1fr);}}
-body.inspection-page:not(.detail-open) #detail-panel{display:none;}
-body.inspection-page:not(.detail-open) .main>.content{max-width:none;width:100%;}
-@media(min-width:1081px){body.inspection-page:not(.detail-open) .app-shell{grid-template-columns:240px minmax(0,1fr);}body.inspection-open.detail-open .app-shell>.main{min-width:0;padding-left:0;padding-right:0;}body.inspection-open.detail-open .app-shell>.main>.content{padding-left:24px;padding-right:24px;}body.inspection-open.detail-open #detail-panel{min-width:0;overflow:hidden;}}
-body.inspection-open.detail-open #detail-close{display:grid!important;position:fixed;top:70px;right:18px;z-index:45;width:32px;height:32px;border:1px solid #d6deeb;background:#fff;border-radius:8px;cursor:pointer;}
-body.inspection-open.detail-open .detail-heading{padding-right:44px;}
-.inspection-splitter{position:fixed;top:56px;bottom:0;width:10px;z-index:35;cursor:col-resize;touch-action:none;}
-.inspection-splitter[hidden]{display:none;}
-.inspection-splitter::after{content:'';position:absolute;left:4px;top:0;bottom:0;width:2px;background:transparent;transition:background .15s;}
-.inspection-splitter:hover::after,.inspection-splitter:focus-visible::after,body.inspection-resizing .inspection-splitter::after{background:#2453e6;}
-.inspection-splitter:focus-visible{outline:2px solid #93b4ff;outline-offset:-2px;}
-body.inspection-resizing,body.inspection-resizing *{cursor:col-resize!important;user-select:none!important;}
 .inspection-mobile-tabs{display:none;}
 #inspection-footer-count{margin-right:auto;}
 @media(max-width:1400px){.inspection-workspace{grid-template-columns:minmax(0,1fr) 320px;gap:12px;}body.inspection-open .detail-meta{font-size:12px;}}
