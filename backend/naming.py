@@ -17,7 +17,7 @@ TYPE_LABELS: dict[TaskType, str] = {
     TaskType.WEB_COMPARE: "网页对比",
     TaskType.CSV_ANALYSIS: "CSV 数据分析",
     TaskType.REPO_CHECK: "代码仓库体检",
-    TaskType.WEB_ACCEPTANCE: "网页应用验收",
+    TaskType.WEB_ACCEPTANCE: "网页检查与验收",
     TaskType.MOCK: "开发验证",
 }
 

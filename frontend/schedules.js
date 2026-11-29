@@ -3,7 +3,7 @@ const TYPE_LABELS = {
   WEB_DIGEST: "网页资料整理",
   CSV_ANALYSIS: "CSV 数据分析",
   REPO_CHECK: "代码仓库体检",
-  WEB_ACCEPTANCE: "网页应用验收",
+  WEB_ACCEPTANCE: "网页检查与验收",
   MOCK: "开发验证",
 };
 

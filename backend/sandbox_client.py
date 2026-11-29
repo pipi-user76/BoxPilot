@@ -62,6 +62,26 @@ class SandboxAdapter:
         except Exception as exc:  # SDK can surface transport and validation errors
             return self._exception_failure(exc)
 
+    def inspect_webpage(self, task_id: str, config: dict[str, Any]) -> dict[str, Any]:
+        """仅验收 v2 使用；固定执行器与配置分别上传，参数不拼入命令。"""
+        source = Path(__file__).with_name('inspection_worker.py')
+        try:
+            for result in (
+                self.upload_file(task_id, source, 'inspection_worker.py'),
+                self.write_text_file(task_id, 'inspection-input.json', json.dumps(config, ensure_ascii=False)),
+            ):
+                if not result['success']: return {'error':result['error']['message'],'views':{}}
+            validate_task_id(task_id)
+            command='if test -x /home/gem/boxpilot-inspection-venv/bin/python; then /home/gem/boxpilot-inspection-venv/bin/python inspection_worker.py inspection-input.json inspection-raw.json; else python inspection_worker.py inspection-input.json inspection-raw.json; fi'
+            result=self.exec_shell(command,task_id,timeout_s=200)
+            if not result['success']: return {'error':result['error']['message'],'views':{}}
+            result=self.read_text_file(task_id,'inspection-raw.json')
+            if not result['success']:return {'error':result['error']['message'],'views':{}}
+            data=result['data']
+            return json.loads(data.get('content','') if isinstance(data,dict) else data)
+        except Exception as exc:
+            return {'error':f'检查执行器未完成：{type(exc).__name__}: {str(exc)[:500]}','views':{}}
+
     def task_workdir(self, task_id: str) -> str:
         """返回经过校验的任务工作目录，禁止调用方传入任意绝对路径。"""
         validate_task_id(task_id)

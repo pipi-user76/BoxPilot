@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from backend.inspection import validate_config, evaluate, write_reports, LABELS
 from datetime import datetime, timezone
 
 from backend.config import settings
@@ -33,6 +34,13 @@ class WebAcceptTemplate:
 
     def _validate_input(self, context: TaskContext) -> StepOutcome:
         """URL 和预期标题都是必填字段，并在这里完成 URL 安全校验。"""
+        if 'checks' in context.params:
+            try:
+                context.state['inspection_config'] = validate_config(context.params)
+            except (ValueError, TypeError) as exc:
+                raise StepExecutionError('VALIDATION_ERROR', str(exc)) from exc
+            guard_url(context)
+            return StepOutcome(output='检查配置通过：'+', '.join(context.state['inspection_config']['checks']))
         expected_title = str(context.params.get("expected_title", "")).strip()
         if not expected_title:
             raise StepExecutionError("VALIDATION_ERROR", "expected_title is required")
@@ -42,6 +50,11 @@ class WebAcceptTemplate:
 
     def _open_page(self, context: TaskContext) -> StepOutcome:
         """打开页面并保存导航元数据，标题不匹配暂不抛出错误。"""
+        if 'inspection_config' in context.state:
+            cfg = dict(context.state['inspection_config'], url=context.state['url'], trust_proxy_dns=settings.TRUST_PROXY_DNS)
+            raw = self.sandbox.inspect_webpage(context.task_id, cfg)
+            context.state['inspection_raw'] = raw
+            return StepOutcome(output='已执行所选检查；具体覆盖范围与异常见报告')
         result = self.sandbox.navigate(context.state["url"], timeout_s=self.timeout_s)
         if not result["success"]:
             error = result["error"]
@@ -59,6 +72,18 @@ class WebAcceptTemplate:
     def _capture_screenshot(self, context: TaskContext) -> StepOutcome:
         """截图写入任务目录，并记录非空产物供调度器统一登记。"""
         task_dir = context.artifact_store.ensure_task_dir(context.task_id)
+        if 'inspection_config' in context.state:
+            specs=[]
+            for view in context.state['inspection_raw'].get('views', {}).values():
+                name=view.get('screenshot')
+                if name not in ('page.png', 'mobile.png'): continue
+                res=self.sandbox.download_file(context.task_id,name,task_dir/name)
+                if res['success'] and (task_dir/name).is_file() and (task_dir/name).stat().st_size:
+                    specs.append(ArtifactSpec(name,'image/png',(task_dir/name).stat().st_size))
+                else:
+                    view['screenshot_error']='截图下载失败，证据缺失'
+            context.state['inspection_screenshots']=specs
+            return StepOutcome(output=f'已保存 {len(specs)} 份真实截图',artifacts=specs)
         screenshot_path = task_dir / "page.png"
         result = self.sandbox.take_screenshot(screenshot_path, full_page=False)
         if not result["success"]:
@@ -74,6 +99,14 @@ class WebAcceptTemplate:
 
     def _write_report(self, context: TaskContext) -> StepOutcome:
         """标题使用空白归一和大小写无关比较，结果写入 acceptance.json。"""
+        if 'inspection_config' in context.state:
+            report=evaluate(context.state['inspection_config'],context.state['inspection_raw'],context.state['url'])
+            report['checked_at']=datetime.now(timezone.utc).isoformat(timespec='seconds')
+            report['screenshot_bytes']=next((s.size_bytes for s in context.state.get('inspection_screenshots',[]) if s.filename=='page.png'),0)
+            report['screenshot_errors']=[v['screenshot_error'] for v in context.state['inspection_raw'].get('views',{}).values() if v.get('screenshot_error')]
+            specs=write_reports(context,report)
+            return StepOutcome(output='所选检查：'+LABELS[report['overall']],artifacts=specs,
+                result=dict(report,kind='web_acceptance',message='所选检查：'+LABELS[report['overall']]))
         expected = " ".join(context.state["expected_title"].split()).casefold()
         actual = " ".join(context.state["actual_title"].split()).casefold()
         passed = bool(actual) and actual == expected

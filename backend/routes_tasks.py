@@ -152,6 +152,11 @@ def create_task(
                 "message": f"task type {payload.task_type.value} is not registered yet",
             },
         )
+    if payload.task_type == TaskType.WEB_ACCEPTANCE and 'checks' in payload.params:
+        from backend.inspection import validate_config
+        try: validate_config(payload.params)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail={'code':'VALIDATION_ERROR','message':str(exc)}) from exc
     store = _store(request)
     dedupe_key = build_dedupe_key(payload.task_type, payload.params)
     task = store.create_task(
@@ -209,6 +214,11 @@ def create_batch(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"code": "VALIDATION_ERROR", "message": "没有可用的地址"},
         )
+    if payload.task_type == TaskType.WEB_ACCEPTANCE and payload.inspection_params:
+        from backend.inspection import validate_config
+        try: validate_config(payload.inspection_params)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail={'code':'VALIDATION_ERROR','message':str(exc)}) from exc
     param_key = "repo_url" if payload.task_type == TaskType.REPO_CHECK else "url"
     batch_id = uuid4().hex[:12]
     batch_name = payload.batch_name.strip()
@@ -219,6 +229,8 @@ def create_batch(
     deduplicated = 0
     for target in targets:
         params = {param_key: target, "_batch_id": batch_id, "_batch_name": batch_name}
+        if payload.task_type == TaskType.WEB_ACCEPTANCE:
+            params.update({k:v for k,v in payload.inspection_params.items() if k in ('checks','check_options','expected_title')})
         task = store.create_task(
             payload.task_type,
             params,

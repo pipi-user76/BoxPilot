@@ -9,7 +9,7 @@ const taskTypeLabels = {
   WEB_DIGEST: "网页资料整理",
   WEB_COMPARE: "网页对比",
   REPO_CHECK: "代码仓库体检",
-  WEB_ACCEPTANCE: "网页应用验收",
+  WEB_ACCEPTANCE: "网页检查与验收",
 };
 
 const statusLabels = {
@@ -77,9 +77,9 @@ const FEATURE_META = {
     create: "新建代码仓库体检任务",
   },
   WEB_ACCEPTANCE: {
-    title: "网页应用验收",
-    note: "核对页面标题与状态码，并留存整页截图。",
-    create: "新建网页应用验收任务",
+    title: "网页检查与验收",
+    note: "按所选目标检查页面、资源、布局与耗时，保留问题证据。",
+    create: "新建网页检查与验收任务",
   },
 };
 
@@ -349,8 +349,11 @@ function renderRow(task) {
     name.append(tagRow);
   }
   name.append(element("span", "task-meta", `${shortId(task.id)}${attemptText}`));
+  if(task.task_type === "WEB_ACCEPTANCE" && task.result?.summary?.report_version === 2) {
+    name.append(element("span","inspection-list-result",`检查结论：${inspectionStatus[task.result.summary.overall]} · ${(task.result.summary.issues||[]).length} 个问题`));
+  }
 
-  const badge = element("span", "status-badge", statusLabels[task.status] || task.status);
+  const badge = element("span", "status-badge", task.task_type === "WEB_ACCEPTANCE" && task.status === "SUCCESS" ? "执行完成" : statusLabels[task.status] || task.status);
   badge.dataset.status = task.status;
 
   main.append(name);
@@ -625,6 +628,14 @@ function renderChatMessage(message) {
     appendChatInline(body, content);
   } else {
     body.textContent = content;
+  }
+  if(currentTask?.task_type === "WEB_ACCEPTANCE") {
+    const known=currentTask.result?.summary?.issues||[];
+    const matches=[...content.matchAll(/\[(I-\d{3})\]/g)].map(m=>known.find(i=>i.id===m[1])).filter(Boolean);
+    [...new Map(matches.map(i=>[i.id,i])).values()].forEach(i=>{
+      const b=element("button","button secondary small",`[${i.id}] 查看证据`);
+      b.type="button";b.dataset.inspectionCitation=i.check;body.append(b);
+    });
   }
   row.append(body);
   return row;
@@ -1591,6 +1602,7 @@ function stepSection(task) {
 
 function renderDetail(task) {
   currentTask = task;
+  document.body.classList.remove("inspection-open");
   const tab = state.detailTab || "overview";
   elements.detail.replaceChildren();
   const close = element("button", "icon-button detail-close", "×");
@@ -1615,7 +1627,7 @@ function renderDetail(task) {
     ),
     element("p", "detail-id", `任务 ${shortId(task.id)}`),
   );
-  const badge = element("span", "status-badge", statusLabels[task.status] || task.status);
+  const badge = element("span", "status-badge", task.task_type === "WEB_ACCEPTANCE" && task.status === "SUCCESS" ? "执行完成" : statusLabels[task.status] || task.status);
   badge.dataset.status = task.status;
   heading.append(headingText, badge);
 
@@ -1656,6 +1668,15 @@ function renderDetail(task) {
     });
     tabs.append(button);
   });
+
+  if (task.task_type === "WEB_ACCEPTANCE") {
+    document.body.classList.remove("compare-open", "csv-open");
+    document.body.classList.add("inspection-open", "detail-open");
+    content.append(heading, meta, detailActions, renderInspectionWorkspace(task));
+    elements.detail.append(content);
+    loadTaskChat(task.id);
+    return;
+  }
 
   if (task.task_type === "CSV_ANALYSIS") {
     document.body.classList.remove("compare-open");
@@ -1772,6 +1793,7 @@ async function selectTask(taskId) {
   });
   try {
     const task = await api(`/tasks/${encodeURIComponent(taskId)}`);
+    if(task.task_type === "WEB_ACCEPTANCE" && taskId !== selectedTaskId)return;
     lastDetailSignature = JSON.stringify(task);
     renderDetail(task);
   } catch (error) {
@@ -1913,6 +1935,7 @@ async function rerunBatch(task) {
         task_type: task.task_type,
         targets,
         batch_name: batchName(task),
+        ...(task.task_type === "WEB_ACCEPTANCE" ? { inspection_params: {checks:task.params.checks,check_options:task.params.check_options,expected_title:task.params.expected_title} } : {}),
       }),
     });
     window.location.assign(`task_list.html?q=${encodeURIComponent(created.batch_id)}`);
@@ -2103,6 +2126,9 @@ let csvCreateFiles = [];
 
 function renderCreateFields(type) {
   elements.createFields.replaceChildren();
+  elements.createDialog.classList.remove("is-inspection");
+  document.getElementById('inspection-footer-count')?.remove();
+  document.getElementById('create-submit').textContent='提交任务';
   elements.createDialog.classList.toggle("is-csv", type === "CSV_ANALYSIS");
   const config = FEATURE_META[type];
   elements.createTitle.textContent = config ? config.create : "新建任务";
@@ -2335,14 +2361,7 @@ function renderCreateFields(type) {
   }
 
   if (type === "WEB_ACCEPTANCE") {
-    const url = input("https://example.com");
-    url.id = "create-url";
-    const title = input("页面标题应包含的文字");
-    title.id = "create-expected-title";
-    elements.createFields.append(
-      group("01", "目标页面", [field("网页地址", url)]),
-      group("02", "验收条件", [field("预期标题", title, "为空时只记录页面标题和状态码。")]),
-    );
+    inspectionCreate(group, field, input, tagEditor);
     return;
   }
 
@@ -2597,6 +2616,7 @@ async function submitCreate(event) {
       return fail(type === "REPO_CHECK" ? "请填写仓库地址。" : "请填写网页地址。");
     }
 
+    const inspectionParams = type === "WEB_ACCEPTANCE" ? readInspectionParams() : null;
     if (targets.length) {
       const created = await api("/tasks/batch", {
         method: "POST",
@@ -2604,6 +2624,7 @@ async function submitCreate(event) {
           task_type: type,
           targets: primary && !targets.includes(primary) ? [primary, ...targets] : targets,
           batch_name: batchName,
+          ...(inspectionParams ? { inspection_params: inspectionParams } : {}),
         }),
       });
       const batchTags = [...document.querySelectorAll("#create-tag-chips .tag-chip")].map((chip) => chip.dataset.name);
@@ -2618,7 +2639,7 @@ async function submitCreate(event) {
     }
 
     const params = type === "REPO_CHECK" ? { repo_url: repo } : { url };
-    if (type === "WEB_ACCEPTANCE" && expected) params.expected_title = expected;
+    if (inspectionParams) Object.assign(params, inspectionParams);
     if (type === "WEB_DIGEST") {
       const goalSelect = document.querySelector("#create-goal");
       const customGoal = document.querySelector("#create-goal-custom");
@@ -2721,10 +2742,17 @@ elements.createDialog.addEventListener("click", (event) => {
 });
 elements.previewClose.addEventListener("click", () => elements.previewDialog.close());
 document.addEventListener("click", (event) => {
-  if (event.target.closest("#detail-close")) document.body.classList.remove("detail-open", "compare-open", "csv-open");
+  if (event.target.closest("#detail-close")) {
+    if(currentTask?.task_type === "WEB_ACCEPTANCE")closeInspectionDetail();
+    else document.body.classList.remove("detail-open", "compare-open", "csv-open");
+  }
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") document.body.classList.remove("detail-open", "compare-open", "csv-open");
+  if (event.key === "Escape") {
+    if(currentTask?.task_type === "WEB_ACCEPTANCE"){
+      if(!document.querySelector('dialog[open]'))closeInspectionDetail();
+    }else document.body.classList.remove("detail-open", "compare-open", "csv-open");
+  }
 });
 elements.previewDialog.addEventListener("click", (event) => {
   if (event.target === elements.previewDialog) elements.previewDialog.close();

@@ -161,6 +161,7 @@ class BatchCreateRequest(BaseModel):
     task_type: TaskType
     targets: list[str] = Field(min_length=1, max_length=20)
     batch_name: str = Field(default="", max_length=40)
+    inspection_params: dict[str, Any] = Field(default_factory=dict)
 
 
 class BatchCreateItem(BaseModel):
