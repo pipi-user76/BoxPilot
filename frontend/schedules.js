@@ -86,7 +86,16 @@ function renderFields(type, params = {}) {
   const field = (label, id, value, placeholder) =>
     `<label class="field"><span class="field-label">${label}</span>
       <input id="${id}" value="${value ? String(value).replace(/"/g, "&quot;") : ""}" placeholder="${placeholder}"></label>`;
-  if (type === "WEB_DIGEST") {
+  if (type === "CSV_ANALYSIS") {
+    box.innerHTML = '<label class="field"><span class="field-label">CSV 来源任务</span><select id="param-csv-source"><option value="">正在加载…</option></select></label><p class="detail-note">选择本人已上传 CSV 的分析任务。创建时保存独立输入快照，每次定时执行重新分析该快照；更新数据请编辑并重新选择来源。</p>';
+    const target=$('#param-csv-source');
+    api('/tasks?task_type=CSV_ANALYSIS&page_size=100').then(r=>r.json()).then(data=>{
+      const select=$('#param-csv-source');if(!select||select!==target)return;select.replaceChildren(new Option('请选择已上传 CSV 的任务',''));
+      (data.items||[]).forEach(task=>select.add(new Option(`${task.params.source_filename||'CSV'} · ${task.id.slice(0,8)}`,task.id)));
+      if(params.csv_source_task_id&&!Array.from(select.options).some(o=>o.value===params.csv_source_task_id))select.add(new Option('已保存的输入快照',params.csv_source_task_id));
+      select.value=params.csv_source_task_id||'';
+    }).catch(()=>{const select=$('#param-csv-source');if(select)select.replaceChildren(new Option('来源加载失败，请重新打开弹窗',''));});
+  } else if (type === "WEB_DIGEST") {
     box.innerHTML = field("网页地址", "param-url", params.url, "https://example.com");
   } else if (type === "REPO_CHECK") {
     box.innerHTML = field("仓库地址", "param-repo", params.repo_url, "https://github.com/owner/repo");
@@ -100,6 +109,7 @@ function renderFields(type, params = {}) {
 }
 
 function collectParams(type) {
+  if (type === "CSV_ANALYSIS") return {csv_source_task_id:$('#param-csv-source')?.value||''};
   if (type === "WEB_DIGEST") return { url: $("#param-url").value.trim() };
   if (type === "REPO_CHECK") return { repo_url: $("#param-repo").value.trim() };
   if (type === "WEB_ACCEPTANCE") {
@@ -114,6 +124,8 @@ function openDialog(record = null) {
   $("#schedule-dialog-title").textContent = record ? "编辑定时任务" : "新建定时任务";
   $("#schedule-submit").textContent = record ? "保存" : "创建";
   $("#schedule-name").value = record ? record.name : "";
+  const legacy=$('#schedule-type option[value="MOCK"]');if(legacy)legacy.remove();
+  if(record?.task_type==='MOCK')$('#schedule-type').add(new Option('开发验证（历史任务）','MOCK'));
   $("#schedule-type").value = record ? record.task_type : "WEB_DIGEST";
   $("#schedule-type").disabled = Boolean(record);
   renderFields(record ? record.task_type : "WEB_DIGEST", record ? record.params : {});
@@ -157,6 +169,7 @@ async function submit(event) {
     name: $("#schedule-name").value.trim(),
   };
   const missing =
+    (type === "CSV_ANALYSIS" && !payload.params.csv_source_task_id) ||
     (type === "WEB_DIGEST" && !payload.params.url) ||
     (type === "REPO_CHECK" && !payload.params.repo_url) ||
     (type === "WEB_ACCEPTANCE" && (!payload.params.url || !payload.params.expected_title)) ||

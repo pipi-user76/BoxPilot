@@ -36,6 +36,7 @@
   }
 
   async function load() {
+    if (window.BoxPilotNavigationActive === false || document.hidden) return;
     try {
       const response = await fetch("/notifications?limit=8", { headers: { Accept: "application/json" } });
       if (!response.ok) return;

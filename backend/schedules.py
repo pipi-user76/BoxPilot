@@ -18,6 +18,7 @@ from backend.models import (
     ScheduleRecord,
     TaskRecord,
     TaskType,
+    TaskStatus,
     utc_now,
 )
 
@@ -148,6 +149,17 @@ class ScheduleRunner:
             return None
         upcoming = next_run_for(record.cron, moment)
         self.store.mark_schedule_run(record.id, moment, upcoming, task.id)
+        if record.task_type == TaskType.CSV_ANALYSIS:
+            try:
+                storage = self.task_runner.artifact_store
+                snapshot = record.params['_csv_snapshot']
+                for source in record.params['sources']:
+                    data=storage.resolve(snapshot,source['artifact']).read_bytes()
+                    storage.write_bytes(task.id,source['artifact'],data,'text/csv')
+            except (OSError, ValueError, KeyError, AttributeError) as exc:
+                self.store.start_task(task.id)
+                self.store.finish_task(task.id,TaskStatus.FAILED,None,'CSV_INPUT_UNAVAILABLE','定时任务的 CSV 输入快照不可用，请编辑定时任务重新选择来源。')
+                return self.store.get_task(task.id)
         threading.Thread(
             target=self.task_runner.run, args=(task.id,), daemon=True
         ).start()

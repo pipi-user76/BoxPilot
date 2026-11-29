@@ -1,5 +1,5 @@
 {
-  "version": "a0d4175e83a34279",
+  "version": "27db89deb82644ae",
   "assets": {
     "create_task.js": "17fdfe66e57f77492d4cfa0b47dfff9c1ddcfb4bcce5e8ba35301fb0d7a76e20",
     "hero.js": "cd8a522b03c7719b2f42143a75cfb330e766653032919ac2088ad66e2f8bd17a",
@@ -13,14 +13,15 @@
     "layout.js": "84ecbd7fd429e706c923ca67a7b006195686c58cdd97cd2da0810436f7fcb11a",
     "login.css": "99694028484a6aadfb33786a149eaafa6cfaa6cc3c31f983db7b4232c8b61668",
     "login.js": "e9a9e3d25c907729e0174f8b172db0993c0dcbf2e160b03057e72fe91028c2f1",
-    "nav.js": "8044668947fe6cd2907a058cf93c8f4960719e3235e5efe21de500021917a1d3",
-    "notifications.js": "bceedac78ad8b090e32a2ddb1bf5fcac6118b60dd0360554e0dfc440a2884ff0",
+    "nav.js": "683004c3f27f767767b3dd2a5591f4328e1466a31f5f424f4dee0b5394994c3d",
+    "notifications.js": "a065b0bd93b2f71c03fab4aff722fc7359abe9347d6ef7bf05fa8f42a2287a33",
     "schedules.css": "c223d88d5effb6d6cbb1a46a34c9cd4d12ea22bad794b54920449e42f52b171d",
-    "schedules.js": "66703e75c8040c6625506c3e0918e1f4c33f6f344353d0537f6882394d396644",
+    "schedules.js": "1f7b4239c93d37c27167480a5bc6c44d59fe1bc44d8eb4f1eaea48ceb6826ab7",
     "styles.css": "dada9fef7fcea2669c4b92cef3dd6aa7bfb2a9dd99e6a28860fb693b96c1568b",
-    "task_list.js": "8e0a900d22900e8381317c2b1636f4839b5303ad891346f88a9019d24a26edf2",
+    "task_list.js": "f994200b7d7714e49f262d9b95e64adffaa0a62c1026d7771aa9c477633ec3dd",
     "users.css": "de6aa57a06d271f90935bc9c7767c8fcb40718d50d8829868d588ebdcce211b0",
     "users.js": "8ba1cf3bb015fa7de62fd311243fed9991e822c781751077100283d04670983d",
+    "workspace.js": "17c0d57f21de0744ba66e5ebb69e1e84fccbe8a35c50037a54b9b05f17e08106",
     "vendor/echarts.min.js": "e84270bd0cd5bdf60fefc26d00c2a391cb2e81f4d26a7a9ee16185a54773a3cf"
   }
 }

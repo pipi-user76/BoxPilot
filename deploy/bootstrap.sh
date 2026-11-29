@@ -67,6 +67,10 @@ else
 fi
 
 log "安装 uv"
+log "准备网页检查运行环境"
+docker cp "$APP_DIR/scripts/setup_inspection_sandbox.sh" "$SANDBOX_NAME:/home/gem/setup-inspection.sh"
+docker exec "$SANDBOX_NAME" sh /home/gem/setup-inspection.sh
+
 if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
   install -m 0755 /root/.local/bin/uv /usr/local/bin/uv

@@ -1871,12 +1871,16 @@ async function refreshDetailIfNeeded() {
 
 function scheduleRefresh() {
   window.clearTimeout(refreshTimer);
-  if (document.hidden) return;
+  if (document.hidden || window.BoxPilotNavigationActive === false) return;
   refreshTimer = window.setTimeout(() => refresh(), 3000);
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refresh();
+  if (!document.hidden && window.BoxPilotNavigationActive !== false) refresh();
+});
+document.addEventListener('boxpilot:visibility', event => {
+  if (event.detail.active) refresh();
+  else window.clearTimeout(refreshTimer);
 });
 
 async function refresh() {

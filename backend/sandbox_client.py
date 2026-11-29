@@ -72,8 +72,15 @@ class SandboxAdapter:
             ):
                 if not result['success']: return {'error':result['error']['message'],'views':{}}
             validate_task_id(task_id)
-            command='if test -x /home/gem/boxpilot-inspection-venv/bin/python; then /home/gem/boxpilot-inspection-venv/bin/python inspection_worker.py inspection-input.json inspection-raw.json; else python inspection_worker.py inspection-input.json inspection-raw.json; fi'
-            result=self.exec_shell(command,task_id,timeout_s=200)
+            setup = Path(__file__).resolve().parents[1] / 'scripts/setup_inspection_sandbox.sh'
+            uploaded = self.write_text_file(task_id, 'setup-inspection.sh', setup.read_text(encoding='utf-8-sig').replace('\r\n','\n').replace('\r','\n'))
+            if not uploaded['success']:
+                return {'error': '检查环境准备脚本上传失败：'+uploaded['error']['message'], 'views': {}}
+            prepared = self.exec_shell('sh setup-inspection.sh', task_id, timeout_s=60)
+            if not prepared['success']:
+                return {'error': '检查环境未就绪，请管理员执行 scripts/setup_inspection_sandbox.sh：'+prepared['error']['message'], 'views': {}}
+            command='/home/gem/boxpilot-inspection-venv/bin/python inspection_worker.py inspection-input.json inspection-raw.json'
+            result=self.exec_shell(command,task_id,timeout_s=170)
             if not result['success']: return {'error':result['error']['message'],'views':{}}
             result=self.read_text_file(task_id,'inspection-raw.json')
             if not result['success']:return {'error':result['error']['message'],'views':{}}

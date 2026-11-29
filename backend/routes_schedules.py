@@ -5,6 +5,7 @@
 """
 
 from __future__ import annotations
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, status
 
@@ -17,6 +18,7 @@ from backend.models import (
     TaskRecord,
     UserRecord,
     utc_now,
+    TaskType,
 )
 from backend.schedules import next_run_for
 
@@ -66,6 +68,38 @@ def _validate_cron(expression: str):
         ) from exc
 
 
+def _prepare_csv(payload, request, previous=None):
+    if payload.task_type != TaskType.CSV_ANALYSIS:
+        return
+    source_id = payload.params.get('csv_source_task_id')
+    if previous and previous.task_type == TaskType.CSV_ANALYSIS and source_id == previous.params.get('csv_source_task_id'):
+        payload.params = dict(previous.params)
+        return
+    source = _store(request).get_task(source_id) if isinstance(source_id, str) else None
+    if source is None or source.task_type != TaskType.CSV_ANALYSIS or source.owner_id != _user(request).id:
+        raise HTTPException(422, detail={'code':'CSV_SOURCE_REQUIRED','message':'请选择本人已上传 CSV 的分析任务。'})
+    storage = request.app.state.artifact_store
+    sources = source.params.get('sources') or [{'name':source.params.get('source_filename','input.csv'), 'artifact':source.params.get('csv_filename','input.csv')}]
+    try:
+        if not 1 <= len(sources) <= 5: raise ValueError('invalid source count')
+        inputs = [(item, storage.resolve(source.id, item['artifact']).read_bytes()) for item in sources]
+        if any(not data or len(data)>5*1024*1024 for _,data in inputs) or sum(len(data) for _,data in inputs)>20*1024*1024:
+            raise ValueError('CSV size limit')
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(422, detail={'code':'CSV_INPUT_UNAVAILABLE','message':'来源 CSV 文件缺失、无法读取或超出限制，请重新上传 CSV。'}) from exc
+    snapshot = 'schedule-' + uuid4().hex
+    specs=[]
+    try:
+        for i,(item,data) in enumerate(inputs):
+            filename='input.csv' if len(inputs)==1 else f'input-{i+1:02d}.csv'
+            storage.write_bytes(snapshot,filename,data,'text/csv')
+            specs.append({'name':item.get('name',filename),'artifact':filename})
+    except OSError as exc:
+        storage.delete_task_dir(snapshot)
+        raise HTTPException(503, detail={'code':'CSV_SNAPSHOT_FAILED','message':'无法保存定时任务的 CSV 输入快照。'}) from exc
+    payload.params={'csv_source_task_id':source.id,'_csv_snapshot':snapshot,'sources':specs,'source_filename':source.params.get('source_filename','input.csv')}
+
+
 @router.get("", response_model=list[ScheduleRecord])
 def list_schedules(request: Request) -> list[ScheduleRecord]:
     return _store(request).list_schedules(_owner(request))
@@ -74,6 +108,7 @@ def list_schedules(request: Request) -> list[ScheduleRecord]:
 @router.post("", response_model=ScheduleRecord, status_code=status.HTTP_201_CREATED)
 def create_schedule(payload: ScheduleCreate, request: Request) -> ScheduleRecord:
     _validate_cron(payload.cron)
+    _prepare_csv(payload, request)
     templates = getattr(request.app.state, "templates", {})
     if templates and payload.task_type not in templates:
         raise HTTPException(
@@ -121,8 +156,9 @@ def update_schedule(
 def edit_schedule(
     schedule_id: str, payload: ScheduleCreate, request: Request
 ) -> ScheduleRecord:
-    _scoped(request, schedule_id)
+    previous = _scoped(request, schedule_id)
     next_at = _validate_cron(payload.cron)
+    _prepare_csv(payload, request, previous)
     templates = getattr(request.app.state, "templates", {})
     if templates and payload.task_type not in templates:
         raise HTTPException(
