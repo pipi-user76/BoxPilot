@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,7 +28,7 @@ class ArtifactStore:
         """创建任务目录前校验 task_id，防止 `../` 跳出 artifacts 根目录。"""
         validate_task_id(task_id)
         path = (self.root / task_id).resolve()
-        if self.root not in path.parents and path != self.root:
+        if path != self.root / task_id:
             raise ValueError("task directory escapes artifact root")
         path.mkdir(parents=True, exist_ok=True)
         return path
@@ -59,9 +60,13 @@ class ArtifactStore:
         relative = safe_relative_path(relative_path)
         path = (self.root / task_id / relative).resolve()
         task_root = (self.root / task_id).resolve()
-        if task_root not in path.parents:
+        if task_root != self.root / task_id or task_root not in path.parents:
             raise ValueError("artifact path escapes task directory")
-        if not path.is_file():
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(relative_path) from exc
+        if not stat.S_ISREG(mode):
             raise FileNotFoundError(relative_path)
         return path
 

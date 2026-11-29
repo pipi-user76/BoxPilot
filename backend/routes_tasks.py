@@ -7,6 +7,7 @@ TaskRunner 完成，任务数据由 TaskStore 保存。
 from __future__ import annotations
 
 import io
+import json
 import math
 import zipfile
 from datetime import timedelta
@@ -413,22 +414,34 @@ def _archive_response(ids: list[str], request: Request) -> StreamingResponse:
     single = len(tasks) == 1
     buffer = io.BytesIO()
     written = 0
+    unavailable: list[dict[str, str]] = []
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for task in tasks:
             stem = stems[task.id]
             for artifact in task.artifacts:
                 try:
                     path = artifact_store.resolve(task.id, artifact.relative_path)
-                except (FileNotFoundError, ValueError):
+                    # 先读取再写入 ZIP，避免失败文件在压缩包中留下空文件。
+                    content = path.read_bytes()
+                except (OSError, ValueError):
+                    unavailable.append({"task_id": task.id, "filename": artifact.filename})
                     continue
                 # 单任务下载把任务名带进每个文件，解压后同类任务不会互相覆盖。
                 arcname = f"{stem}_{artifact.filename}" if single else f"{stem}/{artifact.filename}"
-                archive.write(path, arcname)
+                archive.writestr(arcname, content)
                 written += 1
+        if unavailable and written:
+            archive.writestr("_unavailable-artifacts.json", json.dumps({
+                "message": "此压缩包不完整，以下产物未能读取；请检查产物目录配置、历史文件迁移与权限。",
+                "artifacts": unavailable,
+            }, ensure_ascii=False, indent=2))
     if written == 0:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "NO_ARTIFACTS", "message": "选中的任务没有可下载的产物"},
+            detail={"code": "NO_ARTIFACTS", "message": (
+                "任务有产物记录，但对应文件无法读取。请管理员检查 ARTIFACT_ROOT、历史产物迁移与文件权限；更新源码不会恢复历史文件。"
+                if unavailable else "选中的任务没有可下载的产物"
+            )},
         )
     buffer.seek(0)
     if single:
@@ -440,7 +453,10 @@ def _archive_response(ids: list[str], request: Request) -> StreamingResponse:
     return StreamingResponse(
         buffer,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-BoxPilot-Archive-Incomplete": "true" if unavailable else "false",
+        },
     )
 
 
@@ -489,12 +505,34 @@ def _resolve_artifact(artifact_id: str, request: Request) -> tuple[TaskRecord, A
         )
     try:
         path = _artifact_store(request).resolve(task_id, artifact.relative_path)
-    except (FileNotFoundError, ValueError) as exc:
+    except FileNotFoundError as exc:
+        log.warning("artifact_file_missing", extra={
+            "task_id": task_id, "artifact_id": artifact_id,
+            "artifact_root": str(_artifact_store(request).root),
+            "relative_path": artifact.relative_path,
+        })
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "ARTIFACT_NOT_FOUND", "message": str(exc)},
+            detail={"code": "ARTIFACT_NOT_FOUND", "reason": "FILE_MISSING", "message": (
+                f"产物文件“{artifact.filename}”不存在，任务记录仍在。请管理员检查 ARTIFACT_ROOT 是否指向原产物目录，"
+                "并确认历史产物已迁移；仅更新代码不能恢复文件。"
+            )},
         ) from exc
+    except PermissionError as exc:
+        raise _artifact_read_error(artifact, task_id) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail={
+            "code": "ARTIFACT_NOT_FOUND", "message": "产物路径无效，请联系管理员检查记录。",
+        }) from exc
     return task, artifact, path
+
+
+def _artifact_read_error(artifact: Artifact, task_id: str) -> HTTPException:
+    log.warning("artifact_unreadable", extra={"task_id": task_id, "artifact_id": artifact.id})
+    return HTTPException(status_code=403, detail={
+        "code": "ARTIFACT_UNREADABLE",
+        "message": f"产物文件“{artifact.filename}”无法读取，请管理员检查运行服务账号的目录和文件权限。",
+    })
 
 
 @router.get("/tasks/{task_id}/chat", response_model=TaskChatResponse)
@@ -524,6 +562,11 @@ def post_task_chat(task_id: str, payload: TaskChatRequest, request: Request) -> 
 def download_artifact(artifact_id: str, request: Request, inline: bool = False) -> FileResponse:
     # 下载入口只接受产物 ID，真实路径必须来自已登记记录并经过 ArtifactStore 校验。
     task, artifact, path = _resolve_artifact(artifact_id, request)
+    try:
+        with path.open("rb"):
+            pass
+    except OSError as exc:
+        raise _artifact_read_error(artifact, task.id) from exc
     # 附件下载带上任务名，避免不同任务的同名产物在下载目录里互相覆盖。
     filename = artifact.filename if inline else f"{task_stem(task)}_{artifact.filename}"
     return FileResponse(
@@ -537,7 +580,7 @@ def download_artifact(artifact_id: str, request: Request, inline: bool = False) 
 @router.get("/artifacts/{artifact_id}/preview", response_model=ArtifactPreviewResponse)
 def preview_artifact(artifact_id: str, request: Request) -> ArtifactPreviewResponse:
     """返回文本预览内容或图片元数据；大文件会截断并标记 truncated。"""
-    _, artifact, path = _resolve_artifact(artifact_id, request)
+    task, artifact, path = _resolve_artifact(artifact_id, request)
     suffix = path.suffix.lower()
     is_image = artifact.content_type.startswith("image/")
     is_text = (
@@ -551,9 +594,12 @@ def preview_artifact(artifact_id: str, request: Request) -> ArtifactPreviewRespo
     if kind == "text":
         # 先限制读取字节数，再按字符上限截断，避免大文件占满内存。
         byte_limit = settings.PREVIEW_TEXT_LIMIT * 4
-        with path.open("rb") as handle:
-            raw = handle.read(byte_limit)
-        truncated = path.stat().st_size > len(raw)
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(byte_limit)
+            truncated = path.stat().st_size > len(raw)
+        except OSError as exc:
+            raise _artifact_read_error(artifact, task.id) from exc
         decoded = raw.decode("utf-8", errors="replace")
         if len(decoded) > settings.PREVIEW_TEXT_LIMIT:
             decoded = decoded[: settings.PREVIEW_TEXT_LIMIT]

@@ -200,6 +200,7 @@ $stamp = "20261129-1610"
 $tar = "$env:TEMP\boxpilot-$stamp.tar.gz"
 
 tar --exclude=.venv --exclude=.git --exclude=runtime --exclude=data `
+    --exclude=artifacts --exclude=logs --exclude=.tmp `
     --exclude=.env --exclude=__pycache__ --exclude="*.pyc" `
     -czf $tar .
 
@@ -213,10 +214,11 @@ STAMP=20261129-1610
 TAR=/tmp/boxpilot-$STAMP.tar.gz
 
 sudo mkdir -p /var/lib/boxpilot/backups
-sudo cp /var/lib/boxpilot/data/boxpilot.db \
-  /var/lib/boxpilot/backups/boxpilot-$STAMP.db
-sudo tar -czf /var/lib/boxpilot/backups/code-$STAMP.tar.gz -C /opt/boxpilot .
 sudo systemctl stop boxpilot
+sudo /opt/boxpilot/.venv/bin/python -c "import sqlite3; src=sqlite3.connect('file:/var/lib/boxpilot/data/boxpilot.db?mode=ro',uri=True); dst=sqlite3.connect('/var/lib/boxpilot/backups/boxpilot-$STAMP.db'); src.backup(dst); dst.close(); src.close()"
+sudo tar -czf /var/lib/boxpilot/backups/code-$STAMP.tar.gz -C /opt/boxpilot .
+# 将路径替换为实际 ARTIFACT_ROOT；数据库与历史产物必须一同备份
+sudo tar -czf /var/lib/boxpilot/backups/artifacts-$STAMP.tar.gz -C /var/lib/boxpilot artifacts
 
 # 保留已有数据库路径；缺失时只追加，不覆盖现有值
 sudo grep -q '^DATABASE_PATH=' /etc/boxpilot.env || \
@@ -235,6 +237,8 @@ curl -fsS http://127.0.0.1:8000/health
 ```
 
 `.env` 不随代码包传输，服务器继续使用 `/etc/boxpilot.env`。首次升级到新版网页检查或重建沙箱时，还要为实际运行的容器执行检查器安装步骤；部署失败时用 `sudo journalctl -u boxpilot -n 80 --no-pager` 查看日志。
+
+打包时排除 `artifacts` 和运行数据，避免把本机文件混入服务器。升级前确认进程实际使用的 `DATABASE_PATH` 与 `ARTIFACT_ROOT`，不要将原产物目录改成空目录；若旧文件在另一目录，先按 [产物恢复说明](docs/artifact_recovery.md) 核对和迁移。SQLite 使用在线备份 API，避免仅复制主文件而遗漏 WAL 中的数据。
 
 ### 前端资源与刷新稳定性
 
@@ -258,7 +262,7 @@ python scripts/check_frontend_release.py https://你的公网域名
 uv run python -m unittest discover -s tests -q
 ```
 
-2026-11-29 功能版本的回归记录为 **173 项测试，172 项通过、1 项真实沙箱集成测试默认跳过**。默认套件以替身验证业务与接口，不等同于所有外部网站、模型及公网部署均已验证。
+2026-11-29 产物排查与恢复修复版本的回归记录为 **186 项测试，185 项通过、1 项真实沙箱集成测试默认跳过**。默认套件以替身验证业务与接口，不等同于所有外部网站、模型及公网部署均已验证。
 
 真实沙箱冒烟检查：
 
@@ -340,6 +344,7 @@ data/ artifacts/ logs/   运行数据、产物和日志，部署时使用独立�
 
 - [网页检查与验收](docs/web_inspection.md)
 - [统一布局、刷新稳定性与版本一致性](docs/unified_layout.md)
+- [产物打不开：排查、核对与历史文件恢复](docs/artifact_recovery.md)
 - [CSV 图表交互](docs/csv_chart_ux.md)
 - [知识库升级说明](docs/kb_upgrade_plan.md)
 - [SQLite 持久化与集成](docs/sqlite_integration.md)
@@ -358,4 +363,5 @@ data/ artifacts/ logs/   运行数据、产物和日志，部署时使用独立�
 - 出现“对话模型暂时不可用 / 未配置”时，核对实际运行进程的模型地址、密钥、主模型、备用模型和知识库模型配置，重启后再试；提交代码不会同步私人密钥。
 - 网页资料整理的单页导读优先使用 LLM；模型不可用时回退正文前 1–2 句，结果仍成功但会标记降级。教程页等非商品列表页如果没有足够的 `price/stock/rating` 条目，会回退正文提取，不再把侧栏重复链接当成商品表格；旧任务结果不会因代码更新自动回填，需要新建任务或重试后查看。
 - 刷新后界面不一致时，先运行前端资源校验，再检查视口、浏览器缩放、保存的布局偏好及旧缓存。前端资源生成步骤应与部署一起执行。
+- 产物预览只显示文件名或提示文件缺失时，先核对实际 `ARTIFACT_ROOT` 与历史文件迁移；数据库有记录不代表文件仍在。使用 `python -m scripts.audit_artifacts --database <数据库路径> --artifact-root <产物根目录>` 只读检查，恢复步骤见 [产物恢复说明](docs/artifact_recovery.md)。
 - 应用日志默认写入 `logs/boxpilot.jsonl`（5 MB × 3 轮转）；生产示例使用 `/var/lib/boxpilot/logs/boxpilot.jsonl`，也可用 `journalctl -u boxpilot -f` 查看服务日志。

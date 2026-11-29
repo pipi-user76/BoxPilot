@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -201,6 +202,12 @@ class TemplateSandbox:
 
 
 class TemplateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # 基础模板回归不调用本机 .env 中的真实模型；导读与字段另有模型替身测试。
+        model = patch("backend.templates.web_collect.llm_client.available", return_value=False)
+        model.start()
+        self.addCleanup(model.stop)
+
     def create_client(self, sandbox: TemplateSandbox):
         """为每个用例创建独立临时产物目录和 TestClient。"""
         self.temp_dir = make_temp_dir()
@@ -599,6 +606,8 @@ class TemplateTests(unittest.TestCase):
                  "link": "https://example.com/b", "image": "https://example.com/b.jpg"},
                 {"title": "Soumission", "price": "£50.10", "stock": "In stock", "rating": "One",
                  "link": "https://example.com/c", "image": "https://example.com/c.jpg"},
+                {"title": "The Requiem Red", "price": "£22.65", "stock": "In stock", "rating": "One",
+                 "link": "https://example.com/d", "image": "https://example.com/d.jpg"},
             )
         )
         client = self.create_client(sandbox)
@@ -613,7 +622,7 @@ class TemplateTests(unittest.TestCase):
             ["article.md", "items.json", "items.csv", "screenshot.png", "web-digest.json"],
         )
         summary = task["result"]["summary"]
-        self.assertEqual(summary["item_count"], 3)
+        self.assertEqual(summary["item_count"], 4)
         self.assertEqual(summary["extraction"], "structured")
         article = client.get(
             f"/artifacts/{next(a['id'] for a in task['artifacts'] if a['filename'] == 'article.md')}/download"
@@ -625,8 +634,8 @@ class TemplateTests(unittest.TestCase):
         ).text
         self.assertIn("title,price,stock,rating,link,image", csv_text)
         report = self.artifact_json(client, task, "web-digest.json")
-        self.assertEqual(report["structured"]["count"], 3)
-        self.assertEqual(report["crawler"]["items"], 3)
+        self.assertEqual(report["structured"]["count"], 4)
+        self.assertEqual(report["crawler"]["items"], 4)
 
     def test_web_digest_accepts_scheme_less_url_and_absolutizes_links(self) -> None:
         """省略协议头时按 https 处理，正文相对链接补成绝对地址。"""

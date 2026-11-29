@@ -23,7 +23,7 @@ from backend.auth_store import AuthStore, InMemoryAuthStore, SQLiteAuthStore
 from backend.config import settings
 from backend.db import TaskStore
 from backend.sqlite_store import SQLiteTaskStore
-from backend.logging_config import configure_logging
+from backend.logging_config import configure_logging, get_logger
 from backend.models import HealthResponse, TaskType, UserRecord
 from backend.kb import ChromaIndex, KnowledgeBaseService
 from backend.task_chat import TaskChatService
@@ -97,6 +97,11 @@ def create_app(
     async def lifespan(app: FastAPI):
         # 启动时准备产物根目录，并把共享对象放入 app.state，避免路由自行创建全局状态。
         configure_logging()
+        get_logger("storage").info("storage_configured", extra={
+            "database_path": str(selected_store.path.resolve()) if isinstance(selected_store, SQLiteTaskStore) else "memory",
+            "artifact_root": str(selected_artifacts.root),
+            "working_directory": str(Path.cwd()),
+        })
         if isinstance(selected_store, SQLiteTaskStore):
             selected_store.init_db()
             selected_store.recover_interrupted()

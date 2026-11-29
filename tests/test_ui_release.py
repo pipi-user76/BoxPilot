@@ -1,6 +1,9 @@
 """静态资源版本与跨系统确定性回归。"""
 
 import importlib.util
+import hashlib
+import json
+import re
 import unittest
 from pathlib import Path
 
@@ -12,6 +15,24 @@ from tests.support import make_temp_dir, remove_temp_dir
 
 
 class UIReleaseTests(unittest.TestCase):
+    def test_committed_manifest_and_html_match_current_assets(self):
+        root = Path(__file__).resolve().parents[1] / "frontend"
+        manifest = json.loads((root / "version.json").read_text(encoding="utf8"))
+        assets = {
+            str(p.relative_to(root)).replace("\\", "/"): hashlib.sha256(
+                p.read_text(encoding="utf8").encode("utf8")
+            ).hexdigest()
+            for p in root.rglob("*") if p.suffix in {".js", ".css"}
+        }
+        self.assertEqual(manifest["assets"], assets, "修改前端后请执行 scripts/version_frontend.py")
+        version = hashlib.sha256(json.dumps(assets, sort_keys=True).encode()).hexdigest()[:16]
+        self.assertEqual(manifest["version"], version)
+        for page in root.glob("*.html"):
+            for url in re.findall(r'(?:src|href)=["\']([^"\']+)["\']', page.read_text(encoding="utf8")):
+                name, _, query = url.partition("?")
+                if name in assets:
+                    self.assertEqual(query, "v=" + assets[name][:16], (page.name, name))
+
     def test_cache_policy_and_manifest_header(self):
         client = TestClient(
             create_app(task_store=InMemoryTaskStore(), auth_required=False)
