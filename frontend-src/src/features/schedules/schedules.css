@@ -184,6 +184,21 @@
   background: #d24a3f;
 }
 
+.bp-status-badge.warn {
+  background: #fef3c7;
+  color: #b45309;
+}
+.bp-status-badge.warn i {
+  background: #d97706;
+}
+
+.bp-status-stack {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
 .bp-status-badge.neutral {
   background: #eef1f5;
   color: #5b6678;

@@ -9,7 +9,19 @@ interface InspectionIssue {
   check: string;
   level: string;
   message: string;
+  expected?: string;
+  actual?: string;
   evidence?: string;
+}
+
+export function normalizeIssueVerdict(level: string): string {
+  const value = String(level || '').trim();
+  if (value === '严重') return 'FAIL';
+  if (value === '提示') return 'WARN';
+  if (value === 'PASS' || value === 'FAIL' || value === 'WARN' || value === 'ERROR' || value === 'NA') {
+    return value;
+  }
+  return 'WARN';
 }
 
 interface InspectionCheckItem {
@@ -185,34 +197,53 @@ export const WebInspectionView: React.FC<WebInspectionViewProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <h4 style={{ margin: 0 }}>问题清单</h4>
             {issues.length > 0 ? (
-              issues.map((issue) => (
-                <section key={issue.id} className="tp-card" data-verdict={issue.level}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <span className="tp-verdict-badge" data-verdict={issue.level}>
-                      {issue.level}
-                    </span>
-                    <strong>
-                      [{issue.id}] {issue.message}
-                    </strong>
-                  </div>
-                  <p className="tp-note">
-                    级别：{INSPECTION_VERDICT_LABELS[issue.level] || issue.level}
-                    {issue.evidence ? ` · 证据：${issue.evidence}` : ''}
-                  </p>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <button type="button" className="tp-btn small" onClick={() => focusCheck(issue.check)}>
-                      查看检查证据
-                    </button>
-                    <button
-                      type="button"
-                      className="tp-btn small"
-                      onClick={() => askAi(`请解释 [${issue.id}]，区分证据和推测，并说明优先级。`)}
-                    >
-                      询问 AI
-                    </button>
-                  </div>
-                </section>
-              ))
+              issues.map((issue) => {
+                const verdict = normalizeIssueVerdict(issue.level);
+                return (
+                  <section key={issue.id} className="tp-card" data-verdict={verdict}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="tp-verdict-badge" data-verdict={verdict}>
+                        {issue.level}
+                      </span>
+                      <strong>
+                        [{issue.id}] {issue.message}
+                      </strong>
+                    </div>
+                    <p className="tp-note">
+                      级别：{INSPECTION_VERDICT_LABELS[issue.level] || issue.level}
+                      {issue.evidence ? ` · 证据：${issue.evidence}` : ''}
+                    </p>
+                    {(issue.expected || issue.actual) && (
+                      <dl className="tp-kv-grid" style={{ marginTop: 6, marginBottom: 8 }}>
+                        {issue.expected && (
+                          <div className="tp-kv-item">
+                            <dt>预期</dt>
+                            <dd>{issue.expected}</dd>
+                          </div>
+                        )}
+                        {issue.actual && (
+                          <div className="tp-kv-item">
+                            <dt>实际</dt>
+                            <dd>{issue.actual}</dd>
+                          </div>
+                        )}
+                      </dl>
+                    )}
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button type="button" className="tp-btn small" onClick={() => focusCheck(issue.check)}>
+                        查看检查证据
+                      </button>
+                      <button
+                        type="button"
+                        className="tp-btn small"
+                        onClick={() => askAi(`请解释 [${issue.id}]，区分证据和推测，并说明优先级。`)}
+                      >
+                        询问 AI
+                      </button>
+                    </div>
+                  </section>
+                );
+              })
             ) : (
               <p className="tp-note">
                 {isV2

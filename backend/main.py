@@ -268,9 +268,10 @@ def create_app(
             return await call_next(request)
         if user is None:
             if path == "/ui" or path.startswith("/ui/"):
+                full_target = f"{path}?{request.url.query}" if request.url.query else path
                 target = "/ui/login.html"
-                if path not in {"/ui", "/ui/", "/ui/task_list.html"}:
-                    target += f"?next={quote(path)}"
+                if full_target not in {"/ui", "/ui/", "/ui/task_list.html"}:
+                    target += f"?next={quote(full_target, safe='')}"
                 return RedirectResponse(target, status_code=303)
             return UTF8JSONResponse(
                 status_code=401,

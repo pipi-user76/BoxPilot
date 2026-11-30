@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -23,6 +23,7 @@ function makeNotification(overrides: Partial<NotificationRecord> = {}): Notifica
 function renderBell() {
   return render(
     <MemoryRouter initialEntries={['/schedules.html']}>
+      <div data-testid="outside-area">Outside</div>
       <Routes>
         <Route path="/schedules.html" element={<NotificationsBell />} />
         <Route path="/task_list.html" element={<div>Task Detail Target</div>} />
@@ -97,14 +98,12 @@ describe('NotificationsBell', () => {
     await screen.findByTestId('notify-unread-badge');
     await user.click(screen.getByRole('button', { name: /通知/ }));
 
-    // Click single "已读" button first
     await user.click(screen.getByRole('button', { name: '标记「CSV 分析完成」为已读' }));
     await waitFor(() => {
       expect(markReadCalls).toEqual(['/notifications/n1/read']);
       expect(screen.queryByTestId('notify-unread-badge')).not.toBeInTheDocument();
     });
 
-    // Click link to navigate to task
     await user.click(screen.getByText('CSV 分析完成'));
     expect(await screen.findByText('Task Detail Target')).toBeInTheDocument();
   });
@@ -147,6 +146,79 @@ describe('NotificationsBell', () => {
     await waitFor(() => {
       expect(markAllCalled).toBe(true);
       expect(screen.queryByTestId('notify-unread-badge')).not.toBeInTheDocument();
+    });
+  });
+
+  it('caps badge text at 99+ and closes dropdown on Escape and outside click', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.startsWith('/notifications?')) {
+        return new Response(
+          JSON.stringify({ items: [makeNotification()], unread: 128 }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderBell();
+
+    const badge = await screen.findByTestId('notify-unread-badge');
+    expect(badge).toHaveTextContent('99+');
+
+    // Open and close with Escape
+    await user.click(screen.getByRole('button', { name: /通知/ }));
+    expect(await screen.findByRole('dialog', { name: '通知列表' })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '通知列表' })).not.toBeInTheDocument();
+    });
+
+    // Open and close with outside click
+    await user.click(screen.getByRole('button', { name: /通知/ }));
+    expect(await screen.findByRole('dialog', { name: '通知列表' })).toBeInTheDocument();
+    await user.click(screen.getByTestId('outside-area'));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '通知列表' })).not.toBeInTheDocument();
+    });
+  });
+
+  it('rolls back optimistic single-item read state when markRead fails', async () => {
+    const user = userEvent.setup();
+    let listCalls = 0;
+    const item = makeNotification({ id: 'n-fail', title: '需要回滚的通知', read_at: null });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('/notifications?')) {
+        listCalls += 1;
+        return new Response(JSON.stringify({ items: [item], unread: 1 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/notifications/n-fail/read' && init?.method === 'POST') {
+        return new Response(JSON.stringify({ detail: { message: '服务暂不可用' } }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderBell();
+
+    await screen.findByTestId('notify-unread-badge');
+    await user.click(screen.getByRole('button', { name: /通知/ }));
+    const callsBefore = listCalls;
+
+    await user.click(screen.getByRole('button', { name: '标记「需要回滚的通知」为已读' }));
+
+    await waitFor(() => {
+      expect(listCalls).toBeGreaterThan(callsBefore);
+      expect(screen.getByTestId('notify-unread-badge')).toHaveTextContent('1');
+      expect(screen.getByRole('button', { name: '标记「需要回滚的通知」为已读' })).toBeInTheDocument();
     });
   });
 });

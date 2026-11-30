@@ -9,7 +9,6 @@ import {
   PRESET_COMPARE_DIMENSIONS,
   PRESET_TAGS,
   READING_GOALS,
-  REPO_COMMAND_PRESETS,
 } from './constants';
 
 export interface CreateTaskSuccessResult {
@@ -132,7 +131,8 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
 
   // REPO_CHECK specific
   const [repoUrl, setRepoUrl] = useState('');
-  const [repoCommandPreset, setRepoCommandPreset] = useState('');
+  const [repoInstallDeps, setRepoInstallDeps] = useState(true);
+  const [repoAllowVersionMismatch, setRepoAllowVersionMismatch] = useState(true);
 
   // WEB_ACCEPTANCE specific
   const [inspectionChecks, setInspectionChecks] = useState<string[]>([...BASIC_INSPECTION_CHECKS]);
@@ -323,6 +323,9 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
         if (totalSize > 20 * 1024 * 1024) throw new Error('CSV 总大小不能超过 20 MB。');
 
         const created = await tasksApi.createCsv(csvFiles);
+        if (tags.length) {
+          await tagsApi.putTaskTags(created.id, tags).catch(() => {});
+        }
         onSuccess({ kind: 'single', taskType: 'CSV_ANALYSIS', taskId: created.id });
         return;
       }
@@ -348,7 +351,11 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
         if (tags.length) {
           await tagsApi.putTaskTags(created.id, tags).catch(() => {});
         }
-        onSuccess({ kind: 'single', taskType: 'WEB_DIGEST', taskId: created.id });
+        onSuccess({
+          kind: 'single',
+          taskType: taskType === 'WEB_COMPARE' ? 'WEB_COMPARE' : 'WEB_DIGEST',
+          taskId: created.id,
+        });
         return;
       }
 
@@ -387,8 +394,9 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
       const params: Record<string, unknown> =
         taskType === 'REPO_CHECK' ? { repo_url: primary } : { url: primary };
 
-      if (taskType === 'REPO_CHECK' && repoCommandPreset) {
-        params.test_command = repoCommandPreset;
+      if (taskType === 'REPO_CHECK') {
+        params.install_deps = repoInstallDeps;
+        params.allow_version_mismatch = repoAllowVersionMismatch;
       }
       if (inspectionParams) {
         Object.assign(params, inspectionParams);
@@ -639,6 +647,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
           )}
         </section>
       )}
+      {taskType === 'CSV_ANALYSIS' && <section className="tp-form-group">{renderTagEditor()}</section>}
 
       {/* REPO_CHECK */}
       {taskType === 'REPO_CHECK' && (
@@ -669,19 +678,24 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                 使用离线示例 demo://python
               </button>
             </div>
-            <label className="tp-field">
-              <span className="tp-field-label">预设测试命令</span>
-              <select
-                value={repoCommandPreset}
-                onChange={(e) => setRepoCommandPreset(e.target.value)}
-              >
-                {REPO_COMMAND_PRESETS.map(([val, label]) => (
-                  <option key={val || 'auto'} value={val}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <label className="tp-checkline">
+                <input
+                  type="checkbox"
+                  checked={repoInstallDeps}
+                  onChange={(e) => setRepoInstallDeps(e.target.checked)}
+                />
+                <span>自动安装仓库依赖与匹配 Python 解释器</span>
+              </label>
+              <label className="tp-checkline">
+                <input
+                  type="checkbox"
+                  checked={repoAllowVersionMismatch}
+                  onChange={(e) => setRepoAllowVersionMismatch(e.target.checked)}
+                />
+                <span>解释器版本不完全匹配时允许降级试跑</span>
+              </label>
+            </div>
           </section>
 
           <section className="tp-form-group">
@@ -708,6 +722,8 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
               />
             </label>
           </section>
+
+          <section className="tp-form-group">{renderTagEditor()}</section>
         </>
       )}
 

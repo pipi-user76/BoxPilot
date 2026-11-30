@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider } from '../contexts/AuthContext';
-import { LoginPage } from '../pages/LoginPage';
+import { LoginPage, sanitizeNextTarget } from '../pages/LoginPage';
 
 function renderLogin(initialEntry = '/login.html') {
   return render(
@@ -130,5 +130,37 @@ describe('LoginPage', () => {
     await waitFor(() => {
       expect(screen.getByText('Tasks Destination')).toBeInTheDocument();
     });
+  });
+
+  it('rejects /ui/login* and external URLs in sanitizeNextTarget while preserving valid deep links', () => {
+    expect(sanitizeNextTarget('/ui/login.html')).toBe('/task_list.html');
+    expect(sanitizeNextTarget('/ui/login?foo=1')).toBe('/task_list.html');
+    expect(sanitizeNextTarget('/ui/login/callback')).toBe('/task_list.html');
+    expect(sanitizeNextTarget('https://evil.example/ui/kb.html')).toBe('/task_list.html');
+    expect(sanitizeNextTarget('//evil.example/ui/kb.html')).toBe('/task_list.html');
+    expect(sanitizeNextTarget('/ui/task_list.html?task=t-1')).toBe('/task_list.html?task=t-1');
+    expect(sanitizeNextTarget('/ui/kb.html')).toBe('/kb.html');
+  });
+
+  it('redirects away immediately when user is already authenticated', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/auth/me') {
+        return new Response(
+          JSON.stringify({
+            id: 'u1',
+            username: 'alice',
+            is_admin: true,
+            created_at: '2026-01-01T00:00:00Z',
+            last_login_at: null,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderLogin('/login.html?next=%2Fui%2Fkb.html');
+    expect(await screen.findByText('KB Destination')).toBeInTheDocument();
   });
 });

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation } from 'react-router-dom';
-import { ApiError, kbApi } from '../api';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { ApiError, extractErrorMessage, kbApi, triggerUnauthorized } from '../api';
 import { SplitPane } from '../components/SplitPane';
 import type { KbCitation, KbDocumentSummary, KnowledgeBaseRecord } from '../types';
 import { KbChatPane } from '../features/kb/KbChatPane';
@@ -18,13 +18,32 @@ import {
 import '../features/users/users.css';
 import '../features/kb/kb.css';
 
+const MAX_PARTIAL_DOC_IDS = 50;
+
 function errorMessage(err: unknown): string {
   if (err instanceof ApiError || err instanceof Error) return err.message;
   return '操作失败，请稍后重试';
 }
 
+async function extractFetchErrorMessage(response: Response): Promise<string> {
+  try {
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const payload: unknown = await response.json();
+      return extractErrorMessage(payload, response.status).message;
+    }
+    const text = (await response.text()).trim();
+    if (text) return text;
+  } catch {
+    // Fallback to HTTP status message
+  }
+  return `提问失败（${response.status}）`;
+}
+
 export const KbPage: React.FC = () => {
   const location = useLocation();
+  const navigate = useNavigate();
+
   const [bases, setBases] = useState<KnowledgeBaseRecord[]>([]);
   const [currentKbId, setCurrentKbId] = useState<string>('');
   const [documents, setDocuments] = useState<KbDocumentSummary[]>([]);
@@ -50,11 +69,14 @@ export const KbPage: React.FC = () => {
   const [draftSelection, setDraftSelection] = useState<Set<string>>(() => new Set());
   const knownSelectionRef = useRef<Set<string>>(new Set());
 
-  // Streaming & upload state
+  // Streaming, upload & monotonic sequence guards
   const [streaming, setStreaming] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const streamSeqRef = useRef(0);
+  const kbLoadSeqRef = useRef(0);
+  const convLoadSeqRef = useRef(0);
 
   // Modals: create, rename, delete KB
   const [createOpen, setCreateOpen] = useState(false);
@@ -73,6 +95,24 @@ export const KbPage: React.FC = () => {
     [bases, currentKbId],
   );
 
+  const abortActiveStream = useCallback(() => {
+    streamSeqRef.current += 1;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setStreaming(false);
+  }, []);
+
+  // Abort active stream on unmount
+  useEffect(() => {
+    return () => {
+      streamSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
+
   const setDocsOpenPersisted = useCallback((next: boolean) => {
     setDocsOpen(next);
     try {
@@ -88,18 +128,35 @@ export const KbPage: React.FC = () => {
     }
   }, [location.hash, setDocsOpenPersisted]);
 
+  // Modal Escape handling (takes priority over closing docsOpen)
   useEffect(() => {
+    const anyModalOpen = createOpen || renameOpen || deleteOpen;
+    if (!anyModalOpen && !docsOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && docsOpen) {
+      if (event.key !== 'Escape') return;
+      if (deleteOpen) {
+        setDeleteOpen(false);
+        return;
+      }
+      if (renameOpen) {
+        setRenameOpen(false);
+        return;
+      }
+      if (createOpen) {
+        setCreateOpen(false);
+        return;
+      }
+      if (docsOpen) {
         setDocsOpenPersisted(false);
       }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [docsOpen, setDocsOpenPersisted]);
+  }, [createOpen, renameOpen, deleteOpen, docsOpen, setDocsOpenPersisted]);
 
-  const loadDocuments = useCallback(async (kbId: string) => {
+  const loadDocuments = useCallback(async (kbId: string, expectedKbSeq?: number) => {
     const docs = await kbApi.listDocuments(kbId);
+    if (expectedKbSeq !== undefined && kbLoadSeqRef.current !== expectedKbSeq) return;
     const list = Array.isArray(docs) ? docs : [];
     setDocuments(list);
 
@@ -126,32 +183,38 @@ export const KbPage: React.FC = () => {
     writeStoredSelection(kbId, nextSaved, nextKnown);
   }, []);
 
-  const loadConversations = useCallback(async (kbId: string) => {
+  const loadConversations = useCallback(async (kbId: string, expectedKbSeq?: number) => {
     const rows = await kbApi.listConversations(kbId, 50);
+    if (expectedKbSeq !== undefined && kbLoadSeqRef.current !== expectedKbSeq) return;
     const list = Array.isArray(rows) ? rows.map((r) => normalizeConversation(r)) : [];
     setConversations(list);
   }, []);
 
-  const loadHistory = useCallback(async (kbId: string, convId: string) => {
-    const rows = await kbApi.listMessages(kbId, convId, 50);
-    const list = Array.isArray(rows) ? rows : [];
-    const loadedTurns: ChatTurn[] = [];
-    for (const row of list.slice().reverse()) {
-      loadedTurns.push({
-        id: `${row.id}-q`,
-        role: 'user',
-        text: row.question,
-      });
-      loadedTurns.push({
-        id: `${row.id}-a`,
-        role: 'assistant',
-        text: row.answer,
-        citations: row.citations || [],
-        questionForRegen: row.question,
-      });
-    }
-    setTurns(loadedTurns);
-  }, []);
+  const loadHistory = useCallback(
+    async (kbId: string, convId: string, expectedKbSeq?: number, expectedConvSeq?: number) => {
+      const rows = await kbApi.listMessages(kbId, convId, 50);
+      if (expectedKbSeq !== undefined && kbLoadSeqRef.current !== expectedKbSeq) return;
+      if (expectedConvSeq !== undefined && convLoadSeqRef.current !== expectedConvSeq) return;
+      const list = Array.isArray(rows) ? rows : [];
+      const loadedTurns: ChatTurn[] = [];
+      for (const row of list.slice().reverse()) {
+        loadedTurns.push({
+          id: `${row.id}-q`,
+          role: 'user',
+          text: row.question,
+        });
+        loadedTurns.push({
+          id: `${row.id}-a`,
+          role: 'assistant',
+          text: row.answer,
+          citations: row.citations || [],
+          questionForRegen: row.question,
+        });
+      }
+      setTurns(loadedTurns);
+    },
+    [],
+  );
 
   const loadBases = useCallback(
     async (preferKbId?: string) => {
@@ -161,6 +224,7 @@ export const KbPage: React.FC = () => {
         const kbList = Array.isArray(list) ? list : [];
         setBases(kbList);
         if (kbList.length === 0) {
+          abortActiveStream();
           setCurrentKbId('');
           setDocuments([]);
           setConversations([]);
@@ -178,7 +242,7 @@ export const KbPage: React.FC = () => {
         setRefreshing(false);
       }
     },
-    [currentKbId],
+    [abortActiveStream, currentKbId],
   );
 
   useEffect(() => {
@@ -188,20 +252,31 @@ export const KbPage: React.FC = () => {
 
   useEffect(() => {
     if (!currentKbId) return;
+    abortActiveStream();
+    const kbSeq = ++kbLoadSeqRef.current;
+    const convSeq = ++convLoadSeqRef.current;
     setHint('');
     setConversationId('default');
+    setTurns([]);
     void Promise.all([
-      loadDocuments(currentKbId),
-      loadConversations(currentKbId),
-      loadHistory(currentKbId, 'default'),
+      loadDocuments(currentKbId, kbSeq),
+      loadConversations(currentKbId, kbSeq),
+      loadHistory(currentKbId, 'default', kbSeq, convSeq),
     ]).catch((err) => {
-      setHint(errorMessage(err));
+      if (kbLoadSeqRef.current === kbSeq) {
+        setHint(errorMessage(err));
+      }
     });
-  }, [currentKbId, loadDocuments, loadConversations, loadHistory]);
+  }, [currentKbId, abortActiveStream, loadDocuments, loadConversations, loadHistory]);
 
   const isSelectionDirty = useMemo(
     () => !setsEqual(draftSelection, savedSelection),
     [draftSelection, savedSelection],
+  );
+
+  const allDocumentsSelected = useMemo(
+    () => documents.length > 0 && documents.every((doc) => savedSelection.has(doc.id)),
+    [documents, savedSelection],
   );
 
   const scopeLabel = useMemo(() => {
@@ -211,11 +286,11 @@ export const KbPage: React.FC = () => {
     if (savedSelection.size === 0) {
       return '检索：未选择文档';
     }
-    if (documents.length > 0 && savedSelection.size >= documents.length) {
+    if (allDocumentsSelected) {
       return '检索：全部文档';
     }
     return `检索：已选 ${savedSelection.size} 篇`;
-  }, [isSelectionDirty, draftSelection.size, savedSelection.size, documents.length]);
+  }, [isSelectionDirty, draftSelection.size, savedSelection.size, allDocumentsSelected]);
 
   const handleToggleDoc = (docId: string) => {
     setDraftSelection((prev) => {
@@ -251,14 +326,24 @@ export const KbPage: React.FC = () => {
   };
 
   const handleSelectConversation = (id: string) => {
+    abortActiveStream();
+    const kbSeq = kbLoadSeqRef.current;
+    const convSeq = ++convLoadSeqRef.current;
     setConversationId(id);
     setChatOpen(true);
+    setTurns([]);
     if (currentKbId) {
-      void loadHistory(currentKbId, id).catch((err) => setHint(errorMessage(err)));
+      void loadHistory(currentKbId, id, kbSeq, convSeq).catch((err) => {
+        if (convLoadSeqRef.current === convSeq) {
+          setHint(errorMessage(err));
+        }
+      });
     }
   };
 
   const handleNewChat = () => {
+    abortActiveStream();
+    convLoadSeqRef.current += 1;
     const nextId = `chat-${Date.now()}`;
     setConversationId(nextId);
     setTurns([]);
@@ -270,7 +355,7 @@ export const KbPage: React.FC = () => {
     if (!currentKbId) return;
     try {
       await kbApi.renameConversation(currentKbId, id, title);
-      await loadConversations(currentKbId);
+      await loadConversations(currentKbId, kbLoadSeqRef.current);
     } catch (err) {
       setHint(errorMessage(err));
     }
@@ -278,13 +363,18 @@ export const KbPage: React.FC = () => {
 
   const handleDeleteConversation = async (id: string) => {
     if (!currentKbId) return;
+    const kbSeq = kbLoadSeqRef.current;
     try {
+      if (conversationId === id) {
+        abortActiveStream();
+      }
       await kbApi.deleteConversation(currentKbId, id);
       if (conversationId === id) {
+        const convSeq = ++convLoadSeqRef.current;
         setConversationId('default');
-        await loadHistory(currentKbId, 'default');
+        await loadHistory(currentKbId, 'default', kbSeq, convSeq);
       }
-      await loadConversations(currentKbId);
+      await loadConversations(currentKbId, kbSeq);
     } catch (err) {
       setHint(errorMessage(err));
     }
@@ -296,7 +386,7 @@ export const KbPage: React.FC = () => {
     setHint('上传并解析中…');
     try {
       await kbApi.uploadDocument(currentKbId, file);
-      await loadDocuments(currentKbId);
+      await loadDocuments(currentKbId, kbLoadSeqRef.current);
       setHint(`已入库：${file.name}`);
     } catch (err) {
       setHint(`上传失败：${errorMessage(err)}`);
@@ -310,7 +400,7 @@ export const KbPage: React.FC = () => {
     setHint('正在刷新向量…');
     try {
       await kbApi.refreshDocument(currentKbId, docId);
-      await loadDocuments(currentKbId);
+      await loadDocuments(currentKbId, kbLoadSeqRef.current);
       setHint('向量已刷新。');
     } catch (err) {
       setHint(`刷新失败：${errorMessage(err)}`);
@@ -329,7 +419,7 @@ export const KbPage: React.FC = () => {
       setSavedSelection(nextSaved);
       setDraftSelection(nextDraft);
       writeStoredSelection(currentKbId, nextSaved, knownSelectionRef.current);
-      await loadDocuments(currentKbId);
+      await loadDocuments(currentKbId, kbLoadSeqRef.current);
       setHint('文档已删除。');
     } catch (err) {
       setHint(`删除失败：${errorMessage(err)}`);
@@ -350,6 +440,19 @@ export const KbPage: React.FC = () => {
       setDocsOpenPersisted(true);
       return;
     }
+    if (!allDocumentsSelected && savedSelection.size > MAX_PARTIAL_DOC_IDS) {
+      setHint(
+        `单次局部检索最多选择 ${MAX_PARTIAL_DOC_IDS} 篇文档（当前已选 ${savedSelection.size} 篇），请减少勾选或全选检索全部文档。`,
+      );
+      setDocsOpenPersisted(true);
+      return;
+    }
+
+    // Abort any lingering previous stream cleanly before starting a new one
+    abortActiveStream();
+    const myStreamSeq = ++streamSeqRef.current;
+    const targetKbId = currentKbId;
+    const targetKbSeq = kbLoadSeqRef.current;
 
     const userTurnId = `u-${Date.now()}`;
     const assistantTurnId = `a-${Date.now() + 1}`;
@@ -374,14 +477,18 @@ export const KbPage: React.FC = () => {
     let full = '';
     let citations: KbCitation[] = [];
 
+    const isStaleStream = () => streamSeqRef.current !== myStreamSeq;
+
     const updateAssistant = (patch: Partial<ChatTurn>) => {
+      if (isStaleStream()) return;
       setTurns((prev) =>
         prev.map((turn) => (turn.id === assistantTurnId ? { ...turn, ...patch } : turn)),
       );
     };
 
     try {
-      const response = await fetch(kbApi.askStreamUrl(currentKbId), {
+      const requestDocIds = allDocumentsSelected ? [] : Array.from(savedSelection);
+      const response = await fetch(kbApi.askStreamUrl(targetKbId), {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
@@ -391,12 +498,22 @@ export const KbPage: React.FC = () => {
           min_score: 0,
           conversation_id: conversationId,
           use_history: useHistory,
-          document_ids: Array.from(savedSelection),
+          document_ids: requestDocIds,
         }),
         signal: controller.signal,
       });
 
-      if (!response.ok || !response.body) {
+      if (!response.ok) {
+        const detailMessage = await extractFetchErrorMessage(response);
+        if (response.status === 401) {
+          triggerUnauthorized();
+          const currentPath = `/ui${location.pathname}${location.search}${location.hash}`;
+          navigate(`/login.html?next=${encodeURIComponent(currentPath)}`, { replace: true });
+        }
+        throw new Error(detailMessage);
+      }
+
+      if (!response.body) {
         throw new Error(`提问失败（${response.status}）`);
       }
 
@@ -407,6 +524,10 @@ export const KbPage: React.FC = () => {
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
+        if (isStaleStream()) {
+          await reader.cancel().catch(() => {});
+          return;
+        }
         buffer += decoder.decode(value, { stream: true });
         let cut = buffer.indexOf('\n\n');
         while (cut >= 0) {
@@ -419,6 +540,7 @@ export const KbPage: React.FC = () => {
           const eventName = eventMatch[1].trim();
           const payload = JSON.parse(dataMatch[1]) as {
             text?: string;
+            answer?: string;
             citations?: KbCitation[];
             message?: string;
           };
@@ -430,18 +552,28 @@ export const KbPage: React.FC = () => {
           } else if (eventName === 'delta') {
             full += payload.text || '';
             updateAssistant({ text: full });
+          } else if (eventName === 'done') {
+            if (Array.isArray(payload.citations)) {
+              citations = payload.citations;
+            }
+            if (!full && typeof payload.answer === 'string') {
+              full = payload.answer;
+            }
+            updateAssistant({ text: full, citations });
           } else if (eventName === 'error') {
             throw new Error(payload.message || '回答失败');
           }
         }
       }
 
+      if (isStaleStream()) return;
       if (!full.trim()) {
         throw new Error('模型没有返回内容');
       }
       updateAssistant({ text: full, citations, streaming: false });
-      await loadConversations(currentKbId).catch(() => {});
+      await loadConversations(targetKbId, targetKbSeq).catch(() => {});
     } catch (err) {
+      if (isStaleStream()) return;
       if (err instanceof Error && err.name === 'AbortError') {
         updateAssistant({
           text: full || '已停止。',
@@ -456,8 +588,10 @@ export const KbPage: React.FC = () => {
         });
       }
     } finally {
-      abortRef.current = null;
-      setStreaming(false);
+      if (!isStaleStream()) {
+        abortRef.current = null;
+        setStreaming(false);
+      }
     }
   };
 
@@ -532,6 +666,7 @@ export const KbPage: React.FC = () => {
     setModalBusy(true);
     setModalError('');
     try {
+      abortActiveStream();
       await kbApi.delete(currentKb.id);
       setDeleteOpen(false);
       setCurrentKbId('');
@@ -702,7 +837,15 @@ export const KbPage: React.FC = () => {
       </div>
 
       {createOpen && (
-        <div className="bp-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="kb-create-title">
+        <div
+          className="bp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="kb-create-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCreateOpen(false);
+          }}
+        >
           <form className="bp-modal" onSubmit={(e) => void handleCreateKb(e)}>
             <div className="bp-modal-head">
               <h3 id="kb-create-title">新建知识库</h3>
@@ -755,7 +898,15 @@ export const KbPage: React.FC = () => {
       )}
 
       {renameOpen && currentKb && (
-        <div className="bp-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="kb-rename-title">
+        <div
+          className="bp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="kb-rename-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setRenameOpen(false);
+          }}
+        >
           <form className="bp-modal" onSubmit={(e) => void handleRenameKb(e)}>
             <div className="bp-modal-head">
               <h3 id="kb-rename-title">重命名知识库</h3>
@@ -797,7 +948,15 @@ export const KbPage: React.FC = () => {
       )}
 
       {deleteOpen && currentKb && (
-        <div className="bp-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="kb-delete-title">
+        <div
+          className="bp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="kb-delete-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDeleteOpen(false);
+          }}
+        >
           <div className="bp-modal">
             <div className="bp-modal-head">
               <h3 id="kb-delete-title">删除「{currentKb.name}」</h3>

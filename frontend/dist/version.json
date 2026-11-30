@@ -1,9 +1,9 @@
 {
-  "version": "92a3c69177575306",
+  "version": "1fc62e7751365af0",
   "assets": {
     "assets/echarts-CUDi0Acm.js": "81086193eb225c0071910ec297612b7298c86102ab10c85d69fb53635b9bcaa4",
-    "assets/index-BvP9dqRQ.js": "a23ccc23925cf6f2515a26985ecf839164e51f71dc4f72ce7b5a89be9d5c9be3",
-    "assets/index-Ddo6e9bB.css": "c1ef2f8cd4440e5cb90bce688a0f90d3a31e218eb217c7d11030702345d2f0ba",
-    "assets/vendor-CZsajxh-.js": "80b713b7c87c24675b336e1b304f9a530cf6b2437bae88547c54b58616511c3f"
+    "assets/index-BACe4KEy.js": "7b4b536bf9639cf37da25a34f797e35ce278f07e7acf1ddb6d0edbf0648a1816",
+    "assets/index-CKS78755.css": "f674515649f4c827e97a5f77365f2647acd5435f2508ed9e21c59dc829e8ef26",
+    "assets/vendor---HiWqSL.js": "6d58afd49e351ea7a04bed3caac086608cc43f39834e0db26a5b50adfcb92e27"
   }
 }

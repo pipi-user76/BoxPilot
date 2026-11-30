@@ -1,0 +1,43 @@
+.bp-notify-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger, #c2413a);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--surface, #fff);
+}
+
+.bp-notify-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bp-notify-row {
+  align-items: center;
+}
+
+.bp-notify-link {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.bp-notify-body-grow {
+  flex: 1;
+}
+
+.bp-notify-mark-single {
+  flex: none;
+  white-space: nowrap;
+}

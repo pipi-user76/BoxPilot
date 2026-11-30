@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -115,7 +115,6 @@ describe('UsersPage', () => {
 
     await screen.findByTestId('user-row-admin');
     expect(screen.getByTestId('users-count')).toHaveTextContent('2 个账号');
-    // Self delete button is disabled
     const adminRow = screen.getByTestId('user-row-admin');
     expect(within(adminRow).getByRole('button', { name: '删除' })).toBeDisabled();
 
@@ -149,6 +148,86 @@ describe('UsersPage', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('user-row-bob')).not.toBeInTheDocument();
       expect(screen.getByTestId('users-count')).toHaveTextContent('2 个账号');
+    });
+  });
+
+  it('validates create inputs, surfaces 409 conflicts, and closes modals on Escape/backdrop', async () => {
+    const user = userEvent.setup();
+    const secondAdmin: UserRecord = {
+      id: 'u-admin2',
+      username: 'admin2',
+      is_admin: true,
+      created_at: '2026-03-01T00:00:00Z',
+      last_login_at: null,
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      if (url === '/auth/me') {
+        return new Response(JSON.stringify(ADMIN_USER), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/auth/users' && method === 'GET') {
+        return new Response(JSON.stringify([ADMIN_USER, secondAdmin]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/auth/users' && method === 'POST') {
+        return new Response(
+          JSON.stringify({ detail: { code: 'USERNAME_TAKEN', message: '用户名已存在' } }),
+          { status: 409, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url === '/auth/users/u-admin2' && method === 'DELETE') {
+        return new Response(
+          JSON.stringify({ detail: { code: 'LAST_ADMIN', message: '至少需要保留一个管理员' } }),
+          { status: 409, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    renderUsersPage();
+    await screen.findByTestId('user-row-admin2');
+
+    // Open create modal -> test client validation (short username, then short password)
+    await user.click(screen.getByRole('button', { name: '新建账号' }));
+    await user.type(screen.getByLabelText('用户名'), 'ab');
+    await user.type(screen.getByLabelText('初始密码'), '12345678');
+    await user.click(screen.getByRole('button', { name: '创建账号' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('3 到 32 位');
+
+    await user.clear(screen.getByLabelText('用户名'));
+    await user.type(screen.getByLabelText('用户名'), 'valid_user');
+    await user.clear(screen.getByLabelText('初始密码'));
+    await user.type(screen.getByLabelText('初始密码'), 'short');
+    await user.click(screen.getByRole('button', { name: '创建账号' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('至少 8 位');
+
+    // Server 409 USERNAME_TAKEN
+    await user.clear(screen.getByLabelText('初始密码'));
+    await user.type(screen.getByLabelText('初始密码'), 'validpass123');
+    await user.click(screen.getByRole('button', { name: '创建账号' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('用户名已存在');
+
+    // Close create modal with Escape
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Server 409 LAST_ADMIN on delete + close via backdrop click
+    await user.click(within(screen.getByTestId('user-row-admin2')).getByRole('button', { name: '删除' }));
+    await user.click(screen.getByRole('button', { name: '确认删除' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('至少需要保留一个管理员');
+
+    fireEvent.click(screen.getByRole('dialog'));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
   });
 });

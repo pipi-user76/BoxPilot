@@ -15,7 +15,7 @@ const NAV_ITEMS: NavItem[] = [
   {
     to: '/task_list.html',
     label: '任务工作台',
-    matchPrefixes: ['/task_list.html', '/tasks', '/create_task.html', '/workspace.html'],
+    matchPrefixes: ['/task_list.html', '/tasks', '/create_task.html', '/create', '/workspace.html'],
     icon: (
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8">
         <rect x="3" y="4" width="18" height="16" rx="2" />
@@ -65,7 +65,9 @@ function resolveTitle(pathname: string): string {
   if (pathname.startsWith('/kb')) return '知识库';
   if (pathname.startsWith('/schedules')) return '定时任务';
   if (pathname.startsWith('/users')) return '账号管理';
-  if (pathname.startsWith('/create_task')) return '新建任务';
+  if (pathname.startsWith('/create_task') || pathname === '/create' || pathname.startsWith('/create/')) {
+    return '新建任务';
+  }
   return '任务工作台';
 }
 

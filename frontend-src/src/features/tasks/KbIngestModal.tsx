@@ -79,6 +79,18 @@ export const KbIngestModal: React.FC<KbIngestModalProps> = ({
     };
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open || !taskId) return null;
 
   const handleSubmit = async (event: React.FormEvent) => {

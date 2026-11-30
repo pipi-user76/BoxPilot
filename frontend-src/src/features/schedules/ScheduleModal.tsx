@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ApiError, schedulesApi, tasksApi } from '../../api';
+import { useAuth, type AuthContextValue } from '../../contexts/AuthContext';
 import type { ScheduleCreate, ScheduleRecord, TaskRecord, TaskType } from '../../types';
 import {
   buildCronFromBuilder,
@@ -24,6 +25,14 @@ const BUSINESS_TYPES: Array<{ value: TaskType; label: string }> = [
   { value: 'WEB_ACCEPTANCE', label: '网页检查与验收' },
 ];
 
+function useOptionalAuth(): AuthContextValue | null {
+  try {
+    return useAuth();
+  } catch {
+    return null;
+  }
+}
+
 function extractUrlsText(params: Record<string, unknown>): string {
   if (Array.isArray(params.urls)) {
     return params.urls.map((u) => String(u)).join('\n');
@@ -31,15 +40,51 @@ function extractUrlsText(params: Record<string, unknown>): string {
   return '';
 }
 
+function extractDimensionsText(params: Record<string, unknown>): string {
+  if (Array.isArray(params.dimensions)) {
+    return params.dimensions
+      .map((d) => String(d).trim())
+      .filter(Boolean)
+      .join('、');
+  }
+  if (typeof params.dimensions === 'string') {
+    return params.dimensions;
+  }
+  return '';
+}
+
+function parseDimensions(raw: string): string[] {
+  const parts = raw
+    .split(/[,，、;；\r\n]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return Array.from(new Set(parts));
+}
+
 export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, onSaved }) => {
+  const auth = useOptionalAuth();
+  const currentUserId = auth?.user?.id ?? null;
+
   const isEditing = Boolean(record);
+  const existingChecks =
+    record?.task_type === 'WEB_ACCEPTANCE' && Array.isArray(record.params?.checks)
+      ? record.params.checks.map((c) => String(c))
+      : null;
+  const isEditingV2Acceptance =
+    record?.task_type === 'WEB_ACCEPTANCE' &&
+    (existingChecks !== null || Boolean(record.params?.check_options));
+  const titleCheckRequired =
+    !isEditingV2Acceptance || (existingChecks !== null && existingChecks.includes('title'));
+
   const [name, setName] = useState(record?.name ?? '');
   const [taskType, setTaskType] = useState<TaskType>(record?.task_type ?? 'WEB_DIGEST');
 
   // Task params
   const [url, setUrl] = useState(String(record?.params?.url ?? ''));
   const [urlsText, setUrlsText] = useState(extractUrlsText(record?.params ?? {}));
-  const [compareFocus, setCompareFocus] = useState(String(record?.params?.focus ?? ''));
+  const [compareDimensions, setCompareDimensions] = useState(
+    extractDimensionsText(record?.params ?? {}),
+  );
   const [repoUrl, setRepoUrl] = useState(String(record?.params?.repo_url ?? ''));
   const [expectedTitle, setExpectedTitle] = useState(String(record?.params?.expected_title ?? ''));
   const [mockTag, setMockTag] = useState(String(record?.params?.tag ?? ''));
@@ -63,6 +108,16 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
     if (taskType !== 'CSV_ANALYSIS') return;
     let cancelled = false;
     setCsvLoading(true);
@@ -71,7 +126,12 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
       .list({ task_type: 'CSV_ANALYSIS', page_size: 100 })
       .then((res) => {
         if (!cancelled) {
-          setCsvTasks(Array.isArray(res.items) ? res.items : []);
+          const allItems = Array.isArray(res.items) ? res.items : [];
+          // 管理员能看到所有用户的 CSV 任务，但后端仅允许引用本人上传的 CSV 任务作为定时快照来源
+          const ownedItems = currentUserId
+            ? allItems.filter((task) => !task.owner_id || task.owner_id === currentUserId)
+            : allItems;
+          setCsvTasks(ownedItems);
         }
       })
       .catch(() => {
@@ -85,7 +145,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
     return () => {
       cancelled = true;
     };
-  }, [taskType]);
+  }, [taskType, currentUserId]);
 
   const currentCron = buildCronFromBuilder(cronState);
   const cronValidationError = validateCron(currentCron);
@@ -122,8 +182,11 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
         if (urls.length < 2) {
           return { params: {}, error: '多网页对比至少需要填写 2 个网页地址（每行一个）' };
         }
+        const dimensions = parseDimensions(compareDimensions);
         const params: Record<string, unknown> = { urls };
-        if (compareFocus.trim()) params.focus = compareFocus.trim();
+        if (dimensions.length > 0) {
+          params.dimensions = dimensions;
+        }
         return { params };
       }
       case 'CSV_ANALYSIS': {
@@ -140,8 +203,23 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
       case 'WEB_ACCEPTANCE': {
         const trimmedUrl = url.trim();
         const trimmedTitle = expectedTitle.trim();
-        if (!trimmedUrl || !trimmedTitle) {
+        if (!trimmedUrl) {
+          return { params: {}, error: '请填写网页地址' };
+        }
+        if (titleCheckRequired && !trimmedTitle) {
           return { params: {}, error: '请填写网页地址和预期标题' };
+        }
+        if (isEditingV2Acceptance && record) {
+          const preserved: Record<string, unknown> = {
+            ...record.params,
+            url: trimmedUrl,
+          };
+          if (trimmedTitle) {
+            preserved.expected_title = trimmedTitle;
+          } else {
+            delete preserved.expected_title;
+          }
+          return { params: preserved };
         }
         return { params: { url: trimmedUrl, expected_title: trimmedTitle } };
       }
@@ -196,7 +274,15 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
     Boolean(csvSourceTaskId) && !csvTasks.some((task) => task.id === csvSourceTaskId);
 
   return (
-    <div className="bp-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="schedule-modal-title">
+    <div
+      className="bp-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="schedule-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <form className="bp-modal" onSubmit={(e) => void handleSubmit(e)}>
         <div className="bp-modal-head">
           <h3 id="schedule-modal-title">{isEditing ? '编辑定时任务' : '新建定时任务'}</h3>
@@ -261,13 +347,13 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
               />
             </div>
             <div className="bp-field">
-              <label htmlFor="param-focus">对比侧重点（可选）</label>
+              <label htmlFor="param-dimensions">对比维度（可选，逗号或顿号分隔）</label>
               <input
-                id="param-focus"
+                id="param-dimensions"
                 type="text"
-                placeholder="例如：价格方案、核心功能差异"
-                value={compareFocus}
-                onChange={(e) => setCompareFocus(e.target.value)}
+                placeholder="例如：价格方案、核心功能、部署方式"
+                value={compareDimensions}
+                onChange={(e) => setCompareDimensions(e.target.value)}
               />
             </div>
           </>
@@ -302,6 +388,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
               <input
                 ref={csvFileInputRef}
                 type="file"
+                multiple
                 accept=".csv,text/csv"
                 aria-label="上传 CSV 快照文件"
                 style={{ display: 'none' }}
@@ -316,7 +403,7 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
                 {csvUploading ? '上传中…' : '上传新 CSV 生成快照'}
               </button>
               <span className="bp-modal-note" style={{ fontSize: '12px' }}>
-                创建时保存独立输入快照，每次定时执行复用该快照。
+                支持 1–5 个 CSV 文件；创建时保存独立快照，每次定时执行复用该快照。
               </span>
             </div>
             {csvError && (
@@ -353,7 +440,9 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
               />
             </div>
             <div className="bp-field">
-              <label htmlFor="param-title">预期标题</label>
+              <label htmlFor="param-title">
+                {titleCheckRequired ? '预期标题' : '预期标题（可选，当前检查项未启用标题校验）'}
+              </label>
               <input
                 id="param-title"
                 type="text"
@@ -362,6 +451,11 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
                 onChange={(e) => setExpectedTitle(e.target.value)}
               />
             </div>
+            {isEditingV2Acceptance && existingChecks && (
+              <p className="bp-modal-note" data-testid="v2-acceptance-preserved-note">
+                保存时将保留已配置的检查项（{existingChecks.join('、')}）与检查选项。
+              </p>
+            )}
           </>
         )}
 
@@ -478,7 +572,9 @@ export const ScheduleModal: React.FC<ScheduleModalProps> = ({ record, onClose, o
           )}
 
           <div className="bp-cron-preview" data-testid="cron-preview">
-            <span>cron：<code>{currentCron || '—'}</code></span>
+            <span>
+              cron：<code>{currentCron || '—'}</code>
+            </span>
             <span>{cronValidationError ? '格式无效' : formatCronRule(currentCron)}</span>
           </div>
         </div>

@@ -2,9 +2,9 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as echarts from 'echarts';
 import { tasksApi } from '../api';
-import { CsvEchartsView } from '../features/tasks/CsvEchartsView';
+import { buildCsvEchartsOption, CsvEchartsView } from '../features/tasks/CsvEchartsView';
 import { TaskChatPanel } from '../features/tasks/TaskChatPanel';
-import { WebInspectionView } from '../features/tasks/WebInspectionView';
+import { normalizeIssueVerdict, WebInspectionView } from '../features/tasks/WebInspectionView';
 import type { TaskRecord } from '../types';
 
 const mockSetOption = vi.fn();
@@ -72,7 +72,61 @@ describe('Specialized Task Views (CSV ECharts, Web Inspection, Task AI Chat)', (
     });
   });
 
-  it('renders CsvEchartsView with multi-dataset switcher, ECharts init/setOption, and zoom lightbox', async () => {
+  it('builds ECharts options for pie, heatmap, scatter, and mindmap chart types', () => {
+    const colors = ['#466F87', '#78B6C8', '#F2D98E', '#E48578', '#98AF1E'];
+
+    const pieOpt = buildCsvEchartsOption(
+      'pie',
+      { items: [{ label: 'East', value: 60 }, { label: 'West', value: 40 }] },
+      colors,
+    );
+    expect(pieOpt?.series).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'pie' })]),
+    );
+
+    const heatmapOpt = buildCsvEchartsOption(
+      'heatmap',
+      {
+        x_labels: ['Jan', 'Feb'],
+        y_labels: ['A', 'B'],
+        cells: [
+          { x: 'Jan', y: 'A', value: 10 },
+          { x: 'Feb', y: 'B', value: 25 },
+        ],
+      },
+      colors,
+    );
+    expect(heatmapOpt?.series).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'heatmap' })]),
+    );
+    expect(heatmapOpt?.visualMap).toBeDefined();
+
+    const scatterOpt = buildCsvEchartsOption(
+      'scatter',
+      { x_label: 'Age', y_label: 'Score', points: [[20, 88], [30, 95]] },
+      colors,
+    );
+    expect(scatterOpt?.series).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'scatter' })]),
+    );
+
+    const mindmapOpt = buildCsvEchartsOption(
+      'mindmap',
+      { root: { name: 'Root', children: [{ name: 'Col1', value: '100%' }] } },
+      colors,
+    );
+    expect(mindmapOpt?.series).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'tree' })]),
+    );
+  });
+
+  it('renders CsvEchartsView with 0-100 completeness (including 1%), multi-dataset switcher, lightbox Escape, and SVG/PNG export', async () => {
+    const createObjectURL = vi.fn(() => 'blob:mock-chart');
+    const revokeObjectURL = vi.fn();
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeObjectURL, configurable: true });
+
     const csvTask = baseTask({
       id: 'csv-multi-1',
       task_type: 'CSV_ANALYSIS',
@@ -81,7 +135,7 @@ describe('Specialized Task Views (CSV ECharts, Web Inspection, Task AI Chat)', (
           kind: 'csv_analysis',
           table_kind: 'multi_dataset',
           rows: 300,
-          completeness: 0.96,
+          completeness: 96,
           duplicate_rows: 2,
           message: '多数据集分析完成',
           datasets: [
@@ -89,7 +143,7 @@ describe('Specialized Task Views (CSV ECharts, Web Inspection, Task AI Chat)', (
               name: 'sales_q1.csv',
               rows: 150,
               columns: 4,
-              completeness: 0.98,
+              completeness: 98,
               recommended_view: 'line',
               column_roles: { date: '时间', revenue: '数值' },
               view_options: [
@@ -102,10 +156,10 @@ describe('Specialized Task Views (CSV ECharts, Web Inspection, Task AI Chat)', (
               },
             },
             {
-              name: 'sales_q2.csv',
+              name: 'sparse_q2.csv',
               rows: 150,
               columns: 4,
-              completeness: 0.94,
+              completeness: 1.0,
               recommended_view: 'bar',
               view_options: [{ id: 'bar', label: '分类柱状', enabled: true }],
               charts: {
@@ -130,12 +184,6 @@ describe('Specialized Task Views (CSV ECharts, Web Inspection, Task AI Chat)', (
     expect(screen.getByText('98%')).toBeInTheDocument();
     expect(screen.getByText('date: 时间')).toBeInTheDocument();
     expect(echarts.init).toHaveBeenCalled();
-    expect(mockSetOption).toHaveBeenCalledWith(
-      expect.objectContaining({
-        series: expect.arrayContaining([expect.objectContaining({ type: 'line' })]),
-      }),
-      true,
-    );
 
     // Switch chart view to bar
     fireEvent.click(screen.getByRole('tab', { name: '分类柱状' }));
@@ -146,42 +194,84 @@ describe('Specialized Task Views (CSV ECharts, Web Inspection, Task AI Chat)', (
       true,
     );
 
-    // Switch dataset to sales_q2.csv
-    fireEvent.click(screen.getByRole('tab', { name: 'sales_q2.csv' }));
-    expect(screen.getByText('94%')).toBeInTheDocument();
+    // Export SVG & PNG
+    fireEvent.click(screen.getByRole('button', { name: '下载 SVG' }));
+    expect(createObjectURL).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '下载 PNG' }));
+    expect(createObjectURL.mock.calls.length).toBeGreaterThanOrEqual(2);
 
-    // Open zoom lightbox
+    // Switch dataset to sparse_q2.csv -> completeness 1.0 must render "1%", NOT "100%"
+    fireEvent.click(screen.getByRole('tab', { name: 'sparse_q2.csv' }));
+    expect(screen.getByText('1%')).toBeInTheDocument();
+
+    // Open zoom lightbox and close via Escape
     fireEvent.click(screen.getByRole('button', { name: '放大预览' }));
     expect(screen.getByRole('dialog', { name: '图表放大预览' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '关闭预览' }));
+    fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog', { name: '图表放大预览' })).not.toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(tasksApi.getChat).toHaveBeenCalledWith('csv-multi-1');
+    });
 
     unmount();
     expect(mockDispose).toHaveBeenCalled();
+    anchorClickSpy.mockRestore();
   });
 
-  it('renders WebInspectionView v2 verdict/tabs and legacy v1 fallback', async () => {
+  it('renders WebInspectionView with backend 严重/提示 levels, expected/actual, AI [I-001] jump, rerun, and v1 fallback', async () => {
+    expect(normalizeIssueVerdict('严重')).toBe('FAIL');
+    expect(normalizeIssueVerdict('提示')).toBe('WARN');
+    expect(normalizeIssueVerdict('ERROR')).toBe('ERROR');
+
+    vi.mocked(tasksApi.getChat).mockResolvedValue({
+      messages: [
+        {
+          id: 'c1',
+          task_id: 'insp-v2',
+          role: 'assistant',
+          content: '请优先处理 [I-001] 图片加载异常。',
+          created_at: '2026-04-01T10:00:08Z',
+        },
+      ],
+      reply: null,
+      available: true,
+      degraded_reason: null,
+    });
+
+    const onRerun = vi.fn();
     const v2Task = baseTask({
       id: 'insp-v2',
       task_type: 'WEB_ACCEPTANCE',
       result: {
         summary: {
           report_version: 2,
-          overall: 'WARN',
-          selected_checks: ['navigation', 'responsive'],
-          counts: { PASS: 1, FAIL: 0, WARN: 1, ERROR: 0, NA: 0 },
+          overall: 'FAIL',
+          selected_checks: ['images', 'responsive'],
+          counts: { PASS: 0, FAIL: 1, WARN: 1, ERROR: 0, NA: 0 },
           coverage: '已检查 2/7 类目标',
           issues: [
             {
               id: 'I-001',
+              check: 'images',
+              level: '严重',
+              message: '首屏有 2 张图片加载失败',
+              expected: '全部可见图片加载成功',
+              actual: '2 张图片 naturalWidth=0',
+              evidence: 'images.json',
+            },
+            {
+              id: 'I-002',
               check: 'responsive',
-              level: 'WARN',
-              message: '移动端存在横向滚动',
+              level: '提示',
+              message: '移动端存在轻微横向滚动',
+              expected: '无横向溢出',
+              actual: '溢出 18px',
               evidence: 'responsive.json',
             },
           ],
           checks: [
-            { id: 'navigation', label: '页面状态与最终地址', status: 'PASS', reason: 'HTTP 200', data: { status: 200 } },
+            { id: 'images', label: '图片加载', status: 'FAIL', reason: '2 张破损', data: { broken: 2 } },
             { id: 'responsive', label: '桌面与手机展示', status: 'WARN', reason: '手机宽度溢出 18px', data: { overflow: 18 } },
           ],
           environment: { browser: 'chromium' },
@@ -204,18 +294,28 @@ describe('Specialized Task Views (CSV ECharts, Web Inspection, Task AI Chat)', (
       <WebInspectionView
         task={v2Task}
         onPreviewArtifact={vi.fn()}
-        onRerunWithConfig={vi.fn()}
+        onRerunWithConfig={onRerun}
         renderSteps={() => <div>steps</div>}
         renderArtifactList={(list) => <div>{list.map((a) => a.filename).join(',')}</div>}
       />,
     );
 
-    expect(screen.getByText('WARN · 需关注')).toBeInTheDocument();
-    expect(screen.getByText(/\[I-001\] 移动端存在横向滚动/)).toBeInTheDocument();
+    // Check mapped verdict styling on backend Chinese issue levels & expected/actual rendering
+    const severeBadge = screen.getByText('严重');
+    expect(severeBadge).toHaveAttribute('data-verdict', 'FAIL');
+    const warnBadge = screen.getByText('提示');
+    expect(warnBadge).toHaveAttribute('data-verdict', 'WARN');
+    expect(screen.getByText('全部可见图片加载成功')).toBeInTheDocument();
+    expect(screen.getByText('2 张图片 naturalWidth=0')).toBeInTheDocument();
 
-    // Jump to checks tab via "查看检查证据"
-    fireEvent.click(screen.getByRole('button', { name: '查看检查证据' }));
-    expect(screen.getByText('手机宽度溢出 18px')).toBeInTheDocument();
+    // Click "按原配置重跑"
+    fireEvent.click(screen.getByRole('button', { name: '按原配置重跑' }));
+    expect(onRerun).toHaveBeenCalledWith(v2Task);
+
+    // Click AI citation button "[I-001] 查看证据" -> switches to Checks tab
+    const citationBtn = await screen.findByRole('button', { name: '[I-001] 查看证据' });
+    fireEvent.click(citationBtn);
+    expect(screen.getByText('2 张破损')).toBeInTheDocument();
 
     // Switch to screenshots tab
     fireEvent.click(screen.getByRole('tab', { name: /截图/ }));
@@ -309,7 +409,6 @@ describe('Specialized Task Views (CSV ECharts, Web Inspection, Task AI Chat)', (
     });
     expect(await screen.findByText('重点在于性能优化。')).toBeInTheDocument();
 
-    // Now test degraded / unconfigured LLM state on a different task
     const degradedTask = baseTask({ id: 'chat-task-degraded', task_type: 'WEB_DIGEST' });
     vi.mocked(tasksApi.getChat).mockResolvedValue({
       messages: [],

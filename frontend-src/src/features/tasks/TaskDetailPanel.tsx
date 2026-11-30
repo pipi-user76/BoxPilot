@@ -426,15 +426,14 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
         <button
           type="button"
           className="tp-btn small"
-          disabled={isIngested}
           title={
             isIngested
-              ? `已存入：${kbDocs.map((d) => d.kb_name).join('、')}`
+              ? `已存入：${kbDocs.map((d) => d.kb_name).join('、')}（点击可再次添加或存入其他知识库）`
               : '把任务报告、对话记录和产物存入知识库'
           }
           onClick={() => setKbModalOpen(true)}
         >
-          {isIngested ? '已添加到知识库' : '添加到知识库'}
+          {isIngested ? '已入库 · 再次添加' : '添加到知识库'}
         </button>
         {task.artifacts.length > 0 && (
           <a className="tp-btn small" href={tasksApi.taskArchiveUrl(task.id)} download>

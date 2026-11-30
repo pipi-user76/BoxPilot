@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { notificationsApi } from '../api';
 import type { NotificationRecord } from '../types';
+import './NotificationsBell.css';
 
 const POLL_MS = 30_000;
 
@@ -90,7 +91,7 @@ export const NotificationsBell: React.FC = () => {
       setUnread(0);
       await load(true);
     } catch {
-      // Ignore transient error
+      await load(true);
     } finally {
       setMarkingAll(false);
     }
@@ -141,22 +142,6 @@ export const NotificationsBell: React.FC = () => {
             className="bp-notify-badge"
             data-testid="notify-unread-badge"
             aria-label={`${unread} 条未读通知`}
-            style={{
-              position: 'absolute',
-              top: '-4px',
-              right: '-4px',
-              minWidth: '18px',
-              height: '18px',
-              padding: '0 4px',
-              borderRadius: '999px',
-              background: 'var(--danger, #c2413a)',
-              color: '#fff',
-              fontSize: '11px',
-              fontWeight: 700,
-              lineHeight: '18px',
-              textAlign: 'center',
-              boxShadow: '0 0 0 2px var(--surface, #fff)',
-            }}
           >
             {badgeText}
           </span>
@@ -167,7 +152,7 @@ export const NotificationsBell: React.FC = () => {
         <div className="bp-notify-panel" role="dialog" aria-label="通知列表">
           <div className="bp-notify-head">
             <strong>通知{unread > 0 ? `（${unread}）` : ''}</strong>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div className="bp-notify-head-actions">
               <button
                 type="button"
                 className="bp-notify-read-all"
@@ -196,24 +181,17 @@ export const NotificationsBell: React.FC = () => {
                 return (
                   <div
                     key={item.id}
-                    className={`bp-notify-item ${item.read_at ? '' : 'is-unread'}`}
-                    style={{ alignItems: 'center' }}
+                    className={`bp-notify-item bp-notify-row ${item.read_at ? '' : 'is-unread'}`}
                   >
                     <Link
                       to={`/task_list.html?task=${encodeURIComponent(item.task_id)}`}
+                      className="bp-notify-link"
                       onClick={() => handleItemClick(item)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: '10px',
-                        flex: 1,
-                        minWidth: 0,
-                      }}
                     >
                       <span className={`bp-notify-kind ${isError ? 'is-error' : 'is-success'}`}>
                         {isError ? '报错' : '完成'}
                       </span>
-                      <span className="bp-notify-body" style={{ flex: 1 }}>
+                      <span className="bp-notify-body bp-notify-body-grow">
                         <strong>{item.title}</strong>
                         {item.body && <small>{item.body}</small>}
                         {timeLabel && <small>{timeLabel}</small>}
@@ -222,10 +200,9 @@ export const NotificationsBell: React.FC = () => {
                     {!item.read_at && (
                       <button
                         type="button"
-                        className="bp-notify-read-all"
+                        className="bp-notify-read-all bp-notify-mark-single"
                         aria-label={`标记「${item.title}」为已读`}
                         onClick={() => void markSingleRead(item)}
-                        style={{ flex: 'none', whiteSpace: 'nowrap' }}
                       >
                         已读
                       </button>

@@ -485,6 +485,18 @@ export const CsvEchartsView: React.FC<CsvEchartsViewProps> = ({
     };
   }, [activeView, activeChartData, palette, chartHeight]);
 
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setLightboxOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxOpen]);
+
   const openLightbox = () => {
     const svg = chartHostRef.current?.querySelector('svg');
     if (svg) {
@@ -496,8 +508,11 @@ export const CsvEchartsView: React.FC<CsvEchartsViewProps> = ({
     setLightboxOpen(true);
   };
 
-  const completenessRaw = Number(currentDataset?.completeness ?? summary.completeness ?? 1);
-  const completenessPct = Math.round(completenessRaw <= 1 ? completenessRaw * 100 : completenessRaw);
+  const rawCompleteness = currentDataset?.completeness ?? summary.completeness;
+  const completenessNum = rawCompleteness === undefined || rawCompleteness === null ? 100 : Number(rawCompleteness);
+  const completenessPct = Number.isFinite(completenessNum)
+    ? Math.max(0, Math.min(100, Math.round(completenessNum)))
+    : 100;
   const recommendedOption = viewOptions.find((v) => v.id === currentDataset?.recommended_view);
 
   const columnRolesEntries: Array<{ name: string; role: string }> = useMemo(() => {

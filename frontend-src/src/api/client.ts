@@ -29,6 +29,12 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
 
+export function triggerUnauthorized(): void {
+  if (unauthorizedHandler) {
+    unauthorizedHandler();
+  }
+}
+
 export function buildUrl(
   path: string,
   query?: Record<string, string | number | boolean | undefined | null>,
@@ -44,7 +50,7 @@ export function buildUrl(
   return qs ? `${path}?${qs}` : path;
 }
 
-function extractErrorMessage(payload: unknown, status: number): { message: string; code: string } {
+export function extractErrorMessage(payload: unknown, status: number): { message: string; code: string } {
   if (payload && typeof payload === 'object') {
     const record = payload as Record<string, unknown>;
     const detail = record.detail;

@@ -50,7 +50,7 @@ export const TasksPage: React.FC = () => {
     ? (rawType as TaskType)
     : '';
   const initialQ = searchParams.get('q') || '';
-  const initialTaskParam = searchParams.get('task') || null;
+  const urlTaskParam = searchParams.get('task') || searchParams.get('task_id') || null;
 
   // List & filter state
   const [searchInput, setSearchInput] = useState(initialQ);
@@ -75,12 +75,14 @@ export const TasksPage: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
 
   // Detail state & stale-response guards
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(initialTaskParam);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(urlTaskParam);
   const [detailTask, setDetailTask] = useState<TaskRecord | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
   const selectedTaskIdRef = useRef<string | null>(selectedTaskId);
+  const detailTaskRef = useRef<TaskRecord | null>(detailTask);
+  const lastRequestedDetailIdRef = useRef<string | null>(null);
   const detailReqSeqRef = useRef(0);
   const listReqSeqRef = useRef(0);
   const lastDetailSigRef = useRef('');
@@ -93,6 +95,10 @@ export const TasksPage: React.FC = () => {
   useEffect(() => {
     selectedTaskIdRef.current = selectedTaskId;
   }, [selectedTaskId]);
+
+  useEffect(() => {
+    detailTaskRef.current = detailTask;
+  }, [detailTask]);
 
   // Sync URL ?q= changes into search state
   useEffect(() => {
@@ -137,6 +143,8 @@ export const TasksPage: React.FC = () => {
     // Increment request sequence so any in-flight detail fetch is discarded
     detailReqSeqRef.current += 1;
     selectedTaskIdRef.current = null;
+    detailTaskRef.current = null;
+    lastRequestedDetailIdRef.current = null;
     lastDetailSigRef.current = '';
     setSelectedTaskId(null);
     setDetailTask(null);
@@ -144,9 +152,10 @@ export const TasksPage: React.FC = () => {
     setDetailError(null);
     setSearchParams(
       (prev) => {
-        if (!prev.has('task')) return prev;
+        if (!prev.has('task') && !prev.has('task_id')) return prev;
         const next = new URLSearchParams(prev);
         next.delete('task');
+        next.delete('task_id');
         return next;
       },
       { replace: true },
@@ -155,6 +164,7 @@ export const TasksPage: React.FC = () => {
 
   const fetchTaskDetail = useCallback(async (taskId: string, silent = false) => {
     const reqSeq = ++detailReqSeqRef.current;
+    lastRequestedDetailIdRef.current = taskId;
     if (!silent) {
       setDetailLoading(true);
       setDetailError(null);
@@ -166,6 +176,7 @@ export const TasksPage: React.FC = () => {
         return;
       }
       lastDetailSigRef.current = JSON.stringify(data);
+      detailTaskRef.current = data;
       setDetailTask(data);
       setDetailError(null);
     } catch (err: unknown) {
@@ -188,6 +199,7 @@ export const TasksPage: React.FC = () => {
         (prev) => {
           const next = new URLSearchParams(prev);
           next.set('task', taskId);
+          next.delete('task_id');
           return next;
         },
         { replace: true },
@@ -197,20 +209,27 @@ export const TasksPage: React.FC = () => {
     [fetchTaskDetail, setSearchParams],
   );
 
-  // Load initial ?task= if present on mount
+  // Reactively sync ?task= / ?task_id= deep links (including notification clicks while already on TasksPage)
   useEffect(() => {
-    if (initialTaskParam) {
-      void fetchTaskDetail(initialTaskParam, false);
+    if (!urlTaskParam) return;
+    if (
+      selectedTaskIdRef.current === urlTaskParam &&
+      lastRequestedDetailIdRef.current === urlTaskParam
+    ) {
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    selectedTaskIdRef.current = urlTaskParam;
+    setSelectedTaskId(urlTaskParam);
+    void fetchTaskDetail(urlTaskParam, false);
+  }, [urlTaskParam, fetchTaskDetail]);
 
-  // Escape closes detail panel when no modal is open
+  // Escape closes detail panel only when no modal/dialog is open (guards KbIngestModal & CSV lightbox too)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !createOpen && !previewArtifact && selectedTaskIdRef.current) {
-        closeDetail();
-      }
+      if (event.key !== 'Escape') return;
+      if (createOpen || previewArtifact || !selectedTaskIdRef.current) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      closeDetail();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -247,15 +266,19 @@ export const TasksPage: React.FC = () => {
         setCounts(res.counts || {});
         setListError(null);
 
-        // If a task is currently open and its list summary changed, silently refresh its detail
+        // Refresh open detail when its list entry changed OR when it is still PENDING/RUNNING (even if off-page)
         const currentOpenId = selectedTaskIdRef.current;
-        if (currentOpenId) {
+        if (currentOpenId && detailTaskRef.current !== null) {
           const matched = res.items.find((item) => item.id === currentOpenId);
+          const openStatus = detailTaskRef.current.status;
+          const isOpenActive = openStatus === 'PENDING' || openStatus === 'RUNNING';
           if (matched) {
             const sig = JSON.stringify(matched);
-            if (sig !== lastDetailSigRef.current) {
+            if (sig !== lastDetailSigRef.current || isOpenActive) {
               void fetchTaskDetail(currentOpenId, true);
             }
+          } else if (isOpenActive) {
+            void fetchTaskDetail(currentOpenId, true);
           }
         }
       } catch (err: unknown) {
@@ -376,11 +399,15 @@ export const TasksPage: React.FC = () => {
         ),
       );
       if (!targets.length) throw new Error('批次里没有可重跑的地址');
+      const hasInspectionChecks =
+        task.task_type === 'WEB_ACCEPTANCE' &&
+        Array.isArray(task.params?.checks) &&
+        task.params.checks.length > 0;
       const created = await tasksApi.createBatch({
         task_type: task.task_type,
         targets,
         batch_name: batchName(task),
-        ...(task.task_type === 'WEB_ACCEPTANCE'
+        ...(hasInspectionChecks
           ? {
               inspection_params: {
                 checks: task.params.checks,

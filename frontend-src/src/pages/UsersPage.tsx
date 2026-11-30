@@ -81,6 +81,18 @@ export const UsersPage: React.FC = () => {
     }
   }, [authLoading, currentUser?.is_admin, loadUsers]);
 
+  useEffect(() => {
+    if (!createOpen && !resetTarget && !deleteTarget) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (deleteTarget) setDeleteTarget(null);
+      else if (resetTarget) setResetTarget(null);
+      else if (createOpen) setCreateOpen(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [createOpen, resetTarget, deleteTarget]);
+
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return users;
@@ -313,7 +325,15 @@ export const UsersPage: React.FC = () => {
       </div>
 
       {createOpen && (
-        <div className="bp-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="create-user-title">
+        <div
+          className="bp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="create-user-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCreateOpen(false);
+          }}
+        >
           <form className="bp-modal" onSubmit={(e) => void handleCreateSubmit(e)}>
             <div className="bp-modal-head">
               <h3 id="create-user-title">新建账号</h3>
@@ -378,7 +398,15 @@ export const UsersPage: React.FC = () => {
       )}
 
       {resetTarget && (
-        <div className="bp-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reset-pwd-title">
+        <div
+          className="bp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-pwd-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setResetTarget(null);
+          }}
+        >
           <form className="bp-modal" onSubmit={(e) => void handleResetConfirm(e)}>
             <div className="bp-modal-head">
               <h3 id="reset-pwd-title">重置 {resetTarget.username} 的密码</h3>
@@ -422,7 +450,15 @@ export const UsersPage: React.FC = () => {
       )}
 
       {deleteTarget && (
-        <div className="bp-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="delete-user-title">
+        <div
+          className="bp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-user-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDeleteTarget(null);
+          }}
+        >
           <div className="bp-modal">
             <div className="bp-modal-head">
               <h3 id="delete-user-title">删除 {deleteTarget.username}</h3>

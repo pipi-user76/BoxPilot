@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiError, schedulesApi } from '../../api';
 import type { ScheduleRecord, TaskRecord } from '../../types';
+import { getRunStatusDisplay } from './verdict';
 
 export interface ScheduleHistoryModalProps {
   schedule: ScheduleRecord;
@@ -16,27 +17,20 @@ function formatTime(value: string | null | undefined): string {
   return `${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function runStatusMeta(status: string): { tone: string; label: string } {
-  switch (status) {
-    case 'SUCCESS':
-      return { tone: 'success', label: '成功' };
-    case 'RUNNING':
-      return { tone: 'running', label: '运行中' };
-    case 'PENDING':
-      return { tone: 'running', label: '排队中' };
-    case 'TIMEOUT':
-      return { tone: 'danger', label: '超时' };
-    case 'CANCELLED':
-      return { tone: 'neutral', label: '已取消' };
-    default:
-      return { tone: 'danger', label: '失败' };
-  }
-}
-
 export const ScheduleHistoryModal: React.FC<ScheduleHistoryModalProps> = ({ schedule, onClose }) => {
   const [runs, setRuns] = useState<TaskRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   useEffect(() => {
     let cancelled = false;
@@ -63,7 +57,15 @@ export const ScheduleHistoryModal: React.FC<ScheduleHistoryModalProps> = ({ sche
   }, [schedule.id]);
 
   return (
-    <div className="bp-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="history-modal-title">
+    <div
+      className="bp-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="history-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div className="bp-modal">
         <div className="bp-modal-head">
           <h3 id="history-modal-title">执行历史 · {schedule.name}</h3>
@@ -83,7 +85,7 @@ export const ScheduleHistoryModal: React.FC<ScheduleHistoryModalProps> = ({ sche
         ) : (
           <div className="bp-history-list" data-testid="schedule-history-list">
             {runs.map((task) => {
-              const { tone, label } = runStatusMeta(task.status);
+              const display = getRunStatusDisplay(task);
               return (
                 <Link
                   key={task.id}
@@ -92,9 +94,20 @@ export const ScheduleHistoryModal: React.FC<ScheduleHistoryModalProps> = ({ sche
                   onClick={onClose}
                 >
                   <span>{formatTime(task.created_at)}</span>
-                  <span className={`bp-status-badge ${tone}`}>
-                    <i />
-                    {label}
+                  <span className="bp-status-stack">
+                    <span className={`bp-status-badge ${display.execTone}`}>
+                      <i />
+                      {display.execLabel}
+                    </span>
+                    {display.verdict && display.verdictTone && display.verdictLabel && (
+                      <span
+                        className={`bp-status-badge ${display.verdictTone}`}
+                        data-verdict={display.verdict}
+                      >
+                        <i />
+                        {display.verdictLabel}
+                      </span>
+                    )}
                   </span>
                   <span>{(task.steps || []).length} 个步骤</span>
                 </Link>

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type { NormalizedConversation } from './kbUtils';
 
 export interface KbSessionsPaneProps {
@@ -23,13 +23,25 @@ export const KbSessionsPane: React.FC<KbSessionsPaneProps> = ({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const cancellingRef = useRef(false);
 
   const startRename = (conv: NormalizedConversation) => {
+    cancellingRef.current = false;
     setEditingId(conv.id);
     setEditingTitle(conv.title);
   };
 
+  const cancelRename = () => {
+    cancellingRef.current = true;
+    setEditingId(null);
+    setEditingTitle('');
+  };
+
   const commitRename = async (id: string) => {
+    if (cancellingRef.current) {
+      cancellingRef.current = false;
+      return;
+    }
     const trimmed = editingTitle.trim();
     setEditingId(null);
     if (!trimmed) return;
@@ -97,6 +109,13 @@ export const KbSessionsPane: React.FC<KbSessionsPaneProps> = ({
                       value={editingTitle}
                       autoFocus
                       onChange={(e) => setEditingTitle(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          cancelRename();
+                        }
+                      }}
                       onBlur={() => void commitRename(conv.id)}
                       style={{
                         flex: 1,

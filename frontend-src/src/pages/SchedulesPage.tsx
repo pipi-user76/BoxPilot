@@ -5,6 +5,7 @@ import type { ScheduleRecord, TaskRecord, TaskType } from '../types';
 import { formatCronRule } from '../features/schedules/cron';
 import { ScheduleHistoryModal } from '../features/schedules/ScheduleHistoryModal';
 import { ScheduleModal } from '../features/schedules/ScheduleModal';
+import { getRunStatusDisplay } from '../features/schedules/verdict';
 import '../features/users/users.css';
 import '../features/schedules/schedules.css';
 
@@ -51,26 +52,22 @@ function renderStatus(record: ScheduleRecord, lastRun: TaskRecord | null | undef
       </span>
     );
   }
-  if (lastRun.status === 'SUCCESS') {
-    return (
-      <span className="bp-status-badge success">
-        <i />
-        成功
-      </span>
-    );
-  }
-  if (lastRun.status === 'RUNNING' || lastRun.status === 'PENDING') {
-    return (
-      <span className="bp-status-badge running">
-        <i />
-        运行中
-      </span>
-    );
-  }
+  const display = getRunStatusDisplay(lastRun);
   return (
-    <span className="bp-status-badge danger">
-      <i />
-      失败
+    <span className="bp-status-stack">
+      <span className={`bp-status-badge ${display.execTone}`}>
+        <i />
+        {display.execLabel}
+      </span>
+      {display.verdict && display.verdictTone && display.verdictLabel && (
+        <span
+          className={`bp-status-badge ${display.verdictTone}`}
+          data-verdict={display.verdict}
+        >
+          <i />
+          {display.verdictLabel}
+        </span>
+      )}
     </span>
   );
 }
@@ -127,6 +124,17 @@ export const SchedulesPage: React.FC = () => {
       setModalOpen(true);
     }
   }, [location.hash]);
+
+  useEffect(() => {
+    if (!deleteTarget) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setDeleteTarget(null);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [deleteTarget]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -340,7 +348,15 @@ export const SchedulesPage: React.FC = () => {
       )}
 
       {deleteTarget && (
-        <div className="bp-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="delete-schedule-title">
+        <div
+          className="bp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-schedule-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDeleteTarget(null);
+          }}
+        >
           <div className="bp-modal">
             <div className="bp-modal-head">
               <h3 id="delete-schedule-title">删除定时任务</h3>

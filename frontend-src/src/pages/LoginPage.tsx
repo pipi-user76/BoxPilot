@@ -1,19 +1,26 @@
 import React, { useEffect, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiError, authApi } from '../api';
 import { useAuth } from '../contexts/AuthContext';
 import '../styles/login.css';
 
-function sanitizeNextTarget(raw: string | null): string {
+export function sanitizeNextTarget(raw: string | null): string {
   if (!raw || !raw.startsWith('/ui/') || raw.startsWith('//')) {
     return '/task_list.html';
   }
   const stripped = raw.slice('/ui'.length);
-  return stripped.startsWith('/') ? stripped : '/task_list.html';
+  if (!stripped.startsWith('/') || stripped.startsWith('//')) {
+    return '/task_list.html';
+  }
+  const pathname = stripped.split(/[?#]/, 1)[0].toLowerCase();
+  if (pathname === '/login' || pathname === '/login.html' || pathname.startsWith('/login/')) {
+    return '/task_list.html';
+  }
+  return stripped;
 }
 
 export const LoginPage: React.FC = () => {
-  const { login, register } = useAuth();
+  const { user, loading, login, register } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
@@ -27,6 +34,7 @@ export const LoginPage: React.FC = () => {
   const nextTarget = sanitizeNextTarget(searchParams.get('next'));
 
   useEffect(() => {
+    if (user) return;
     let active = true;
     authApi
       .bootstrap()
@@ -39,7 +47,11 @@ export const LoginPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, []);
+  }, [user]);
+
+  if (!loading && user) {
+    return <Navigate to={nextTarget} replace />;
+  }
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();

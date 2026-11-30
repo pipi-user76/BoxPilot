@@ -24,10 +24,13 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
 
   if (!user) {
     const currentPath = `/ui${location.pathname}${location.search}${location.hash}`;
-    const target =
-      location.pathname === '/task_list.html' || location.pathname === '/'
-        ? '/login.html'
-        : `/login.html?next=${encodeURIComponent(currentPath)}`;
+    const isPlainHome =
+      (location.pathname === '/task_list.html' || location.pathname === '/') &&
+      !location.search &&
+      !location.hash;
+    const target = isPlainHome
+      ? '/login.html'
+      : `/login.html?next=${encodeURIComponent(currentPath)}`;
     return <Navigate to={target} replace />;
   }
 

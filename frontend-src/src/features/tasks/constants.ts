@@ -138,13 +138,6 @@ export const READING_GOALS: Array<[string, string]> = [
   ['custom', '自定义目标…'],
 ];
 
-export const REPO_COMMAND_PRESETS: Array<[string, string]> = [
-  ['', '自动识别（推荐）'],
-  ['pytest', 'pytest'],
-  ['python -m unittest discover', 'python -m unittest discover'],
-  ['npm test', 'npm test'],
-];
-
 const HOSTLIKE = /https?:\/\/|www\.|\b[\w-]+\.(?:com|cn|org|net|io|dev|edu|gov)\b/i;
 
 export function formatTime(value: string | null | undefined): string {
@@ -214,7 +207,11 @@ export function targetLabel(task: TaskRecord): string {
     return repo.split('/').pop()?.replace(/\.git$/, '') || '代码仓库';
   }
   if (task.task_type === 'CSV_ANALYSIS') {
-    return String(params.filename || '数据文件');
+    const sources = Array.isArray(params.sources)
+      ? (params.sources as Array<{ name?: unknown }>)
+      : [];
+    const firstSourceName = sources[0]?.name ? String(sources[0].name).trim() : '';
+    return String(params.source_filename || params.filename || firstSourceName || '数据文件');
   }
   if (task.task_type === 'WEB_COMPARE') {
     const label = String(summary.label || '').trim();

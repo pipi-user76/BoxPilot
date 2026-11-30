@@ -58,7 +58,13 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(self.client.get("/tasks").status_code, 401)
         page = self.client.get("/ui/task_list.html", follow_redirects=False)
         self.assertEqual(page.status_code, 303)
-        self.assertIn("/ui/login.html", page.headers["location"])
+        self.assertEqual(page.headers["location"], "/ui/login.html")
+        deep = self.client.get("/ui/task_list.html?task=t-123", follow_redirects=False)
+        self.assertEqual(deep.status_code, 303)
+        self.assertEqual(deep.headers["location"], "/ui/login.html?next=%2Fui%2Ftask_list.html%3Ftask%3Dt-123")
+        clean = self.client.get("/ui/tasks?type=WEB_DIGEST", follow_redirects=False)
+        self.assertEqual(clean.status_code, 303)
+        self.assertEqual(clean.headers["location"], "/ui/login.html?next=%2Fui%2Ftasks%3Ftype%3DWEB_DIGEST")
         self.assertTrue(self.client.get("/health").status_code == 200)
 
     def test_bootstrap_register_and_login(self) -> None:

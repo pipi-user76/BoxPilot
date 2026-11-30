@@ -99,9 +99,16 @@ export interface KbMessageRecord {
 }
 
 export interface KbConversationSummary {
-  conversation_id: string;
+  id: string;
   title: string;
+  count: number;
+  updated_at: string;
+  created_at?: string;
+  kb_id?: string;
+  /** @deprecated Legacy alias; backend returns `id` */
+  conversation_id?: string;
+  /** @deprecated Legacy alias; backend returns `count` */
   message_count?: number;
-  updated_at?: string;
+  /** @deprecated Legacy alias; backend returns `updated_at` */
   last_at?: string;
 }
