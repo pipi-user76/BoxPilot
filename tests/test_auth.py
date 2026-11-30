@@ -112,12 +112,17 @@ class AuthTests(unittest.TestCase):
 
     def test_login_assets_are_public(self) -> None:
         # 登录页自己的 css/js 必须在未登录时可加载，否则页面会白屏。
-        css = self.client.get("/ui/login.css")
+        manifest = self.client.get("/ui/version.json")
+        self.assertEqual(manifest.status_code, 200)
+        assets = manifest.json()["assets"]
+        css_path = next(p for p in assets if p.endswith(".css"))
+        js_path = next(p for p in assets if p.endswith(".js"))
+        css = self.client.get("/ui/" + css_path)
         self.assertEqual(css.status_code, 200)
         self.assertIn("text/css", css.headers["content-type"])
-        hero = self.client.get("/ui/hero.js")
-        self.assertEqual(hero.status_code, 200)
-        self.assertIn("javascript", hero.headers["content-type"])
+        script = self.client.get("/ui/" + js_path)
+        self.assertEqual(script.status_code, 200)
+        self.assertIn("javascript", script.headers["content-type"])
 
     def test_admin_manages_accounts(self) -> None:
         self.client.post("/auth/register", json={"username": "alice", "password": "secret123"})

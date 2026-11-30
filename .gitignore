@@ -16,3 +16,6 @@ artifacts/*
 .tmp/
 logs/
 runtime/
+frontend-src/node_modules/
+frontend-src/.vitest/
+

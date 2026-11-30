@@ -63,7 +63,7 @@ class DeploymentUXTests(unittest.TestCase):
             self.assertEqual(run.call_count,1)
             self.assertEqual(run.call_args.args[0],'sh setup-inspection.sh')
     def test_four_schedule_options_and_workspace(self):
-        html=self.client.get('/ui/schedules.html').text
-        self.assertIn('<option value="CSV_ANALYSIS">CSV 数据分析</option>',html)
-        self.assertNotIn('<option value="MOCK">',html)
-        self.assertEqual(self.client.get('/ui/workspace.html').status_code,200)
+        for path in ('/ui/schedules.html', '/ui/workspace.html', '/ui/kb.html', '/ui/users.html', '/ui/create_task.html'):
+            resp = self.client.get(path)
+            self.assertEqual(resp.status_code, 200, path)
+            self.assertIn('id="root"', resp.text)

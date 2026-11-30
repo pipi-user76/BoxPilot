@@ -14,9 +14,8 @@ import time
 from typing import Iterable
 from urllib.parse import quote
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from backend.auth import SESSION_COOKIE, read_session
 from backend.auth_store import AuthStore, InMemoryAuthStore, SQLiteAuthStore
@@ -159,20 +158,48 @@ def create_app(
     app.include_router(notifications_router)
     # 中间件可能早于 lifespan 读取，先在对象上放一份；lifespan 会覆盖为同一值。
     app.state.session_secret = session_secret
-    # 前端使用原生静态文件，不需要额外启动 Node 服务；访问 /ui 即可打开工作台。
-    frontend_dir = Path(__file__).resolve().parents[1] / "frontend"
-    version_file=frontend_dir / 'version.json'
-    ui_version=json.loads(version_file.read_text(encoding='utf-8'))['version'] if version_file.is_file() else 'unversioned'
-    if frontend_dir.is_dir():
-        app.mount("/ui", StaticFiles(directory=frontend_dir, html=True), name="frontend")
+    # 前端构建产物由 Vite 输出到 frontend/dist；访问 /ui 即可打开 React 工作台。
+    frontend_dist = (Path(__file__).resolve().parents[1] / "frontend" / "dist").resolve()
+    version_file = frontend_dist / "version.json"
+    ui_version = (
+        json.loads(version_file.read_text(encoding="utf-8"))["version"]
+        if version_file.is_file()
+        else "unversioned"
+    )
+    _ui_static_exts = (
+        ".js", ".css", ".map", ".svg", ".png", ".jpg", ".jpeg", ".webp",
+        ".ico", ".woff", ".woff2", ".json",
+    )
+
+    @app.get("/ui")
+    def read_ui_root() -> RedirectResponse:
+        return RedirectResponse("/ui/task_list.html")
+
+    @app.get("/ui/{full_path:path}", include_in_schema=False)
+    def serve_ui(full_path: str) -> FileResponse:
+        if not frontend_dist.is_dir():
+            raise HTTPException(status_code=404, detail={"code": "UI_NOT_BUILT", "message": "前端未构建"})
+        cleaned = full_path.lstrip("/")
+        if cleaned:
+            candidate = (frontend_dist / cleaned).resolve()
+            if not candidate.is_relative_to(frontend_dist):
+                raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": "资源不存在"})
+            if candidate.is_file():
+                return FileResponse(candidate)
+            if cleaned.startswith("assets/") or cleaned.endswith(_ui_static_exts):
+                raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": "静态资源不存在"})
+        index_html = frontend_dist / "index.html"
+        if not index_html.is_file():
+            raise HTTPException(status_code=404, detail={"code": "UI_NOT_BUILT", "message": "缺少 index.html"})
+        return FileResponse(index_html)
 
     @app.middleware("http")
     async def disable_ui_cache(request: Request, call_next):
         # 页面和脚本改动后必须立刻生效，否则用户会看到旧表单、提交出缺参数的任务。
         response = await call_next(request)
-        if request.url.path.startswith("/ui/"):
+        if request.url.path == "/ui" or request.url.path.startswith("/ui/"):
             response.headers["Cache-Control"] = "no-store, must-revalidate"
-            response.headers['X-BoxPilot-UI-Version'] = ui_version
+            response.headers["X-BoxPilot-UI-Version"] = ui_version
         return response
 
     # 仅限制“创建任务”的入口；列表轮询和健康检查不占用额度。
@@ -227,19 +254,22 @@ def create_app(
         user = selected_auth.get_user(user_id) if user_id else None
         if user is not None:
             request.state.user = user
+        is_ui_static = path.startswith("/ui/assets/") or (
+            path.startswith("/ui/") and path.endswith(_ui_static_exts)
+        )
         public = (
             path in {"/", "/health", "/docs", "/openapi.json", "/redoc", "/favicon.ico",
                      "/auth/login", "/auth/register", "/auth/logout", "/auth/me", "/auth/bootstrap"}
             or path.startswith("/ui/login")
             # 静态资源本身不含数据，登录页也必须能加载自己的 css/js，否则会白屏。
-            or (path.startswith("/ui/") and not path.endswith((".html", "/")))
+            or is_ui_static
         )
         if public:
             return await call_next(request)
         if user is None:
-            if path.startswith("/ui/"):
+            if path == "/ui" or path.startswith("/ui/"):
                 target = "/ui/login.html"
-                if path != "/ui/task_list.html":
+                if path not in {"/ui", "/ui/", "/ui/task_list.html"}:
                     target += f"?next={quote(path)}"
                 return RedirectResponse(target, status_code=303)
             return UTF8JSONResponse(

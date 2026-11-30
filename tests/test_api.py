@@ -156,17 +156,20 @@ class ApiTests(unittest.TestCase):
         self.assertIn("任务工作台", page.text)
 
     def test_task_type_fields_have_hidden_style_guard(self) -> None:
-        """防止组件的 display 样式覆盖 hidden 属性，确保字段切换始终生效。"""
-        stylesheet = self.client.get("/ui/styles.css")
-        script = self.client.get("/ui/create_task.js")
+        """确认 React 构建产物包含全局 [hidden] 样式保护及有效脚本资源。"""
+        manifest = self.client.get("/ui/version.json")
+        self.assertEqual(manifest.status_code, 200)
+        assets = manifest.json()["assets"]
+        css_paths = [p for p in assets if p.endswith(".css")]
+        js_paths = [p for p in assets if p.endswith(".js")]
+        self.assertTrue(css_paths)
+        self.assertTrue(js_paths)
+        stylesheet = self.client.get("/ui/" + css_paths[0])
         self.assertEqual(stylesheet.status_code, 200)
         self.assertIn("[hidden]", stylesheet.text)
-        self.assertIn("display: none !important", stylesheet.text)
+        self.assertIn("display:none!important", stylesheet.text.replace(" ", ""))
+        script = self.client.get("/ui/" + js_paths[0])
         self.assertEqual(script.status_code, 200)
-        self.assertIn("input.disabled = !visible", script.text)
-        task_script = self.client.get("/ui/task_list.js")
-        self.assertEqual(task_script.status_code, 200)
-        self.assertIn("renderResultSummary", task_script.text)
 
     def test_invalid_task_type_is_rejected(self) -> None:
         """未知任务类型应在 Pydantic 校验阶段被拒绝。"""

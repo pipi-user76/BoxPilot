@@ -16,7 +16,7 @@ from tests.support import make_temp_dir, remove_temp_dir
 
 class UIReleaseTests(unittest.TestCase):
     def test_committed_manifest_and_html_match_current_assets(self):
-        root = Path(__file__).resolve().parents[1] / "frontend"
+        root = Path(__file__).resolve().parents[1] / "frontend" / "dist"
         manifest = json.loads((root / "version.json").read_text(encoding="utf8"))
         assets = {
             str(p.relative_to(root)).replace("\\", "/"): hashlib.sha256(
@@ -39,9 +39,12 @@ class UIReleaseTests(unittest.TestCase):
         )
         manifest = client.get("/ui/version.json")
         self.assertEqual(manifest.status_code, 200)
-        version = manifest.json()["version"]
-        for path in ("task_list.html", "kb.html", "layout.js", "layout.css"):
+        body = manifest.json()
+        version = body["version"]
+        sample_assets = list(body["assets"].keys())[:2]
+        for path in ("task_list.html", "kb.html", *sample_assets):
             r = client.get("/ui/" + path)
+            self.assertEqual(r.status_code, 200, path)
             self.assertEqual(r.headers["X-BoxPilot-UI-Version"], version)
             self.assertIn("no-store", r.headers["cache-control"])
 
