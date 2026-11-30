@@ -13,9 +13,13 @@ import time
 from pathlib import Path
 
 from backend.config import settings
+from backend.logging_config import get_logger
+from backend.repo_knowledge import RepositoryKnowledge
 from backend.sandbox_client import SandboxAdapter
 from backend.templates.base import StepDefinition, StepExecutionError, StepOutcome, TaskContext
 from backend.validation import ValidationFailure, validate_git_url
+
+log = get_logger("repo_check")
 
 
 # 把 git 的英文报错归并成“发生了什么 + 可以怎么办”，原始输出保留在技术详情里。
@@ -73,9 +77,13 @@ as_lines = len(sys.argv) > 2 and sys.argv[2] == "--lines"
 requires_python = ""
 dependencies = []
 source = ""
+name = ""
+description = ""
+scripts = {}
 
 requirements = root / "requirements.txt"
 pyproject = root / "pyproject.toml"
+package = root / "package.json"
 if requirements.is_file():
     source = "requirements.txt"
     for line in requirements.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -88,9 +96,31 @@ elif pyproject.is_file():
     match = re.search(r'requires-python\s*=\s*"([^"]+)"', text)
     if match:
         requires_python = match.group(1)
+    match = re.search(r'^\s*name\s*=\s*"([^"]+)"', text, re.M)
+    if match:
+        name = match.group(1)
+    match = re.search(r'^\s*description\s*=\s*"([^"]*)"', text, re.M)
+    if match:
+        description = match.group(1)
     match = re.search(r"dependencies\s*=\s*\[(.*?)\]", text, re.S)
     if match:
         dependencies = re.findall(r'"([^"]+)"', match.group(1))
+elif package.is_file():
+    source = "package.json"
+    try:
+        payload = json.loads(package.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, ValueError):
+        payload = {}
+    if isinstance(payload, dict):
+        name = str(payload.get("name") or "")
+        description = str(payload.get("description") or "")
+        for key in ("dependencies", "devDependencies"):
+            value = payload.get(key)
+            if isinstance(value, dict):
+                dependencies.extend(str(item) for item in value)
+        value = payload.get("scripts")
+        if isinstance(value, dict):
+            scripts = {str(key): str(item) for key, item in value.items()}
 
 if as_lines:
     print("\n".join(dependencies))
@@ -98,7 +128,10 @@ else:
     print(json.dumps({
         "requires_python": requires_python,
         "source": source,
+        "name": name,
+        "description": description,
         "dependencies": dependencies,
+        "scripts": scripts,
     }))
 """
 
@@ -460,13 +493,36 @@ class RepoCheckTemplate:
         output = (data.get("output") or "").strip()
         return data.get("exit_code") == 0, output
 
+    def _remember_project_info(self, context: TaskContext, info: dict) -> None:
+        """把仓库声明的名称、说明和依赖留到状态里，供报告与问答使用。"""
+        payload = info if isinstance(info, dict) else {}
+        dependencies = payload.get("dependencies") or []
+        if not isinstance(dependencies, (list, tuple)):
+            dependencies = []
+        names = [str(item).strip() for item in dependencies if str(item).strip()]
+        scripts = payload.get("scripts")
+        context.state.update(
+            project_name=str(payload.get("name") or ""),
+            project_description=str(payload.get("description") or ""),
+            declared_dependency_names=names[:50],
+            dependency_source=str(payload.get("source") or ""),
+            dependency_scripts=scripts if isinstance(scripts, dict) else {},
+        )
+
     def _prepare_environment(self, context: TaskContext) -> StepOutcome:
         """识别版本要求，按需用 uv 建虚拟环境并安装依赖。"""
         if context.state["toolchain"] == "node":
-            context.state["install_state"] = "not_requested"
+            info = self._inspect_repository(context)
+            self._remember_project_info(context, info)
+            dependencies = context.state.get("declared_dependency_names") or []
+            context.state.update(
+                declared_dependencies=len(dependencies),
+                install_state="not_requested",
+            )
             return StepOutcome(output="Node 项目在测试前用 npm 安装依赖")
 
         info = self._inspect_repository(context)
+        self._remember_project_info(context, info)
         requires = str(info.get("requires_python") or "").strip()
         available = self._probe_pythons(context.task_id)
         chosen, ready, note = self._choose_python(available, requires)
@@ -820,6 +876,19 @@ class RepoCheckTemplate:
             return ""
         return (result["data"].get("output") or "").strip().replace("Python ", "")
 
+    def _collect_repository_knowledge(self, context: TaskContext) -> RepositoryKnowledge:
+        """整理仓库元数据；README 只在问答时按需读取，不写入产物。"""
+        try:
+            return RepositoryKnowledge.from_state(context.state)
+        except Exception as exc:  # noqa: BLE001 - 资料异常不能毁掉体检
+            log.warning(
+                "repo_knowledge_collect_failed",
+                extra={"task_id": context.task_id, "error": str(exc)[:300]},
+            )
+            return RepositoryKnowledge.empty(
+                repo_url=str(context.state.get("repo_url") or ""),
+            )
+
     def _write_check_report(self, context: TaskContext) -> StepOutcome:
         """同时产出机器可读的 JSON 和面向人的 Markdown 报告。"""
         python_version = (
@@ -836,10 +905,15 @@ class RepoCheckTemplate:
         message = status_messages[context.state["test_status"]]
         test_output = context.state["test_output"]
         clone_output = context.state.get("clone_output", "")
+        install_state = context.state.get("install_state", "not_requested")
+        knowledge = self._collect_repository_knowledge(context)
 
         # JSON 只保留结论字段；原始输出放在日志文件里，避免预览时满屏堆栈。
         report = {
+            "schema_version": 2,
             "repo_url": context.state["repo_url"],
+            "project_name": knowledge.name,
+            "project_description": knowledge.description,
             "toolchain": context.state["toolchain"],
             "test_command": context.state["test_command"],
             "exit_code": context.state["test_exit_code"],
@@ -849,7 +923,10 @@ class RepoCheckTemplate:
             "requires_python": context.state.get("requires_python", ""),
             "python": python_version,
             "version_relaxed": bool(context.state.get("version_relaxed")),
-            "dependencies": context.state.get("install_state", "not_requested"),
+            "dependencies": install_state,
+            "declared_dependencies": list(knowledge.dependencies),
+            "dependency_source": knowledge.dependency_source,
+            "install_state": install_state,
         }
         report_text = json.dumps(report, ensure_ascii=False, indent=2)
 
@@ -868,11 +945,10 @@ class RepoCheckTemplate:
         raw_sources = ["- 测试输出：`test.log`"]
         if clone_output and clone_attempts > 1:
             raw_sources.append("- 克隆输出：`clone.log`")
-        install_state = context.state.get("install_state", "not_requested")
         if install_state == "failed":
             raw_sources.append("- 依赖安装输出：`install.log`")
         install_labels = {
-            "not_requested": "未开启（默认只做只读检查）",
+            "not_requested": "未安装（本次未开启依赖安装）",
             "installed": "已用 uv 安装到任务虚拟环境",
             "no_deps": "仓库未声明依赖（已跳过）",
             "version_mismatch": "沙箱没有满足要求的 Python 解释器",
@@ -885,6 +961,8 @@ class RepoCheckTemplate:
                 "# 代码仓库体检报告",
                 "",
                 f"- 仓库：{context.state['repo_url']}",
+                f"- 项目名称：{knowledge.name or '未识别'}",
+                f"- 项目说明：{knowledge.description or '未声明'}",
                 f"- 项目类型：{toolchain_labels.get(context.state['toolchain'], context.state['toolchain'])}",
                 f"- 结论：{message}",
                 f"- 测试命令：{context.state['test_command'] or '未执行'}",
@@ -896,7 +974,8 @@ class RepoCheckTemplate:
                     ["- 解释器准备：按仓库要求现场安装"]
                     if context.state.get("python_installed")
                     else []
-                ),                *(
+                ),
+                *(
                     ["- 版本说明：沙箱缺少满足要求的解释器，本次降级试跑，结果仅供参考"]
                     if context.state.get("version_relaxed")
                     else []
@@ -906,6 +985,11 @@ class RepoCheckTemplate:
                 "## 说明",
                 "",
                 guidance,
+                "",
+                "## 依赖资料",
+                "",
+                f"- 依赖来源：{knowledge.dependency_source or '未识别'}",
+                "- 声明依赖：" + ("、".join(knowledge.dependencies[:12]) or "未读取到"),
                 "",
                 "## 原始输出",
                 "",
@@ -940,5 +1024,6 @@ class RepoCheckTemplate:
                 "test_status": context.state["test_status"],
                 "toolchain": context.state["toolchain"],
                 "exit_code": context.state["test_exit_code"],
+                "knowledge": knowledge.summary(),
             },
         )

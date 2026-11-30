@@ -1868,6 +1868,149 @@ body.csv-open .detail-actions {
   font-size: 13px;
 }
 .csv-artifacts { margin-top: 2px; }
+
+/* 代码仓库体检专用工作区：左侧结果/资料/产物，右侧仓库问答 */
+body.repo-open .detail-panel {
+  width: min(1040px, calc(100vw - 300px));
+}
+body.repo-open .detail-content {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  padding: 18px 20px 0;
+  overflow: hidden;
+}
+body.repo-open .detail-heading,
+body.repo-open .detail-meta,
+body.repo-open .detail-actions {
+  flex: 0 0 auto;
+}
+.repo-workspace {
+  flex: 1 1 0;
+  height: 0;
+  min-height: 0;
+  max-height: calc(100dvh - 330px);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-rows: minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 12px;
+}
+.repo-main {
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 0 4px 18px 0;
+}
+.repo-side {
+  position: relative;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--line);
+  padding-left: 14px;
+  padding-bottom: 0;
+}
+.repo-side .task-chat {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.repo-side .task-chat-list {
+  flex: 1;
+  max-height: none;
+  min-height: 0;
+  overflow-y: auto;
+}
+.repo-side .task-chat-form {
+  margin-top: auto;
+}
+.repo-knowledge-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 0 0 12px;
+}
+.repo-knowledge-grid .result-grid-item {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #ffffff;
+}
+.repo-knowledge-grid dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.repo-knowledge-grid dd {
+  margin: 2px 0 0;
+  color: var(--ink);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.repo-knowledge-label {
+  color: var(--muted);
+  font-size: 12px;
+  margin-right: 4px;
+}
+.repo-dependency-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 12px;
+}
+.repo-dependency {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 8px;
+  background: var(--surface);
+  font-size: 12px;
+}
+.repo-fold {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #ffffff;
+  padding: 0 16px;
+}
+.repo-fold > summary {
+  cursor: pointer;
+  padding: 12px 0;
+  font-weight: 600;
+  color: var(--ink);
+}
+.repo-fold-body {
+  padding: 0 0 14px;
+}
+.repo-fold-body .detail-section {
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+@media (max-width: 1500px) {
+  body.repo-open .detail-panel { width: auto; }
+  .repo-workspace { display: block; height: auto; max-height: none; }
+  .repo-main { overflow: visible; height: auto; max-height: none; padding-right: 0; }
+  .repo-side { border-left: 0; border-top: 1px solid var(--line); padding-left: 0; height: 340px; margin-top: 14px; }
+}
+@media (max-width: 1080px) {
+  body.repo-open .detail-panel { width: 100vw; }
+  .repo-side {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    padding-left: 0;
+    height: 380px;
+  }
+  .repo-knowledge-grid { grid-template-columns: minmax(0, 1fr); }
+}
+body.repo-open .detail-close { display: grid; }
+
 @media (max-width: 1500px) {
   body.csv-open .detail-panel { width: auto; }
   .csv-workspace { display: block; height: auto; max-height: none; }

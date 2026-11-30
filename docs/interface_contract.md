@@ -172,8 +172,8 @@ purge_tasks(statuses, older_than) -> list[str]
 | `GET` | `/tasks/artifacts/archive?task_ids=a,b` | 批量 zip（最多 50 个），按任务规范名分目录；空列表 422，超限 422 |
 | `GET` | `/artifacts/{artifact_id}/download` | 文件流，附件名带任务前缀；`?inline=1` 内联显示 |
 | `GET` | `/artifacts/{artifact_id}/preview` | `{kind,text,truncated,url,...}` |
-| `GET` | `/tasks/{task_id}/chat` | 任务对话；首次访问生成一条基于任务结论的开场消息 |
-| `POST` | `/tasks/{task_id}/chat` | `{question}` → `{messages,reply}`，回答基于任务资料并写入历史 |
+| `GET` | `/tasks/{task_id}/chat` | 任务对话；首次访问生成一条基于任务结论的开场消息；返回 `available` 与不可用时的 `degraded_reason` |
+| `POST` | `/tasks/{task_id}/chat` | `{question}` → `{messages,reply,available,degraded_reason}`；问题会去掉首尾空格并拒绝空串；模型未配置时返回 503 `LLM_NOT_CONFIGURED` |
 | `GET` | `/health` | 应用与沙箱健康状态 |
 | `GET` | `/schedules` | 当前用户可见的定时任务列表 |
 | `POST` | `/schedules` | `{task_type,params,cron,name}` → `ScheduleRecord`，201 |
@@ -294,7 +294,7 @@ TaskType.WEB_ACCEPTANCE: WebAcceptanceTemplate(...)
 
 - `CSV_ANALYSIS`：必须通过 `POST /tasks/csv` 上传，生成 `summary.json` 和中文 `report.md`；`summary` 含行数、列数、重复行、缺失值、完整度。
 - `WEB_DIGEST`：参数 `url`，先做公网地址校验，再打开页面。页面里存在 3 条以上“重复、带链接、带价格”的条目块时进入结构化模式，产出 `article.md`（条目表）、`items.json`、`items.csv`，`web-digest.json` 的 `structured` 记录条目数、选择器和字段；否则用 Readability 提取正文，退化为普通文章模式。两种模式都截整页图，报告含 `crawler`（引擎、抓取时间、最终地址、状态码、加载耗时）与 `content`（字符数、词数、预计阅读分钟、标题数、链接数、图片数），`summary` 含 `words`、`reading_time_minutes`、`extraction`、`full_page`、`screenshot_bytes`、`item_count`。
-- `REPO_CHECK`：参数 `repo_url`，必须是 `TRUSTED_GIT_HOSTS` 内的 HTTPS 仓库；`install_deps` 默认 `true`（界面不再暴露开关，传 `false` 可跳过安装，只做浅层检查）。执行“准备测试环境”步骤：用 uv 在任务目录建 `.venv`，按仓库 `requires-python` 从 3.13、3.12、3.11、3.10 中选可用解释器；镜像里没有所需版本时，先用 `uv python install` 补装（解释器源由 `UV_PYTHON_INSTALL_MIRROR` 控制，默认 npmmirror），补装失败再回退到降级策略。随后安装声明依赖，补 pytest，并尝试 `uv pip install --no-deps -e .`。沙箱缺少满足要求的解释器时，`allow_version_mismatch`（默认 `true`）允许降一档试跑并在报告标注 `version_relaxed`，设为 `false` 则直接给出版本不匹配结论。超时由 `REPO_INSTALL_TIMEOUT_SECONDS`、`REPO_PYTHON_INSTALL_TIMEOUT_SECONDS` 控制，包源和解释器源分别由 `UV_INDEX_URL`、`UV_PYTHON_INSTALL_MIRROR` 覆盖。安装结果写入沙箱内的 `install-result.json`；安装失败时才额外保留 `install.log`。离线演示使用 `demo://python`，生成 `check-report.md`、`check-report.json` 与 `test.log`；克隆重试过才有 `clone.log`。报告中的 `test_status` 取 `passed`、`failed`、`not_run`、`error`：版本不满足、依赖装不上、缺 pytest 都记为 `error` 并在 `test_note` 说明；没有可运行用例记为 `not_run`。
+- `REPO_CHECK`：参数 `repo_url`，必须是 `TRUSTED_GIT_HOSTS` 内的 HTTPS 仓库；`install_deps` 默认 `true`（界面不再暴露开关，传 `false` 可跳过安装，只做浅层检查）。执行“准备测试环境”步骤：用 uv 在任务目录建 `.venv`，按仓库 `requires-python` 从 3.13、3.12、3.11、3.10 中选可用解释器；镜像里没有所需版本时，先用 `uv python install` 补装（解释器源由 `UV_PYTHON_INSTALL_MIRROR` 控制，默认 npmmirror），补装失败再回退到降级策略。随后安装声明依赖，补 pytest，并尝试 `uv pip install --no-deps -e .`。沙箱缺少满足要求的解释器时，`allow_version_mismatch`（默认 `true`）允许降一档试跑并在报告标注 `version_relaxed`，设为 `false` 则直接给出版本不匹配结论。超时由 `REPO_INSTALL_TIMEOUT_SECONDS`、`REPO_PYTHON_INSTALL_TIMEOUT_SECONDS` 控制，包源和解释器源分别由 `UV_INDEX_URL`、`UV_PYTHON_INSTALL_MIRROR` 覆盖。安装结果写入沙箱内的 `install-result.json`；安装失败时才额外保留 `install.log`。离线演示使用 `demo://python`，生成 `check-report.md`、`check-report.json` 与 `test.log`；克隆重试过才有 `clone.log`。报告中的 `test_status` 取 `passed`、`failed`、`not_run`、`error`：版本不满足、依赖装不上、缺 pytest 都记为 `error` 并在 `test_note` 说明；没有可运行用例记为 `not_run`。README 不写入报告或产物，只在任务问答时从沙箱 `repo/` 目录按需读取。
 - `WEB_ACCEPTANCE`：参数 `url`、`expected_title`，生成 `acceptance.json` 和 `page.png`。
 
 仓库测试失败和网页标题不匹配都属于有效检查结果，任务状态仍为 `SUCCESS`；访问失败、超时或产物缺失才使任务失败。

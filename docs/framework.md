@@ -71,6 +71,7 @@ BoxPilot/
 - 旧 `app/` 包已删除，不再保留双入口。
 - `MOCK` 模板可完整执行并下载产物。
 - `WEB_DIGEST`、`CSV_ANALYSIS`、`REPO_CHECK`、`WEB_ACCEPTANCE` 四个正式模板均已接入统一调度器。
+- 任务对话由 `backend/chat` 的 profile 注册表按任务类型装配资料；`REPO_CHECK` 的仓库元数据保存在任务结果中，README 不进入产物，只在问答时从沙箱按需读取；问答只依据 README、体检报告与任务结果，不重新执行测试。
 - `routes_csv.py` 已实现 multipart CSV 上传、大小/扩展名校验和统一调度接入。
 - 任务支持取消、失败重试、批量删除和历史清理；运行中取消在步骤边界生效。
 - 列表查询改为服务端分页与搜索，产物支持文本/图片预览和内联下载。

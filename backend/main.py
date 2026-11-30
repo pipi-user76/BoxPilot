@@ -27,6 +27,7 @@ from backend.logging_config import configure_logging, get_logger
 from backend.models import HealthResponse, TaskType, UserRecord
 from backend.kb import ChromaIndex, KnowledgeBaseService
 from backend.task_chat import TaskChatService
+from backend.repo_knowledge import SandboxReadmeReader
 from backend.llm import LLMClient, llm_client
 from backend.routes_auth import router as auth_router
 from backend.routes_csv import router as csv_router
@@ -126,7 +127,12 @@ def create_app(
         )
         app.state.kb_index = kb_index
         selected_runner.kb = app.state.kb_service
-        app.state.task_chat = TaskChatService(selected_store, selected_artifacts, llm_client)
+        app.state.task_chat = TaskChatService(
+            selected_store,
+            selected_artifacts,
+            llm_client,
+            readme_reader=SandboxReadmeReader(selected_adapter).read,
+        )
         # 定时任务线程随应用启动/停止，避免测试或重启后残留后台扫描。
         nonlocal selected_schedules
         selected_schedules = ScheduleRunner(selected_store, selected_runner)

@@ -41,6 +41,8 @@ class TemplateSandbox:
         declared_dependencies: tuple[str, ...] = ("fastapi>=0.1",),
         items: tuple[dict, ...] = (),
         page_html: str = "",
+        project_name: str = "demo",
+        project_description: str = "A demo repository for BoxPilot.",
     ):
         self.title = title
         self.page_text = page_text
@@ -63,6 +65,8 @@ class TemplateSandbox:
         self.python_installs = 0
         self.install_status = install_status
         self.declared_dependencies = declared_dependencies
+        self.project_name = project_name
+        self.project_description = project_description
         self.items = list(items)
         self.install_calls = 0
         self.install_result = ""
@@ -109,6 +113,8 @@ class TemplateSandbox:
                         "requires_python": self.requires_python,
                         "source": "pyproject.toml",
                         "dependencies": list(self.declared_dependencies),
+                        "name": self.project_name,
+                        "description": self.project_description,
                     }
                 ),
                 0,
@@ -237,12 +243,19 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(created.status_code, 202)
         task = client.get(f"/tasks/{created.json()['id']}").json()
         self.assertEqual(task["status"], "SUCCESS")
-        # 报告分 Markdown 与 JSON 两份，加 test.log；克隆一次成功、未开安装，不再额外产生日志。
+        # 报告分 Markdown 与 JSON 两份，加 test.log；README 只在问答时读取，不落产物。
         self.assertEqual(len(task["artifacts"]), 3)
+        filenames = {item["filename"] for item in task["artifacts"]}
+        self.assertNotIn("repo-knowledge.json", filenames)
         report = self.artifact_json(client, task, "check-report.json")
         self.assertEqual(report["test_status"], "passed")
         self.assertEqual(report["toolchain"], "python")
+        self.assertEqual(report["schema_version"], 2)
         self.assertEqual(task["result"]["summary"]["message"], "仓库测试通过")
+        self.assertEqual(report["project_name"], "demo")
+        self.assertNotIn("readme_path", report)
+        self.assertIn("knowledge", task["result"]["summary"])
+        self.assertNotIn("readme", task["result"]["summary"]["knowledge"])
 
         markdown = next(item for item in task["artifacts"] if item["filename"] == "check-report.md")
         md_text = client.get(f"/artifacts/{markdown['id']}/download").text

@@ -9,7 +9,7 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def utc_now() -> datetime:
@@ -217,10 +217,20 @@ class TaskChatMessage(BaseModel):
 class TaskChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
 
+    @field_validator("question")
+    @classmethod
+    def _question_must_have_text(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("问题不能为空")
+        return text
+
 
 class TaskChatResponse(BaseModel):
     messages: list[TaskChatMessage]
     reply: TaskChatMessage | None = None
+    available: bool = True
+    degraded_reason: str | None = None
 
 
 class HealthResponse(BaseModel):

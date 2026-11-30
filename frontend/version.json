@@ -1,5 +1,5 @@
 {
-  "version": "27db89deb82644ae",
+  "version": "104339bbfce2055e",
   "assets": {
     "create_task.js": "17fdfe66e57f77492d4cfa0b47dfff9c1ddcfb4bcce5e8ba35301fb0d7a76e20",
     "hero.js": "cd8a522b03c7719b2f42143a75cfb330e766653032919ac2088ad66e2f8bd17a",
@@ -17,8 +17,8 @@
     "notifications.js": "a065b0bd93b2f71c03fab4aff722fc7359abe9347d6ef7bf05fa8f42a2287a33",
     "schedules.css": "c223d88d5effb6d6cbb1a46a34c9cd4d12ea22bad794b54920449e42f52b171d",
     "schedules.js": "1f7b4239c93d37c27167480a5bc6c44d59fe1bc44d8eb4f1eaea48ceb6826ab7",
-    "styles.css": "dada9fef7fcea2669c4b92cef3dd6aa7bfb2a9dd99e6a28860fb693b96c1568b",
-    "task_list.js": "f994200b7d7714e49f262d9b95e64adffaa0a62c1026d7771aa9c477633ec3dd",
+    "styles.css": "69834c5a26e03840beb96af1934da0ebefb82673f30d9195169d00b83990e84b",
+    "task_list.js": "43217dd1f648647d114bd12d50bb2b2b4042660fbfc0e958c9a9b348ce99a04d",
     "users.css": "de6aa57a06d271f90935bc9c7767c8fcb40718d50d8829868d588ebdcce211b0",
     "users.js": "8ba1cf3bb015fa7de62fd311243fed9991e822c781751077100283d04670983d",
     "workspace.js": "17c0d57f21de0744ba66e5ebb69e1e84fccbe8a35c50037a54b9b05f17e08106",

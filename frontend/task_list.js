@@ -662,9 +662,11 @@ function chatSection(task, options = {}) {
   const input = element("input", "task-chat-input");
   input.id = "task-chat-input";
   input.placeholder = options.placeholder || "例如：这两页在价格上有什么差异？";
+  input.dataset.defaultPlaceholder = input.placeholder;
   input.autocomplete = "off";
   const send = element("button", "button primary small", "发送");
   send.type = "submit";
+  send.id = "task-chat-send";
   form.append(input, send);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -682,8 +684,35 @@ async function loadTaskChat(taskId) {
     const data = await api(`/tasks/${encodeURIComponent(taskId)}/chat`);
     if (chatTaskId !== taskId || !document.getElementById("task-chat-list")) return;
     renderChatList(data.messages || []);
+    applyChatAvailability(data);
   } catch (error) {
     list.replaceChildren(element("p", "detail-note", `对话加载失败：${error.message}`));
+  }
+}
+
+function applyChatAvailability(data) {
+  const input = document.getElementById("task-chat-input");
+  const send = document.getElementById("task-chat-send");
+  if (!input || !send) return;
+  const list = document.getElementById("task-chat-list");
+  const unavailable = document.getElementById("task-chat-unavailable");
+  if (data.available === false) {
+    const reason = data.degraded_reason || "对话模型未配置";
+    input.disabled = true;
+    send.disabled = true;
+    input.placeholder = reason;
+    input.title = reason;
+    if (list && !unavailable) {
+      const note = element("p", "detail-note", reason);
+      note.id = "task-chat-unavailable";
+      list.append(note);
+    }
+  } else {
+    input.disabled = false;
+    send.disabled = false;
+    input.placeholder = input.dataset.defaultPlaceholder || "继续提问";
+    input.title = "";
+    unavailable?.remove();
   }
 }
 
@@ -698,7 +727,7 @@ function renderChatList(messages) {
 let chatBusy = false;
 
 async function sendChatMessage(taskId, question, input) {
-  if (!question || chatBusy) return;
+  if (!question || chatBusy || input?.disabled) return;
   chatBusy = true;
   input.value = "";
   const list = document.getElementById("task-chat-list");
@@ -1603,6 +1632,92 @@ function renderCsvWorkspace(task) {
   return workspace;
 }
 
+function repoFoldSection(title, count, body, open = false) {
+  const details = document.createElement("details");
+  details.className = "repo-fold";
+  details.open = open;
+  const summary = document.createElement("summary");
+  summary.textContent = `${title}（${count}）`;
+  const content = element("div", "repo-fold-body");
+  content.append(body);
+  details.append(summary, content);
+  return details;
+}
+
+function renderRepoKnowledge(task) {
+  const knowledge = task.result?.summary?.knowledge || {};
+  const section = element("section", "detail-section repo-knowledge");
+  const header = element("div", "section-header");
+  header.append(element("h3", "", "仓库资料"));
+  section.append(header);
+
+  const meta = element("dl", "repo-knowledge-grid");
+  meta.append(
+    resultGridItem("项目名称", knowledge.name || "未识别"),
+    resultGridItem("项目类型", knowledge.toolchain || "未识别"),
+    resultGridItem("测试命令", knowledge.test_command || "未执行"),
+    resultGridItem("Python 要求", knowledge.requires_python || "未声明"),
+  );
+  section.append(meta);
+
+  if (knowledge.description) {
+    section.append(element("p", "result-conclusion", knowledge.description));
+  }
+
+  const dependencies = Array.isArray(knowledge.dependencies) ? knowledge.dependencies : [];
+  if (dependencies.length) {
+    const chips = element("div", "repo-dependency-list");
+    chips.append(element("span", "repo-knowledge-label", "声明依赖"));
+    dependencies.slice(0, 12).forEach((item) => chips.append(element("code", "repo-dependency", item)));
+    section.append(chips);
+  }
+
+  return section;
+}
+
+function renderRepoWorkspace(task) {
+  const main = element("div", "repo-main");
+  const summary = renderResultSummary(task);
+  if (summary) {
+    main.append(summary);
+  } else if (task.error_code) {
+    main.append(failureCard(task));
+  }
+
+  main.append(renderRepoKnowledge(task));
+
+  const visibleArtifacts = task.artifacts.filter((artifact) => artifact.filename !== "repo-knowledge.json");
+  const artifacts = element("section", "detail-section repo-artifacts");
+  const artifactsHeader = element("div", "section-header");
+  artifactsHeader.append(element("h3", "", "任务产物"));
+  if (visibleArtifacts.length) {
+    const downloadAll = element("a", "button secondary small", "下载全部");
+    downloadAll.href = `/tasks/${encodeURIComponent(task.id)}/artifacts/archive`;
+    downloadAll.setAttribute("download", "");
+    artifactsHeader.append(downloadAll);
+  }
+  artifacts.append(artifactsHeader);
+  const grid = element("div", "artifact-grid");
+  visibleArtifacts.forEach((artifact) => grid.append(renderArtifact(artifact)));
+  if (!visibleArtifacts.length) grid.append(element("p", "detail-note", "暂无产物"));
+  artifacts.append(grid);
+  main.append(repoFoldSection("任务产物", visibleArtifacts.length, artifacts, visibleArtifacts.length > 0));
+
+  main.append(repoFoldSection("执行步骤", task.steps.length, stepSection(task)));
+
+  const side = element("aside", "repo-side");
+  side.append(
+    chatSection(task, {
+      title: "就这个仓库继续提问",
+      placeholder: "例如：这个项目能解决什么问题？怎么运行测试？",
+    }),
+  );
+
+  const workspace = element("div", "repo-workspace");
+  workspace.append(main, side);
+  return workspace;
+}
+
 function stepSection(task) {
   const list = element("ol", "step-list");
   task.steps.forEach((step) => list.append(renderStep(step)));
@@ -1611,7 +1726,7 @@ function stepSection(task) {
 
 function renderDetail(task) {
   currentTask = task;
-  document.body.classList.remove("inspection-open");
+  document.body.classList.remove("inspection-open", "repo-open");
   const tab = state.detailTab === "artifacts" ? "artifacts" : "steps";
   elements.detail.replaceChildren();
   const close = element("button", "icon-button detail-close", "×");
@@ -1690,6 +1805,15 @@ function renderDetail(task) {
     document.body.classList.remove("compare-open");
     document.body.classList.add("csv-open", "detail-open");
     content.append(heading, meta, detailActions, renderCsvWorkspace(task));
+    elements.detail.append(content);
+    loadTaskChat(task.id);
+    return;
+  }
+
+  if (task.task_type === "REPO_CHECK") {
+    document.body.classList.remove("compare-open", "csv-open", "inspection-open", "digest-open");
+    document.body.classList.add("repo-open", "detail-open");
+    content.append(heading, meta, detailActions, renderRepoWorkspace(task));
     elements.detail.append(content);
     loadTaskChat(task.id);
     return;
@@ -2766,7 +2890,7 @@ elements.createDialog.addEventListener("click", (event) => {
 elements.previewClose.addEventListener("click", () => elements.previewDialog.close());
 function closeTaskDetail(){
   selectedTaskId=null;currentTask=null;chatTaskId=null;lastDetailSignature='';
-  document.body.classList.remove('detail-open','inspection-open','compare-open','csv-open','layout-resizing');
+  document.body.classList.remove('detail-open','inspection-open','repo-open','compare-open','csv-open','layout-resizing');
   document.querySelectorAll('.task-row[aria-current="true"]').forEach(row=>row.setAttribute('aria-current','false'));
   const url=new URL(location.href);url.searchParams.delete('task');history.replaceState(null,'',url);
   window.BoxPilotLayout?.refresh();

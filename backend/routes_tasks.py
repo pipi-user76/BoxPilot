@@ -535,12 +535,30 @@ def _artifact_read_error(artifact: Artifact, task_id: str) -> HTTPException:
     })
 
 
+def _chat_available(service) -> bool:
+    checker = getattr(service, "available", None)
+    return bool(checker()) if callable(checker) else True
+
+
+def _chat_unavailable_reason(service) -> str:
+    checker = getattr(service, "unavailable_reason", None)
+    if callable(checker):
+        return str(checker())
+    return "对话模型暂时不可用。"
+
+
 @router.get("/tasks/{task_id}/chat", response_model=TaskChatResponse)
 def get_task_chat(task_id: str, request: Request) -> TaskChatResponse:
     """返回任务的对话上下文；首次访问会生成一条基于任务结论的开场消息。"""
     task = _scoped_task(request, task_id)
     service = request.app.state.task_chat
-    return TaskChatResponse(messages=service.history(task), reply=None)
+    available = _chat_available(service)
+    return TaskChatResponse(
+        messages=service.history(task),
+        reply=None,
+        available=available,
+        degraded_reason=None if available else _chat_unavailable_reason(service),
+    )
 
 
 @router.post("/tasks/{task_id}/chat", response_model=TaskChatResponse)
@@ -548,6 +566,14 @@ def post_task_chat(task_id: str, payload: TaskChatRequest, request: Request) -> 
     """基于任务资料回答问题，并把这一轮问答写进任务对话。"""
     task = _scoped_task(request, task_id)
     service = request.app.state.task_chat
+    if not _chat_available(service):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "LLM_NOT_CONFIGURED",
+                "message": _chat_unavailable_reason(service),
+            },
+        )
     try:
         reply = service.ask(task, payload.question.strip())
     except Exception as exc:  # noqa: BLE001 - 统一转成可读错误

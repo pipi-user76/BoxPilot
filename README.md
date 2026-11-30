@@ -16,7 +16,7 @@ BoxPilot 是基于 AIO Sandbox 的轻量任务执行工作台，支持网页资�
 | 网页资料整理 `WEB_DIGEST` | 提取去噪正文与列表条目、保留截图；支持 LLM 导读与首条摘要、预设或自定义阅读目标、字段采集、批量提交及任务问答 |
 | 多网页对比 `WEB_COMPARE` | 从网页资料整理入口创建，对 2–10 个地址按维度分析，报告标注来源，保留各来源正文、截图与结构化条目 |
 | CSV 数据分析 `CSV_ANALYSIS` | 上传 1–5 个 CSV，生成表画像、完整度、重复行、列角色、推荐视图与中文报告；支持多数据集切换、多种图表、放大与 SVG/PNG 下载、AI 解读及追问 |
-| 代码仓库体检 `REPO_CHECK` | 对允许的仓库主机执行克隆、环境准备和预设测试命令，保存报告及失败日志；支持离线演示 `demo://python` |
+| 代码仓库体检 `REPO_CHECK` | 对允许的仓库主机执行克隆、环境准备和预设测试命令，保存报告及失败日志；整理项目说明与依赖，问答时按需读取 README，支持围绕仓库技术栈、功能和测试结论继续追问；支持离线演示 `demo://python` |
 | 网页检查与验收 `WEB_ACCEPTANCE` | 原“网页应用验收”升级，支持七类基础检查及可选标题检查、单选或多选目标、批量检查、证据报告、截图与任务 AI 助手；保留旧请求和旧产物兼容 |
 | 知识库 | 任务与对话归档、PDF/TXT/Markdown 上传、文档管理、Chroma 向量与 SQLite FTS5 混合检索、带引用的流式问答、会话管理及对话导出 |
 | 定时任务与通知 | 五段 cron 规则、立即执行、执行历史和站内通知，调度记录保存在 SQLite |
@@ -83,7 +83,7 @@ AI 对话不会重新访问网页、执行网页操作或修改检查结论。�
 | 网页资料整理 | `article.md` 正文、`digest.md` 导读、`screenshot.png` 截图、`web-digest.json` 统计与元数据；列表页可增加 `items.json` / `items.csv`，按需增加 `reading.md` 目标精读、`fields.json` / `fields.csv` 字段采集 |
 | 多网页对比 | `compare.md` / `compare.json` 对比分析；各来源 `source-N.md`、`source-N.png`、`source-N.items.json` |
 | CSV 数据分析 | `summary.json` 保存行列数、完整度、画像、列角色、可用视图及图表数据；`report.md` 保存中文分析报告；多文件结果包含 `datasets[]` |
-| 代码仓库体检 | `check-report.md`、`check-report.json`、`test.log`；按情况保留 `clone.log`、`install.log`、`clone-failure.json` 等证据 |
+| 代码仓库体检 | `check-report.md`、`check-report.json`、`test.log`；README 不写入产物，问答时按需读取；按情况保留 `clone.log`、`install.log`、`clone-failure.json` 等证据 |
 | 网页检查与验收 | 保留 `acceptance.json` 及实际可得的 `page.png`；新增 `inspection-report.md`、`issues.csv`；按所选目标生成 `navigation.json`、`content-check.json`、`images.json`、`console.json`、`network.json`、`responsive.json`、`performance.json`、`title-check.json`；手机检查增加实际可得的 `mobile.png` |
 
 网页检查报告含所选目标、各项结论、问题编号、证据与检查环境。没有问题时 `issues.csv` 仍保留表头；无可用截图时记录证据缺失，不生成替代图片。`acceptance.json` 的 `report_version` 区分旧版标题结果和新版多目标结果。
