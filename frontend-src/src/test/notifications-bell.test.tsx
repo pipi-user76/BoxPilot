@@ -1,0 +1,152 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NotificationsBell } from '../components/NotificationsBell';
+import type { NotificationRecord } from '../types';
+
+function makeNotification(overrides: Partial<NotificationRecord> = {}): NotificationRecord {
+  return {
+    id: 'n1',
+    user_id: 'u1',
+    task_id: 'task-101',
+    task_type: 'WEB_DIGEST',
+    kind: 'success',
+    title: '网页资料整理已完成',
+    body: 'https://example.com',
+    created_at: '2026-05-01T10:00:00Z',
+    read_at: null,
+    ...overrides,
+  };
+}
+
+function renderBell() {
+  return render(
+    <MemoryRouter initialEntries={['/schedules.html']}>
+      <Routes>
+        <Route path="/schedules.html" element={<NotificationsBell />} />
+        <Route path="/task_list.html" element={<div>Task Detail Target</div>} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+describe('NotificationsBell', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('displays unread badge count and opens dropdown listing notifications', async () => {
+    const user = userEvent.setup();
+    const items = [
+      makeNotification({ id: 'n1', title: '网页整理完成', read_at: null }),
+      makeNotification({ id: 'n2', kind: 'error', title: '仓库体检失败', task_id: 'task-202', read_at: null }),
+    ];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.startsWith('/notifications?')) {
+        return new Response(JSON.stringify({ items, unread: 2 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderBell();
+
+    const badge = await screen.findByTestId('notify-unread-badge');
+    expect(badge).toHaveTextContent('2');
+
+    await user.click(screen.getByRole('button', { name: /通知/ }));
+    expect(await screen.findByRole('dialog', { name: '通知列表' })).toBeInTheDocument();
+    expect(screen.getByText('网页整理完成')).toBeInTheDocument();
+    expect(screen.getByText('仓库体检失败')).toBeInTheDocument();
+    expect(screen.getByText('报错')).toBeInTheDocument();
+  });
+
+  it('marks a single notification read and navigates when clicked', async () => {
+    const user = userEvent.setup();
+    let unread = 1;
+    let readAt: string | null = null;
+    const markReadCalls: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('/notifications?')) {
+        return new Response(
+          JSON.stringify({
+            items: [makeNotification({ id: 'n1', title: 'CSV 分析完成', read_at: readAt })],
+            unread,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url === '/notifications/n1/read' && init?.method === 'POST') {
+        markReadCalls.push(url);
+        unread = 0;
+        readAt = '2026-05-01T10:05:00Z';
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderBell();
+
+    await screen.findByTestId('notify-unread-badge');
+    await user.click(screen.getByRole('button', { name: /通知/ }));
+
+    // Click single "已读" button first
+    await user.click(screen.getByRole('button', { name: '标记「CSV 分析完成」为已读' }));
+    await waitFor(() => {
+      expect(markReadCalls).toEqual(['/notifications/n1/read']);
+      expect(screen.queryByTestId('notify-unread-badge')).not.toBeInTheDocument();
+    });
+
+    // Click link to navigate to task
+    await user.click(screen.getByText('CSV 分析完成'));
+    expect(await screen.findByText('Task Detail Target')).toBeInTheDocument();
+  });
+
+  it('marks all notifications read and clears unread badge', async () => {
+    const user = userEvent.setup();
+    let unread = 2;
+    let items = [
+      makeNotification({ id: 'n1', title: '任务 A 完成', read_at: null }),
+      makeNotification({ id: 'n2', title: '任务 B 完成', read_at: null }),
+    ];
+    let markAllCalled = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('/notifications?')) {
+        return new Response(JSON.stringify({ items, unread }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/notifications/read-all' && init?.method === 'POST') {
+        markAllCalled = true;
+        unread = 0;
+        items = items.map((item) => ({ ...item, read_at: '2026-05-01T11:00:00Z' }));
+        return new Response(JSON.stringify({ updated: 2 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderBell();
+
+    await screen.findByTestId('notify-unread-badge');
+    await user.click(screen.getByRole('button', { name: /通知/ }));
+    await user.click(screen.getByRole('button', { name: '全部已读' }));
+
+    await waitFor(() => {
+      expect(markAllCalled).toBe(true);
+      expect(screen.queryByTestId('notify-unread-badge')).not.toBeInTheDocument();
+    });
+  });
+});

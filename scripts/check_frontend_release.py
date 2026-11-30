@@ -6,7 +6,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-root = Path(__file__).resolve().parents[1] / "frontend"
+root = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 local = json.loads((root / "version.json").read_text(encoding="utf8"))
 base = sys.argv[1].rstrip("/")
 if not base.endswith("/ui"):
