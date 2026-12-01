@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { tasksApi } from '../../api';
+import { tasksApi, workspaceApi } from '../../api';
 import type { Artifact, TaskRecord, TaskStep } from '../../types';
 import {
   artifactIcon,
@@ -306,12 +306,48 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
   onPreviewArtifact,
 }) => {
   const [genericTab, setGenericTab] = useState<'steps' | 'artifacts'>('steps');
+  const [repoTab, setRepoTab] = useState<'overview' | 'wiki'>('overview');
   const [kbModalOpen, setKbModalOpen] = useState(false);
+  const [wsImporting, setWsImporting] = useState(false);
+
+  const recommendedSkillForTask = (taskType: string): string => {
+    switch (taskType) {
+      case 'CSV_ANALYSIS':
+        return 'csv-data-analyst';
+      case 'REPO_CHECK':
+        return 'repo-wiki-guide';
+      case 'WEB_ACCEPTANCE':
+        return 'task-evidence-investigator';
+      case 'WEB_DIGEST':
+      case 'WEB_COMPARE':
+        return 'web-deep-research';
+      default:
+        return '';
+    }
+  };
+
+  const handleOpenInWorkspace = async () => {
+    if (!task || wsImporting) return;
+    setWsImporting(true);
+    try {
+      const res = await workspaceApi.importFromTask('default', task.id, true);
+      const skill = recommendedSkillForTask(task.task_type);
+      const skillQs = skill ? `&skill=${encodeURIComponent(skill)}` : '';
+      window.location.assign(
+        `/ui/agent.html?workspace=${encodeURIComponent(res.workspace_id)}&resource=${encodeURIComponent(res.id)}${skillQs}`,
+      );
+    } catch (err) {
+      window.alert(err instanceof Error ? err.message : '导入云端工作空间失败');
+    } finally {
+      setWsImporting(false);
+    }
+  };
 
   const { kbDocs, isIngested, refreshKbStatus } = useTaskKbStatus(task?.id ?? null);
 
   useEffect(() => {
     setGenericTab('steps');
+    setRepoTab('overview');
   }, [task?.id]);
 
   if (loading && !task) {
@@ -366,8 +402,13 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
       ? (summary.knowledge as Record<string, unknown>)
       : null;
   const repoVisibleArtifacts = task.artifacts.filter((a) => a.filename !== 'repo-knowledge.json');
+  const repoWikiMd = task.artifacts.find((a) => a.filename === 'repo-wiki.md');
   const screenshots = task.artifacts.filter((a) => a.content_type?.startsWith('image/'));
-  const reportMd = task.artifacts.find((a) => a.filename.endsWith('.md'));
+  const reportMd =
+    task.artifacts.find((a) => a.filename === 'research-report.md') ||
+    task.artifacts.find((a) => a.filename === 'compare.md') ||
+    task.artifacts.find((a) => a.filename === 'digest.md') ||
+    task.artifacts.find((a) => a.filename.endsWith('.md'));
   const compareUrls = Array.isArray(task.params?.urls) ? (task.params.urls as string[]) : [];
 
   return (
@@ -426,6 +467,15 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
         <button
           type="button"
           className="tp-btn small"
+          disabled={wsImporting}
+          title="将任务原件与产物以只读快照导入云端 Agent 工作空间进行深入分析"
+          onClick={handleOpenInWorkspace}
+        >
+          {wsImporting ? '导入中…' : '转入云端工作空间'}
+        </button>
+        <button
+          type="button"
+          className="tp-btn small"
           title={
             isIngested
               ? `已存入：${kbDocs.map((d) => d.kb_name).join('、')}（点击可再次添加或存入其他知识库）`
@@ -463,56 +513,97 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
             <div className="tp-workspace-main">
               <ResultSummaryCard task={task} />
 
-              {knowledge && (
-                <section className="tp-card">
-                  <h3>仓库资料</h3>
-                  <dl className="tp-kv-grid">
-                    <div className="tp-kv-item">
-                      <dt>项目名称</dt>
-                      <dd>{String(knowledge.name || '未识别')}</dd>
-                    </div>
-                    <div className="tp-kv-item">
-                      <dt>项目类型</dt>
-                      <dd>{String(knowledge.toolchain || '未识别')}</dd>
-                    </div>
-                    <div className="tp-kv-item">
-                      <dt>测试命令</dt>
-                      <dd>{String(knowledge.test_command || '未执行')}</dd>
-                    </div>
-                    <div className="tp-kv-item">
-                      <dt>Python 要求</dt>
-                      <dd>{String(knowledge.requires_python || '未声明')}</dd>
-                    </div>
-                  </dl>
-                  {Boolean(knowledge.description) && (
-                    <p className="tp-conclusion">{String(knowledge.description)}</p>
-                  )}
-                  {Array.isArray(knowledge.dependencies) && knowledge.dependencies.length > 0 && (
-                    <div style={{ marginTop: 10, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                      <span className="tp-filter-label">声明依赖：</span>
-                      {(knowledge.dependencies as string[]).slice(0, 12).map((dep) => (
-                        <code key={dep} className="tp-tag-chip">
-                          {dep}
-                        </code>
-                      ))}
-                    </div>
-                  )}
-                </section>
+              {repoWikiMd && (
+                <div className="tp-detail-tabs" style={{ marginBottom: 12 }}>
+                  <button
+                    type="button"
+                    className={`tp-detail-tab ${repoTab === 'overview' ? 'is-active' : ''}`}
+                    onClick={() => setRepoTab('overview')}
+                  >
+                    体检总览
+                  </button>
+                  <button
+                    type="button"
+                    className={`tp-detail-tab ${repoTab === 'wiki' ? 'is-active' : ''}`}
+                    onClick={() => setRepoTab('wiki')}
+                  >
+                    架构导读 (DeepWiki)
+                  </button>
+                </div>
               )}
 
-              <details className="tp-card" open={repoVisibleArtifacts.length > 0}>
-                <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-                  任务产物（{repoVisibleArtifacts.length}）
-                </summary>
-                <div style={{ marginTop: 10 }}>{renderArtifacts(repoVisibleArtifacts)}</div>
-              </details>
+              {repoTab === 'wiki' && repoWikiMd ? (
+                <section className="tp-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+                    <h3 style={{ margin: 0 }}>代码仓库架构导读（DeepWiki）</h3>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {summary.wiki_total_files !== undefined && (
+                        <span className="tp-tag-chip">扫描 {String(summary.wiki_total_files)} 文件</span>
+                      )}
+                      {summary.wiki_trace_steps !== undefined && (
+                        <span className="tp-tag-chip">追踪 {String(summary.wiki_trace_steps)} 步</span>
+                      )}
+                      <span className="tp-tag-chip">
+                        {summary.wiki_citation_passed === false ? '引用含待核查项' : '路径引用校验通过'}
+                      </span>
+                    </div>
+                  </div>
+                  <MarkdownReportPreview artifact={repoWikiMd} />
+                </section>
+              ) : (
+                <>
+                  {knowledge && (
+                    <section className="tp-card">
+                      <h3>仓库资料</h3>
+                      <dl className="tp-kv-grid">
+                        <div className="tp-kv-item">
+                          <dt>项目名称</dt>
+                          <dd>{String(knowledge.name || '未识别')}</dd>
+                        </div>
+                        <div className="tp-kv-item">
+                          <dt>项目类型</dt>
+                          <dd>{String(knowledge.toolchain || '未识别')}</dd>
+                        </div>
+                        <div className="tp-kv-item">
+                          <dt>测试命令</dt>
+                          <dd>{String(knowledge.test_command || '未执行')}</dd>
+                        </div>
+                        <div className="tp-kv-item">
+                          <dt>Python 要求</dt>
+                          <dd>{String(knowledge.requires_python || '未声明')}</dd>
+                        </div>
+                      </dl>
+                      {Boolean(knowledge.description) && (
+                        <p className="tp-conclusion">{String(knowledge.description)}</p>
+                      )}
+                      {Array.isArray(knowledge.dependencies) && knowledge.dependencies.length > 0 && (
+                        <div style={{ marginTop: 10, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span className="tp-filter-label">声明依赖：</span>
+                          {(knowledge.dependencies as string[]).slice(0, 12).map((dep) => (
+                            <code key={dep} className="tp-tag-chip">
+                              {dep}
+                            </code>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  )}
 
-              <details className="tp-card">
-                <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-                  执行步骤（{task.steps.length}）
-                </summary>
-                <div style={{ marginTop: 10 }}>{renderSteps()}</div>
-              </details>
+                  <details className="tp-card" open={repoVisibleArtifacts.length > 0}>
+                    <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                      任务产物（{repoVisibleArtifacts.length}）
+                    </summary>
+                    <div style={{ marginTop: 10 }}>{renderArtifacts(repoVisibleArtifacts)}</div>
+                  </details>
+
+                  <details className="tp-card">
+                    <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                      执行步骤（{task.steps.length}）
+                    </summary>
+                    <div style={{ marginTop: 10 }}>{renderSteps()}</div>
+                  </details>
+                </>
+              )}
             </div>
             <aside className="tp-workspace-side">
               <TaskChatPanel

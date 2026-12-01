@@ -692,3 +692,64 @@ class KnowledgeBaseService:
                 path = self.artifact_store.resolve(task.id, artifact.filename)
                 return path.read_text(encoding="utf-8", errors="replace")
         return ""
+
+    def search_readonly(
+        self,
+        owner_id: str,
+        query: str,
+        *,
+        kb_id: str | None = None,
+        top_k: int = 6,
+    ) -> list[dict[str, Any]]:
+        """面向云端工作空间 ToolGateway 的只读跨库检索接口（严格按 owner_id 隔离，含无向量时的词法兜底）。"""
+        cleaned = (query or "").strip()
+        if not cleaned:
+            return []
+        limit = max(1, min(6, int(top_k)))
+        kbs = [self.require(kb_id, owner_id)] if kb_id else self.list(owner_id)
+        if not kbs:
+            return []
+
+        results: list[dict[str, Any]] = []
+        tokens = [t.lower() for t in re.split(r"[\s,，、|]+", cleaned) if t.strip()]
+
+        for kb in kbs:
+            # 1) 优先尝试原有混合检索（FTS5 + Chroma）
+            try:
+                hits = self._retrieve(kb.id, cleaned, limit, 0.0, None, None)
+            except Exception:  # noqa: BLE001
+                hits = []
+            for h in hits:
+                results.append(
+                    {
+                        "kb_id": kb.id,
+                        "kb_name": kb.name,
+                        "document_id": str(h.get("document_id") or ""),
+                        "title": str(h.get("title") or ""),
+                        "url": str(h.get("url") or ""),
+                        "score": round(float(h.get("score") or 0.0), 4),
+                        "snippet": str(h.get("text") or "")[:450],
+                    }
+                )
+
+            # 2) 若无命中（如未配置 Embedding Key 或测试环境），回退到文档正文词法匹配
+            if not hits:
+                for doc in self.store.list_kb_documents(kb.id):
+                    hay = f"{doc.title}\n{doc.content}".lower()
+                    if any(tok in hay for tok in tokens):
+                        pos = min((hay.find(tok) for tok in tokens if tok in hay), default=0)
+                        start = max(0, pos - 80)
+                        snippet = (doc.content or "")[start : start + 420].strip() or document_preview(doc.content, 240)
+                        results.append(
+                            {
+                                "kb_id": kb.id,
+                                "kb_name": kb.name,
+                                "document_id": doc.id,
+                                "title": doc.title,
+                                "url": doc.url or "",
+                                "score": 0.5,
+                                "snippet": snippet,
+                            }
+                        )
+        results.sort(key=lambda x: x["score"], reverse=True)
+        return results[:limit]

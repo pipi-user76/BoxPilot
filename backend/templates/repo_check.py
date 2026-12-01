@@ -12,9 +12,12 @@ import shlex
 import time
 from pathlib import Path
 
+from backend.agent.graphs.repo_wiki_graph import run_repo_wiki_graph
 from backend.config import settings
+from backend.llm import llm_client
 from backend.logging_config import get_logger
 from backend.repo_knowledge import RepositoryKnowledge
+from backend.repo_mapper import SANDBOX_REPO_MAPPER_SCRIPT
 from backend.sandbox_client import SandboxAdapter
 from backend.templates.base import StepDefinition, StepExecutionError, StepOutcome, TaskContext
 from backend.validation import ValidationFailure, validate_git_url
@@ -260,10 +263,14 @@ class RepoCheckTemplate:
         sandbox: SandboxAdapter,
         trusted_hosts: set[str] | None = None,
         timeout_s: int | None = None,
+        llm=None,
+        fast_llm=None,
     ) -> None:
         self.sandbox = sandbox
         self.trusted_hosts = trusted_hosts or settings.trusted_git_hosts()
         self.timeout_s = timeout_s or settings.REPO_TEST_TIMEOUT_SECONDS
+        self.llm = llm if llm is not None else llm_client
+        self.fast_llm = fast_llm if fast_llm is not None else self.llm
         self.steps = (
             StepDefinition("校验仓库地址", self._validate_repository),
             # 两次克隆各 60 秒，再留出改名和收尾时间。
@@ -277,6 +284,7 @@ class RepoCheckTemplate:
             ),
             StepDefinition("运行项目测试", self._run_repository_tests, timeout_seconds=self.timeout_s + 30),
             StepDefinition("生成检查报告", self._write_check_report),
+            StepDefinition("生成架构导读", self._write_repo_wiki, timeout_seconds=180),
         )
 
     def _validate_repository(self, context: TaskContext) -> StepOutcome:
@@ -318,6 +326,12 @@ class RepoCheckTemplate:
                 suffix = "" if attempt == 1 else f"（第 {attempt} 次尝试）"
                 return StepOutcome(output=f"仓库代码获取成功{suffix}")
             last_message = result["error"]["message"] or "git clone failed"
+            if result["error"].get("code") == "SANDBOX_UNAVAILABLE":
+                raise StepExecutionError(
+                    "SANDBOX_UNAVAILABLE",
+                    f"执行沙箱不可用（请确认 Docker 与 boxpilot-sandbox 容器已启动）：{last_message}",
+                    detail=last_message[-4000:],
+                )
             if attempt < attempts:
                 time.sleep(2)
 
@@ -1015,15 +1029,141 @@ class RepoCheckTemplate:
                     (context.state.get("install_output") or "") + "\n",
                 )
             )
+        base_result = {
+            "kind": "repo_check",
+            "message": message,
+            "test_status": context.state["test_status"],
+            "toolchain": context.state["toolchain"],
+            "exit_code": context.state["test_exit_code"],
+            "knowledge": knowledge.summary(),
+        }
+        context.state["repo_check_result"] = base_result
+        context.state["project_name"] = knowledge.name or ""
         return StepOutcome(
             output=f"检查完成：{message}",
             artifacts=artifacts,
-            result={
-                "kind": "repo_check",
-                "message": message,
-                "test_status": context.state["test_status"],
-                "toolchain": context.state["toolchain"],
-                "exit_code": context.state["test_exit_code"],
-                "knowledge": knowledge.summary(),
-            },
+            result=base_result,
+        )
+
+    def _scan_sandbox_repo_map(self, context: TaskContext) -> dict:
+        """阶段 2.1：在沙箱内执行确定性 0-Token 静态骨架扫描（repo-map.json）。"""
+        script_path = "_boxpilot_repo_mapper.py"
+        try:
+            self.sandbox.write_text_file(context.task_id, script_path, SANDBOX_REPO_MAPPER_SCRIPT)
+            res = self.sandbox.exec_shell(
+                f"python3 {script_path} repo",
+                task_id=context.task_id,
+                timeout_s=30,
+                check_exit=False,
+            )
+            if res.get("success"):
+                raw = str((res.get("data") or {}).get("output") or "").strip()
+                if raw:
+                    # 兼容前置日志行，取最后一段 JSON 对象
+                    idx = raw.find("{")
+                    if idx >= 0:
+                        parsed = json.loads(raw[idx:])
+                        if isinstance(parsed, dict) and parsed.get("exists"):
+                            return parsed
+        except Exception:  # noqa: BLE001
+            pass
+        knowledge = context.state.get("repo_check_result", {}).get("knowledge") or {}
+        return {
+            "schema_version": 1,
+            "exists": False,
+            "total_files": 0,
+            "languages": {},
+            "top_directories": {},
+            "directory_tree": [],
+            "entrypoints": [],
+            "route_files": [],
+            "core_files": [],
+            "dependency_files": [],
+            "dependency_source": knowledge.get("dependency_source", ""),
+            "dependencies": knowledge.get("dependencies", []),
+            "readmes": [],
+            "files": [],
+        }
+
+    def _write_repo_wiki(self, context: TaskContext) -> StepOutcome:
+        """阶段 2（可选）：基于确定性骨架 + 有界 ReAct 追踪 + 引用校验生成轻量 DeepWiki，绝不篡改阶段 1 体检结论。"""
+        base_result = dict(context.state.get("repo_check_result") or {})
+        enabled = context.params.get("generate_wiki")
+        if enabled is None:
+            enabled = settings.REPO_WIKI_ENABLED_DEFAULT
+        if not bool(enabled):
+            base_result["wiki_status"] = "skipped"
+            return StepOutcome(output="已按配置跳过代码架构导读", result=base_result)
+
+        repo_map = self._scan_sandbox_repo_map(context)
+        map_spec = context.artifact_store.write_text(
+            context.task_id,
+            "repo-map.json",
+            json.dumps(repo_map, ensure_ascii=False, indent=2),
+        )
+
+        def _read_repo_slice(rel_path: str, start_line: int, end_line: int) -> str:
+            cleaned = (rel_path or "").replace("\\", "/").lstrip("/")
+            if not cleaned or ".." in Path(cleaned).parts:
+                return ""
+            res = self.sandbox.read_text_file(context.task_id, f"repo/{cleaned}")
+            if not res.get("success"):
+                return ""
+            text = str((res.get("data") or {}).get("content") or "")
+            lines = text.splitlines()
+            s = max(1, start_line)
+            e = min(len(lines), max(s, end_line))
+            return "\n".join(f"{i}: {lines[i - 1]}" for i in range(s, e + 1))
+
+        def _search_repo(query: str) -> list[dict]:
+            q = (query or "").strip()
+            if not q:
+                return []
+            cmd = f"grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv -- {shlex.quote(q)} repo | head -n 20"
+            res = self.sandbox.exec_shell(cmd, task_id=context.task_id, timeout_s=15, check_exit=False)
+            if not res.get("success"):
+                return []
+            hits: list[dict] = []
+            for line in str((res.get("data") or {}).get("output") or "").splitlines():
+                parts = line.split(":", 2)
+                if len(parts) == 3:
+                    hits.append({
+                        "path": parts[0].removeprefix("repo/"),
+                        "line": parts[1],
+                        "snippet": parts[2].strip()[:180],
+                    })
+            return hits
+
+        wiki_out = run_repo_wiki_graph(
+            repo_url=context.state["repo_url"],
+            project_name=context.state.get("project_name") or "",
+            test_status=context.state["test_status"],
+            test_message=str(base_result.get("message") or ""),
+            repo_map=repo_map,
+            read_file_fn=_read_repo_slice,
+            search_repo_fn=_search_repo,
+            strong_llm=self.llm,
+            fast_llm=self.fast_llm,
+            thread_id=f"repo-wiki-{context.task_id}",
+        )
+        wiki_md = wiki_out["wiki_markdown"]
+        cite_report = wiki_out["citation_report"]
+        wiki_spec = context.artifact_store.write_text(context.task_id, "repo-wiki.md", wiki_md)
+        cite_spec = context.artifact_store.write_text(
+            context.task_id,
+            "wiki-citations.json",
+            json.dumps(cite_report, ensure_ascii=False, indent=2),
+        )
+
+        base_result.update(
+            wiki_status=wiki_out["wiki_status"],
+            wiki_trace_steps=wiki_out["trace_steps"],
+            wiki_citation_passed=bool(cite_report.get("passed", True)),
+            wiki_total_files=int(repo_map.get("total_files") or 0),
+        )
+        status_note = "已生成 DeepWiki 架构导读" if wiki_out["wiki_status"] == "ready" else "已输出静态骨架导读（模型降级）"
+        return StepOutcome(
+            output=f"{status_note}（扫描 {repo_map.get('total_files', 0)} 文件，追踪 {wiki_out['trace_steps']} 步）",
+            artifacts=[map_spec, wiki_spec, cite_spec],
+            result=base_result,
         )

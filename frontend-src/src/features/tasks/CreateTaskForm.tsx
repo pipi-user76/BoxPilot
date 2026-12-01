@@ -102,7 +102,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
   onCancel,
 }) => {
   const [taskType, setTaskType] = useState<TaskType>(defaultType);
-  const [digestMode, setDigestMode] = useState<'single' | 'compare'>('single');
+  const [digestMode, setDigestMode] = useState<'single' | 'compare' | 'deep_research'>('single');
 
   // Shared URL / batch / tags state
   const [url, setUrl] = useState('');
@@ -117,6 +117,8 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
   const [customGoal, setCustomGoal] = useState('');
   const [extractionMode, setExtractionMode] = useState<'free' | 'fields'>('free');
   const [fieldRows, setFieldRows] = useState<FieldRow[]>([{ name: '', description: '' }]);
+  const [researchGoal, setResearchGoal] = useState('');
+  const [researchSeedUrls, setResearchSeedUrls] = useState('');
 
   // WEB_COMPARE specific
   const [compareUrls, setCompareUrls] = useState('');
@@ -133,6 +135,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
   const [repoUrl, setRepoUrl] = useState('');
   const [repoInstallDeps, setRepoInstallDeps] = useState(true);
   const [repoAllowVersionMismatch, setRepoAllowVersionMismatch] = useState(true);
+  const [repoGenerateWiki, setRepoGenerateWiki] = useState(true);
 
   // WEB_ACCEPTANCE specific
   const [inspectionChecks, setInspectionChecks] = useState<string[]>([...BASIC_INSPECTION_CHECKS]);
@@ -359,6 +362,31 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
         return;
       }
 
+      // 2.5 WEB_DIGEST in bounded deep_research mode
+      if (taskType === 'WEB_DIGEST' && digestMode === 'deep_research') {
+        const goalText = researchGoal.trim();
+        if (!goalText) throw new Error('请填写本次深度研究的目标或核心问题。');
+        const seeds = researchSeedUrls
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .slice(0, 8);
+        const created = await tasksApi.create({
+          task_type: 'WEB_DIGEST',
+          params: {
+            mode: 'deep_research',
+            research_goal: goalText,
+            urls: seeds,
+            ...(seeds[0] ? { url: seeds[0] } : {}),
+          },
+        });
+        if (tags.length) {
+          await tagsApi.putTaskTags(created.id, tags).catch(() => {});
+        }
+        onSuccess({ kind: 'single', taskType: 'WEB_DIGEST', taskId: created.id });
+        return;
+      }
+
       // 3. Single or Batch for WEB_DIGEST / REPO_CHECK / WEB_ACCEPTANCE
       const primary = taskType === 'REPO_CHECK' ? repoUrl.trim() : url.trim();
       const targets = batchTargets
@@ -397,6 +425,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
       if (taskType === 'REPO_CHECK') {
         params.install_deps = repoInstallDeps;
         params.allow_version_mismatch = repoAllowVersionMismatch;
+        params.generate_wiki = repoGenerateWiki;
       }
       if (inspectionParams) {
         Object.assign(params, inspectionParams);
@@ -695,6 +724,14 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                 />
                 <span>解释器版本不完全匹配时允许降级试跑</span>
               </label>
+              <label className="tp-checkline">
+                <input
+                  type="checkbox"
+                  checked={repoGenerateWiki}
+                  onChange={(e) => setRepoGenerateWiki(e.target.checked)}
+                />
+                <span>生成代码架构导读（DeepWiki：静态骨架 + 有界源码追踪 + 引用校验）</span>
+              </label>
             </div>
           </section>
 
@@ -745,7 +782,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
               onClick={() => setDigestMode('single')}
             >
               <strong>单页整理</strong>
-              <small>抓正文与截图，单页一个任务</small>
+              <small>确定性抓正文与截图，低成本单页任务</small>
             </button>
             <button
               type="button"
@@ -753,12 +790,51 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
               onClick={() => setDigestMode('compare')}
             >
               <strong>多页对比</strong>
-              <small>合并成一份分析报告</small>
+              <small>2–10 源按维度横向对比与冲突标记</small>
+            </button>
+            <button
+              type="button"
+              className={`tp-mode-tab ${digestMode === 'deep_research' ? 'is-active' : ''}`}
+              onClick={() => setDigestMode('deep_research')}
+            >
+              <strong>有界深度研究</strong>
+              <small>子问题拆解 + ≤2跳/≤8源交叉验证报告</small>
             </button>
           </div>
 
           {digestMode === 'compare' ? (
             renderCompareSection()
+          ) : digestMode === 'deep_research' ? (
+            <section className="tp-form-group">
+              <div className="tp-form-group-head">
+                <span className="tp-group-index">01</span>
+                <h3>有界深度研究配置</h3>
+              </div>
+              <label className="tp-field">
+                <span className="tp-field-label">研究目标 / 核心问题</span>
+                <textarea
+                  rows={3}
+                  value={researchGoal}
+                  onChange={(e) => setResearchGoal(e.target.value)}
+                  placeholder="例如：对比 LangGraph 与原生 Python Harness 在单进程工作台中的工程取舍与断点续跑能力"
+                />
+                <small className="tp-field-hint">
+                  系统会自动拆解 3–4 个子问题、安全抓取来源并输出带 [1][2] 观点级引用与信息缺口披露的研究报告。
+                </small>
+              </label>
+              <label className="tp-field">
+                <span className="tp-field-label">种子网页地址（建议 1–5 个，每行一个）</span>
+                <textarea
+                  rows={4}
+                  value={researchSeedUrls}
+                  onChange={(e) => setResearchSeedUrls(e.target.value)}
+                  placeholder={'https://example.com/doc-a\nhttps://example.com/doc-b'}
+                />
+                <small className="tp-field-hint">
+                  硬安全护栏：全部链接强制通过 SSRF 校验，最多拓展 2 跳、总计不超过 8 篇来源；若服务端未配置外部搜索接口则需至少提供 1 个公网种子链接。
+                </small>
+              </label>
+            </section>
           ) : (
             <>
               <section className="tp-form-group">

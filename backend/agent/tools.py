@@ -1,0 +1,897 @@
+"""文件职责：Agent 通用受控工具网关（路径/权限校验、大文件大纲防护、输出硬截断、沙箱执行与证据登记）。"""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass, field
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from typing import Any
+import uuid
+
+from backend.config import settings
+from backend.extract import extract_article
+from backend.repo_mapper import scan_repository_directory
+from backend.skills.registry import SkillRegistry
+from backend.validation import ValidationFailure, validate_public_url
+from backend.web_search import SearchProvider, default_search_provider
+from backend.workspace.models import AgentArtifactRecord
+from backend.workspace.store import WorkspaceError, WorkspaceService
+
+AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_outline",
+            "description": "查看指定资料文件的轻量结构大纲（大 JSON 顶层键与样本、CSV 列名与前5行、Markdown 标题树、PDF 页数索引），严禁整读大文件时优先调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "resource_id": {"type": "string", "description": "catalog.jsonl 中的 resource_id"},
+                    "filename": {"type": "string", "description": "目标文件名，如 summary.json 或 input.csv"},
+                },
+                "required": ["resource_id", "filename"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "按行范围分页读取已授权资料文件并自动登记可验证证据。每次最多读取 150 行；PDF 提取文本可使用 text/<filename>.txt。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "resource_id": {"type": "string", "description": "catalog.jsonl 中的 resource_id"},
+                    "filename": {"type": "string", "description": "文件名，或 text/<pdf名>.txt"},
+                    "start_line": {"type": "integer", "description": "起始行号（从1开始）", "default": 1},
+                    "end_line": {"type": "integer", "description": "结束行号（含）", "default": 120},
+                },
+                "required": ["resource_id", "filename"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_files",
+            "description": "在当前工作空间已授权资料中按关键词或正则表达式搜索命中段落与行号，支持竖线分隔中英文多词（如 csv|tabular|dataframe）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键词或正则表达式"},
+                    "resource_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选，限定搜索的 resource_id 列表",
+                    },
+                    "max_hits": {"type": "integer", "description": "最大返回命中条数（1-30）", "default": 15},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "exec_python",
+            "description": "在受控沙箱中执行 Python 分析脚本（用于全量 CSV 统计、JSON 过滤、数值汇总或生成报告/ECharts 配置 JSON）。脚本内可通过环境变量 WORKSPACE_SOURCES 访问只读资料目录，通过 WORKSPACE_WORK 写入产物文件。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "要执行的 Python 3 脚本正文"},
+                    "script_name": {"type": "string", "description": "脚本文件名，如 analyze.py", "default": "analyze.py"},
+                },
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_work_file",
+            "description": "在当前运行的可写工作区（work/）写入文本文件（如 Markdown 分析报告、.echarts.json 图表配置或导出 CSV），不可修改只读原始资料。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string", "description": "工作区相对文件名，如 report.md 或 trend.echarts.json"},
+                    "content": {"type": "string", "description": "文件完整文本内容"},
+                },
+                "required": ["filename", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "publish_artifact",
+            "description": "将 work/ 目录中生成的文件校验后发布为前端可预览下载的不可变产物（支持 .md / .csv / .echarts.json / .png / .svg）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "work_filename": {"type": "string", "description": "work/ 目录中的文件名"},
+                    "display_name": {"type": "string", "description": "可选，对外展示文件名"},
+                },
+                "required": ["work_filename"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_skill",
+            "description": "按需加载指定已启用平台 Skill 的 L1 执行规范正文。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_name": {"type": "string", "description": "已启用 Skill 名称"},
+                },
+                "required": ["skill_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "kb_search",
+            "description": "只读检索当前用户既有知识库（SQLite FTS5 + Chroma 混合索引）中的历史归档文档片段，最多返回 6 条摘要并自动登记证据。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "检索问题或关键词"},
+                    "kb_id": {"type": "string", "description": "可选，限定单个知识库 ID"},
+                    "top_k": {"type": "integer", "description": "返回条数（1-6）", "default": 4},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "repo_scan",
+            "description": "对工作空间内指定代码仓库资源执行确定性 0-Token 静态骨架扫描，返回目录树、语言占比、入口文件、路由与依赖清单（repo-map.json）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "resource_id": {"type": "string", "description": "catalog.jsonl 中的仓库资源 resource_id"},
+                },
+                "required": ["resource_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch_guarded",
+            "description": "对指定公网 URL 执行严格 SSRF 校验（url_guard）并提取去噪正文与候选关联链接，单次运行最多抓取 8 篇来源。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "目标公网 http/https 地址"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search_optional",
+            "description": "调用可插拔外部搜索引擎查找候选研究来源（需配置 SEARCH_PROVIDER 与 SEARCH_API_KEY；未配置时返回明确提示改用种子 URL 拓展）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "研究检索关键词"},
+                    "max_results": {"type": "integer", "description": "最大返回条数（1-8）", "default": 6},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+]
+
+_BLOCKED_PYTHON_PATTERNS = (
+    re.compile(r"\bsubprocess\b"),
+    re.compile(r"\bos\.system\b"),
+    re.compile(r"\bos\.popen\b"),
+    re.compile(r"\bshutil\.rmtree\b"),
+    re.compile(r"\bsocket\b"),
+    re.compile(r"\burllib\b"),
+    re.compile(r"\brequests\b"),
+    re.compile(r"\bhttpx\b"),
+    re.compile(r"\bpip\s+install\b"),
+)
+
+
+@dataclass
+class ToolRunContext:
+    workspace_id: str
+    run_id: str
+    owner_id: str
+    allowed_resource_ids: set[str] | None = None
+    evidences: list[dict[str, Any]] = field(default_factory=list)
+    artifacts: list[AgentArtifactRecord] = field(default_factory=list)
+    activated_skills: list[str] = field(default_factory=list)
+    consecutive_empty_searches: int = 0
+    fetched_urls: list[str] = field(default_factory=list)
+
+
+def _decode_text(data: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _truncate_output(text: str, limit: int, work_dir: Path | None = None, tag: str = "out") -> tuple[str, bool, str | None]:
+    if len(text) <= limit:
+        return text, False, None
+    head_len = int(limit * 0.65)
+    tail_len = max(200, limit - head_len - 180)
+    saved_name: str | None = None
+    if work_dir is not None:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        saved_name = f"_tool_{tag}_{uuid.uuid4().hex[:6]}.txt"
+        (work_dir / saved_name).write_text(text, encoding="utf-8")
+    hint = f"\n...[输出过长共 {len(text)} 字符已截断"
+    if saved_name:
+        hint += f"，完整输出已落盘至 work/{saved_name}"
+    hint += "]...\n"
+    return text[:head_len] + hint + text[-tail_len:], True, saved_name
+
+
+def _validate_echarts_option(raw_text: str) -> str | None:
+    """校验 .echarts.json 仅包含安全结构化配置，拒绝 JS 函数与脚本注入。"""
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return f"ECharts 配置不是合法 JSON：{exc}"
+    if not isinstance(parsed, dict):
+        return "ECharts 配置顶层必须是 JSON 对象"
+    dumped = json.dumps(parsed, ensure_ascii=False)
+    for forbidden in ("<script", "javascript:", "function(", "=>", "onerror=", "onload="):
+        if forbidden in dumped.lower():
+            return f"ECharts 配置包含禁止内容：{forbidden}"
+    return None
+
+
+class ToolGateway:
+    """统一校验工具参数、执行受控操作、拦截越权与大文件整读，并登记证据。"""
+
+    def __init__(
+        self,
+        workspace_service: WorkspaceService,
+        skill_registry: SkillRegistry,
+        *,
+        sandbox_adapter=None,
+        kb_service=None,
+        search_provider: SearchProvider | None = None,
+    ) -> None:
+        self.workspace = workspace_service
+        self.skills = skill_registry
+        self.sandbox = sandbox_adapter
+        self.kb_service = kb_service
+        self.search_provider = search_provider or default_search_provider
+
+    def execute(self, name: str, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        started = time.monotonic()
+        try:
+            if name == "inspect_outline":
+                data = self._inspect_outline(args, ctx)
+            elif name == "read_file":
+                data = self._read_file(args, ctx)
+            elif name == "search_files":
+                data = self._search_files(args, ctx)
+            elif name == "exec_python":
+                data = self._exec_python(args, ctx)
+            elif name == "write_work_file":
+                data = self._write_work_file(args, ctx)
+            elif name == "publish_artifact":
+                data = self._publish_artifact(args, ctx)
+            elif name == "read_skill":
+                data = self._read_skill(args, ctx)
+            elif name == "kb_search":
+                data = self._kb_search(args, ctx)
+            elif name == "repo_scan":
+                data = self._repo_scan(args, ctx)
+            elif name == "web_fetch_guarded":
+                data = self._web_fetch_guarded(args, ctx)
+            elif name == "web_search_optional":
+                data = self._web_search_optional(args, ctx)
+            else:
+                return {"ok": False, "error": f"未知工具：{name}", "duration_ms": int((time.monotonic() - started) * 1000)}
+            return {"ok": True, "data": data, "duration_ms": int((time.monotonic() - started) * 1000)}
+        except WorkspaceError as exc:
+            return {"ok": False, "error": f"[{exc.code}] {exc.message}", "duration_ms": int((time.monotonic() - started) * 1000)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"工具执行失败：{type(exc).__name__}: {str(exc)[:300]}", "duration_ms": int((time.monotonic() - started) * 1000)}
+
+    def _check_resource_scope(self, resource_id: str, ctx: ToolRunContext) -> None:
+        if ctx.allowed_resource_ids is not None and resource_id not in ctx.allowed_resource_ids:
+            raise WorkspaceError("RESOURCE_OUT_OF_SCOPE", f"资料 {resource_id} 不在本次授权范围内", 403)
+
+    def _register_evidence(
+        self, ctx: ToolRunContext, *, resource_id: str, revision_id: str, title: str, filename: str, sha256: str, locator: str
+    ) -> str:
+        ev_id = f"ev_{len(ctx.evidences) + 1:02d}"
+        ctx.evidences.append(
+            {
+                "evidence_id": ev_id,
+                "resource_id": resource_id,
+                "revision_id": revision_id,
+                "title": title,
+                "filename": filename,
+                "sha256": sha256[:16],
+                "locator": locator,
+            }
+        )
+        return ev_id
+
+    # ---------- 工具实现 ----------
+
+    def _inspect_outline(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        resource_id = str(args.get("resource_id") or "").strip()
+        filename = str(args.get("filename") or "").strip()
+        if not resource_id or not filename:
+            raise WorkspaceError("INVALID_ARGS", "必须提供 resource_id 和 filename")
+        self._check_resource_scope(resource_id, ctx)
+        res, path, entry = self.workspace.resolve_resource_file(ctx.workspace_id, resource_id, filename)
+        raw = path.read_bytes()
+        ext = path.suffix.lower()
+        ev_id = self._register_evidence(
+            ctx,
+            resource_id=res.id,
+            revision_id=res.current_revision,
+            title=res.title,
+            filename=entry.path,
+            sha256=entry.sha256,
+            locator="outline",
+        )
+
+        if ext == ".json":
+            text = _decode_text(raw)
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                schema = {
+                    str(k): (
+                        f"list[{len(v)}]" if isinstance(v, list)
+                        else f"dict[{len(v)} keys: {', '.join(list(v.keys())[:6])}]" if isinstance(v, dict)
+                        else repr(v)[:120]
+                    )
+                    for k, v in list(parsed.items())[:30]
+                }
+                return {"evidence_id": ev_id, "type": "json_object", "size_bytes": len(raw), "top_keys_schema": schema}
+            if isinstance(parsed, list):
+                sample = parsed[:3]
+                return {
+                    "evidence_id": ev_id,
+                    "type": "json_array",
+                    "size_bytes": len(raw),
+                    "length": len(parsed),
+                    "sample_first_3": json.loads(json.dumps(sample, ensure_ascii=False)[:1500]) if sample else [],
+                }
+            return {"evidence_id": ev_id, "type": "json_scalar", "value": repr(parsed)[:300]}
+
+        if ext == ".csv":
+            text = _decode_text(raw)
+            rows = list(csv.reader(io.StringIO(text)))
+            header = rows[0] if rows else []
+            sample_rows = rows[1:6]
+            return {
+                "evidence_id": ev_id,
+                "type": "csv",
+                "size_bytes": len(raw),
+                "total_data_rows": max(0, len(rows) - 1),
+                "column_count": len(header),
+                "columns": header[:40],
+                "sample_rows": [r[:20] for r in sample_rows],
+            }
+
+        if ext == ".pdf":
+            pages_file = path.parent.parent / "text" / f"{path.name}.pages.jsonl"
+            if not pages_file.is_file():
+                return {"evidence_id": ev_id, "type": "pdf", "page_count": 0, "note": "无可读文本（可能为扫描件）"}
+            page_summaries = []
+            for ln in pages_file.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                obj = json.loads(ln)
+                page_summaries.append({"page": obj["page"], "chars": obj["chars"], "preview": obj["text"][:80]})
+            return {
+                "evidence_id": ev_id,
+                "type": "pdf",
+                "page_count": len(page_summaries),
+                "pages": page_summaries[:40],
+                "hint": f"可使用 read_file(resource_id='{res.id}', filename='text/{path.name}.txt', start_line=..., end_line=...) 精读",
+            }
+
+        text = _decode_text(raw)
+        lines = text.splitlines()
+        headings = [
+            {"line": idx, "text": ln.strip()[:100]}
+            for idx, ln in enumerate(lines, start=1)
+            if ln.lstrip().startswith("#")
+        ][:30]
+        return {
+            "evidence_id": ev_id,
+            "type": "text",
+            "size_bytes": len(raw),
+            "total_lines": len(lines),
+            "headings": headings,
+            "preview_first_15_lines": "\n".join(lines[:15])[:1200],
+        }
+
+    def _read_file(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        resource_id = str(args.get("resource_id") or "").strip()
+        filename = str(args.get("filename") or "").strip()
+        if not resource_id or not filename:
+            raise WorkspaceError("INVALID_ARGS", "必须提供 resource_id 和 filename")
+        self._check_resource_scope(resource_id, ctx)
+        res, path, entry = self.workspace.resolve_resource_file(ctx.workspace_id, resource_id, filename)
+        raw = path.read_bytes()
+        ext = path.suffix.lower()
+
+        if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+            return {"notice": f"文件 {filename} 为图像原件（{len(raw)} 字节），不能以文本方式读取。"}
+        if ext == ".pdf":
+            # 自动引导到提取后的文本文件
+            alt = f"text/{path.name}.txt"
+            alt_path = path.parent.parent / "text" / f"{path.name}.txt"
+            if not alt_path.is_file() or not alt_path.read_text(encoding="utf-8").strip():
+                return {"notice": f"PDF 文件 {filename} 无可读文本（可能为扫描件），切勿猜测内容。"}
+            raw = alt_path.read_bytes()
+            filename = alt
+
+        start_line = max(1, int(args.get("start_line") or 1))
+        requested_end = int(args.get("end_line") or (start_line + settings.AGENT_MAX_READ_LINES - 1))
+
+        # 防线 1：大 JSON / CSV 禁止大段整读，强制走大纲或 Python
+        if len(raw) >= settings.AGENT_LARGE_FILE_OUTLINE_BYTES and ext in {".json", ".csv"} and (requested_end - start_line + 1) > 40:
+            outline = self._inspect_outline({"resource_id": resource_id, "filename": entry.path}, ctx)
+            return {
+                "blocked_full_read": True,
+                "reason": f"文件 {entry.path} 体积为 {len(raw)} 字节（超过 {settings.AGENT_LARGE_FILE_OUTLINE_BYTES} 字节防整读阈值），已自动返回结构大纲；请改用 exec_python 提取精确字段或指定 <=40 行精细区间。",
+                "outline": outline,
+            }
+
+        max_lines = settings.AGENT_MAX_READ_LINES
+        end_line = min(requested_end, start_line + max_lines - 1)
+        if end_line < start_line:
+            end_line = start_line
+
+        lines = _decode_text(raw).splitlines()
+        total_lines = len(lines)
+        actual_end = min(total_lines, end_line)
+        selected = lines[start_line - 1 : actual_end]
+        numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(selected, start=start_line))
+        truncated_text, was_truncated, _ = _truncate_output(numbered, settings.AGENT_MAX_READ_CHARS)
+        ev_id = self._register_evidence(
+            ctx,
+            resource_id=res.id,
+            revision_id=res.current_revision,
+            title=res.title,
+            filename=filename,
+            sha256=entry.sha256,
+            locator=f"L{start_line}-L{actual_end}",
+        )
+        return {
+            "evidence_id": ev_id,
+            "resource_id": res.id,
+            "filename": filename,
+            "start_line": start_line,
+            "end_line": actual_end,
+            "total_lines": total_lines,
+            "truncated": was_truncated or actual_end < total_lines,
+            "content": truncated_text,
+        }
+
+    def _search_files(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        query = str(args.get("query") or "").strip()
+        if not query:
+            raise WorkspaceError("INVALID_ARGS", "query 不能为空")
+        max_hits = max(1, min(30, int(args.get("max_hits") or 15)))
+        req_ids = args.get("resource_ids")
+        target_ids = set(req_ids) if isinstance(req_ids, list) and req_ids else None
+
+        try:
+            pattern = re.compile(query, re.IGNORECASE)
+        except re.error:
+            pattern = re.compile(re.escape(query), re.IGNORECASE)
+
+        resources = self.workspace.store.list_resources(ctx.workspace_id)
+        hits: list[dict[str, Any]] = []
+        checked: list[dict[str, Any]] = []
+        for res in resources:
+            if ctx.allowed_resource_ids is not None and res.id not in ctx.allowed_resource_ids:
+                continue
+            if target_ids is not None and res.id not in target_ids:
+                continue
+            rev_dir = self.workspace.resource_dir(ctx.workspace_id, res.id, res.current_revision)
+            checked_files: list[str] = []
+            for subdir_name in ("files", "text"):
+                subdir = rev_dir / subdir_name
+                if not subdir.is_dir():
+                    continue
+                for file_path in sorted(subdir.iterdir()):
+                    if not file_path.is_file() or file_path.is_symlink():
+                        continue
+                    ext = file_path.suffix.lower()
+                    if ext in {".png", ".jpg", ".jpeg", ".webp", ".pdf"}:
+                        continue
+                    rel_display = f"text/{file_path.name}" if subdir_name == "text" else file_path.name
+                    checked_files.append(rel_display)
+                    if file_path.stat().st_size > 2 * 1024 * 1024:
+                        continue
+                    text = _decode_text(file_path.read_bytes())
+                    for line_no, line in enumerate(text.splitlines(), start=1):
+                        if pattern.search(line):
+                            hits.append(
+                                {
+                                    "resource_id": res.id,
+                                    "title": res.title,
+                                    "filename": rel_display,
+                                    "line": line_no,
+                                    "snippet": line.strip()[:220],
+                                }
+                            )
+                            if len(hits) >= max_hits:
+                                break
+                    if len(hits) >= max_hits:
+                        break
+                if len(hits) >= max_hits:
+                    break
+            checked.append({"resource_id": res.id, "title": res.title, "kind": res.kind, "files": checked_files})
+
+        if not hits:
+            ctx.consecutive_empty_searches += 1
+            early_stop_hint = (
+                "已连续多次检索无命中。若已核查完所有相关目标资源，请停止继续搜索，如实告知用户未发现相关内容并列出已检查范围。"
+                if ctx.consecutive_empty_searches >= 2
+                else "未命中结果；可检查是否需要更换同义词（如中英文表达），若已覆盖全部相关资料可直接如实作答。"
+            )
+            return {
+                "matched": False,
+                "hits": [],
+                "checked_resources": checked,
+                "hint": early_stop_hint,
+            }
+
+        ctx.consecutive_empty_searches = 0
+        return {"matched": True, "hit_count": len(hits), "hits": hits, "checked_resources": checked}
+
+    def _exec_python(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        code = str(args.get("code") or "").strip()
+        if not code:
+            raise WorkspaceError("INVALID_ARGS", "Python 脚本不能为空")
+        if len(code) > 20_000:
+            raise WorkspaceError("SCRIPT_TOO_LARGE", "脚本长度超过 20000 字符限制")
+        for pat in _BLOCKED_PYTHON_PATTERNS:
+            if pat.search(code):
+                raise WorkspaceError("SCRIPT_BLOCKED", f"脚本包含受限模块或高危调用：{pat.pattern}", 403)
+
+        script_name = Path(str(args.get("script_name") or "analyze.py")).name
+        if not script_name.endswith(".py"):
+            script_name += ".py"
+        work_dir = self.workspace.run_work_dir(ctx.workspace_id, ctx.run_id)
+        script_path = (work_dir / script_name).resolve()
+        if not script_path.is_relative_to(work_dir):
+            raise WorkspaceError("PATH_ESCAPE", "脚本路径非法", 403)
+        script_path.write_text(code, encoding="utf-8")
+
+        # 准备隔离的 sources 视图目录（仅拷贝当前授权资源，不暴露宿主机其他目录）
+        sources_stage = (work_dir.parent / "sources_ro").resolve()
+        if not sources_stage.exists():
+            sources_stage.mkdir(parents=True, exist_ok=True)
+            for res in self.workspace.store.list_resources(ctx.workspace_id):
+                if ctx.allowed_resource_ids is not None and res.id not in ctx.allowed_resource_ids:
+                    continue
+                src_files = self.workspace.resource_dir(ctx.workspace_id, res.id, res.current_revision) / "files"
+                if src_files.is_dir():
+                    dst = sources_stage / res.id
+                    dst.mkdir(parents=True, exist_ok=True)
+                    for item in src_files.iterdir():
+                        if item.is_file() and not item.is_symlink():
+                            (dst / item.name).write_bytes(item.read_bytes())
+
+        # 优先使用真实 AIO Sandbox 容器（AGENT_USE_SANDBOX=true 或适配器显式开启）；否则使用去密钥隔离 Python 子进程
+        sandbox_opted = bool(
+            getattr(self.sandbox, "use_for_workspace_agent", False)
+            or settings.AGENT_USE_SANDBOX
+        )
+        use_sandbox = (
+            self.sandbox is not None
+            and hasattr(self.sandbox, "exec_shell")
+            and sandbox_opted
+        )
+        if use_sandbox and hasattr(self.sandbox, "health") and not getattr(self.sandbox, "use_for_workspace_agent", False):
+            try:
+                use_sandbox = bool((self.sandbox.health() or {}).get("success"))
+            except Exception:  # noqa: BLE001
+                use_sandbox = False
+        if use_sandbox:
+            sandbox_task_id = f"agent-{ctx.run_id}"
+            for res_dir in sources_stage.iterdir():
+                if res_dir.is_dir():
+                    for item in res_dir.iterdir():
+                        if item.is_file():
+                            self.sandbox.upload_file(sandbox_task_id, item, f"sources/{res_dir.name}/{item.name}")
+            self.sandbox.write_text_file(sandbox_task_id, f"work/{script_name}", code)
+            res_exec = self.sandbox.exec_shell(
+                f"WORKSPACE_SOURCES=./sources WORKSPACE_WORK=./work python3 work/{script_name}",
+                sandbox_task_id,
+                timeout_s=settings.AGENT_TOOL_TIMEOUT_SECONDS,
+                check_exit=False,
+            )
+            if not res_exec.get("success"):
+                raise WorkspaceError("SANDBOX_EXEC_FAILED", str((res_exec.get("error") or {}).get("message") or "沙箱执行失败"), 500)
+            out_data = res_exec.get("data") or {}
+            stdout = str(out_data.get("output") or "")
+            stderr = ""
+            exit_code = int(out_data.get("exit_code") or 0)
+        else:
+            # 严格剥离后端敏感环境变量（LLM_API_KEY / SESSION_SECRET 等绝不暴露）
+            clean_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+                "PYTHONIOENCODING": "utf-8",
+                "WORKSPACE_SOURCES": str(sources_stage),
+                "WORKSPACE_WORK": str(work_dir),
+            }
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-I", str(script_path)],
+                    cwd=str(work_dir),
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=settings.AGENT_TOOL_TIMEOUT_SECONDS,
+                )
+                stdout = proc.stdout or ""
+                stderr = proc.stderr or ""
+                exit_code = int(proc.returncode)
+            except subprocess.TimeoutExpired:
+                raise WorkspaceError("EXEC_TIMEOUT", f"Python 脚本执行超时（>{settings.AGENT_TOOL_TIMEOUT_SECONDS}秒）", 408)
+
+        combined_out, trunc_out, saved_out = _truncate_output(
+            stdout, settings.AGENT_MAX_EXEC_OUTPUT_CHARS, work_dir=work_dir, tag="stdout"
+        )
+        combined_err, trunc_err, _ = _truncate_output(stderr, 2000)
+        work_files = sorted(
+            p.name for p in work_dir.iterdir()
+            if p.is_file() and not p.name.startswith("_tool_") and p.name != script_name
+        )
+        return {
+            "exit_code": exit_code,
+            "stdout": combined_out,
+            "stderr": combined_err,
+            "truncated": trunc_out or trunc_err,
+            "saved_output_file": saved_out,
+            "generated_work_files": work_files,
+        }
+
+    def _write_work_file(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        filename = str(args.get("filename") or "").strip()
+        content = str(args.get("content") or "")
+        if not filename:
+            raise WorkspaceError("INVALID_ARGS", "filename 不能为空")
+        safe_name = Path(filename).name
+        if ".." in Path(filename).parts or safe_name != filename.replace("\\", "/").strip("/"):
+            raise WorkspaceError("PATH_ESCAPE", "只允许写入工作区根目录下的普通文件名", 403)
+        if safe_name.endswith(".echarts.json"):
+            err = _validate_echarts_option(content)
+            if err:
+                raise WorkspaceError("INVALID_ECHARTS_JSON", err, 400)
+        work_dir = self.workspace.run_work_dir(ctx.workspace_id, ctx.run_id)
+        target = (work_dir / safe_name).resolve()
+        if not target.is_relative_to(work_dir):
+            raise WorkspaceError("PATH_ESCAPE", "写入路径越界", 403)
+        target.write_text(content, encoding="utf-8")
+        return {"written": safe_name, "bytes": target.stat().st_size}
+
+    def _publish_artifact(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        work_filename = str(args.get("work_filename") or "").strip()
+        display_name = str(args.get("display_name") or "").strip() or None
+        if not work_filename:
+            raise WorkspaceError("INVALID_ARGS", "必须提供 work_filename")
+        work_dir = self.workspace.run_work_dir(ctx.workspace_id, ctx.run_id)
+        candidate = (work_dir / Path(work_filename).name).resolve()
+        if candidate.name.endswith(".echarts.json") and candidate.is_file():
+            err = _validate_echarts_option(candidate.read_text(encoding="utf-8"))
+            if err:
+                raise WorkspaceError("INVALID_ECHARTS_JSON", err, 400)
+        record = self.workspace.publish_artifact(
+            workspace_id=ctx.workspace_id,
+            run_id=ctx.run_id,
+            owner_id=ctx.owner_id,
+            source_path=candidate,
+            filename=display_name or candidate.name,
+        )
+        ctx.artifacts.append(record)
+        return {
+            "artifact_id": record.id,
+            "filename": record.filename,
+            "kind": record.kind,
+            "size_bytes": record.size_bytes,
+            "sha256": record.sha256[:16],
+        }
+
+    def _read_skill(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        skill_name = str(args.get("skill_name") or "").strip()
+        meta = self.skills.get_meta(skill_name)
+        body = self.skills.read_skill_body(skill_name)
+        if meta is None or body is None:
+            raise WorkspaceError("SKILL_NOT_FOUND", f"未找到已启用 Skill：{skill_name}", 404)
+        if skill_name not in ctx.activated_skills:
+            ctx.activated_skills.append(skill_name)
+        return {
+            "name": meta.name,
+            "version": meta.version,
+            "content_hash": meta.content_hash,
+            "instructions": body,
+        }
+
+    def _kb_search(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        if self.kb_service is None:
+            return {"matched": False, "hits": [], "notice": "当前环境未挂载既有知识库服务"}
+        query = str(args.get("query") or "").strip()
+        if not query:
+            raise WorkspaceError("INVALID_ARGS", "query 不能为空")
+        kb_id = str(args.get("kb_id") or "").strip() or None
+        top_k = max(1, min(6, int(args.get("top_k") or 4)))
+        hits = self.kb_service.search_readonly(ctx.owner_id, query, kb_id=kb_id, top_k=top_k)
+        for item in hits:
+            ev_id = self._register_evidence(
+                ctx,
+                resource_id=f"kb:{item['kb_id']}",
+                revision_id="kb",
+                title=item["title"] or item["kb_name"],
+                filename=item["document_id"],
+                sha256="kb_readonly_hit0",
+                locator=f"kb={item['kb_name']}",
+            )
+            item["evidence_id"] = ev_id
+        return {
+            "matched": bool(hits),
+            "hit_count": len(hits),
+            "hits": hits,
+            "notice": "" if hits else "既有知识库中未检索到与该问题相关的归档片段。",
+        }
+
+    def _repo_scan(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        resource_id = str(args.get("resource_id") or "").strip()
+        if not resource_id:
+            raise WorkspaceError("INVALID_ARGS", "必须提供 resource_id")
+        self._check_resource_scope(resource_id, ctx)
+        res = self.workspace.store.get_resource(ctx.workspace_id, resource_id)
+        if res is None:
+            raise WorkspaceError("RESOURCE_NOT_FOUND", f"未找到资料 {resource_id}", 404)
+        files_dir = self.workspace.resource_dir(ctx.workspace_id, res.id, res.current_revision) / "files"
+        repo_map = scan_repository_directory(files_dir)
+        ev_id = self._register_evidence(
+            ctx,
+            resource_id=res.id,
+            revision_id=res.current_revision,
+            title=res.title,
+            filename="repo-map.json",
+            sha256="deterministic000",
+            locator="repo_scan",
+        )
+        return {
+            "evidence_id": ev_id,
+            "resource_id": res.id,
+            "title": res.title,
+            "total_files": repo_map.get("total_files", 0),
+            "languages": repo_map.get("languages", {}),
+            "entrypoints": repo_map.get("entrypoints", []),
+            "route_files": repo_map.get("route_files", []),
+            "core_files": repo_map.get("core_files", [])[:20],
+            "dependencies": repo_map.get("dependencies", [])[:25],
+            "directory_tree": (repo_map.get("directory_tree") or [])[:60],
+        }
+
+    def _web_fetch_guarded(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        raw_url = str(args.get("url") or "").strip()
+        if not raw_url:
+            raise WorkspaceError("INVALID_ARGS", "url 不能为空")
+        try:
+            safe_url = validate_public_url(raw_url)
+        except ValidationFailure as exc:
+            raise WorkspaceError("SSRF_BLOCKED", f"URL 安全校验未通过：{exc}", 403) from exc
+
+        if safe_url not in ctx.fetched_urls and len(ctx.fetched_urls) >= settings.DEEP_RESEARCH_MAX_SOURCES:
+            raise WorkspaceError(
+                "SOURCE_BUDGET_EXCEEDED",
+                f"单次运行最多抓取 {settings.DEEP_RESEARCH_MAX_SOURCES} 篇外部网页，已达上限，请基于已有来源综合结论。",
+                400,
+            )
+
+        title = safe_url
+        markdown = ""
+        links: list[str] = []
+
+        if self.sandbox is not None and hasattr(self.sandbox, "browser_navigate"):
+            nav = self.sandbox.browser_navigate(safe_url, timeout_s=30)
+            if nav.get("success"):
+                nav_data = nav.get("data") or {}
+                title = str(nav_data.get("title") or safe_url)
+                html = str(nav_data.get("html") or "")
+                if html:
+                    ext = extract_article(html, safe_url)
+                    markdown = str(ext.get("markdown") or "")
+                    title = str(ext.get("title") or title)
+                if not markdown and hasattr(self.sandbox, "browser_extract_article"):
+                    art = self.sandbox.browser_extract_article(timeout_s=20)
+                    if art.get("success"):
+                        markdown = str((art.get("data") or {}).get("markdown") or "")
+
+        if not markdown:
+            # 轻量公网只读兜底（仅用于容器未启用时）
+            import urllib.request
+            req = urllib.request.Request(safe_url, headers={"User-Agent": "BoxPilot/3.1"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw_html = resp.read(settings.EXTRACT_MAX_HTML).decode("utf-8", errors="replace")
+            ext = extract_article(raw_html, safe_url)
+            markdown = str(ext.get("markdown") or "")
+            title = str(ext.get("title") or title)
+            for m in re.finditer(r'href=["\'](https?://[^"\']+)["\']', raw_html, re.I):
+                cand = m.group(1).strip()
+                if cand not in links:
+                    try:
+                        links.append(validate_public_url(cand))
+                    except ValidationFailure:
+                        continue
+                if len(links) >= 12:
+                    break
+
+        if safe_url not in ctx.fetched_urls:
+            ctx.fetched_urls.append(safe_url)
+        truncated_md, was_trunc, _ = _truncate_output(markdown, settings.DEEP_RESEARCH_SOURCE_MAX_CHARS)
+        ev_id = self._register_evidence(
+            ctx,
+            resource_id=f"web:{len(ctx.fetched_urls)}",
+            revision_id="web",
+            title=title[:120],
+            filename=safe_url,
+            sha256="web_guarded_0000",
+            locator=safe_url,
+        )
+        return {
+            "evidence_id": ev_id,
+            "url": safe_url,
+            "title": title[:160],
+            "chars": len(markdown),
+            "truncated": was_trunc,
+            "content": truncated_md,
+            "candidate_links": links[:10],
+            "fetched_count": len(ctx.fetched_urls),
+            "max_sources": settings.DEEP_RESEARCH_MAX_SOURCES,
+        }
+
+    def _web_search_optional(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        query = str(args.get("query") or "").strip()
+        if not query:
+            raise WorkspaceError("INVALID_ARGS", "query 不能为空")
+        max_results = max(1, min(8, int(args.get("max_results") or 6)))
+        if not self.search_provider.available():
+            return {
+                "configured": False,
+                "results": [],
+                "hint": "当前未配置外部搜索接口（SEARCH_PROVIDER / SEARCH_API_KEY），请改用用户提供的种子 URL 或工作空间已有资料开展研究。",
+            }
+        items = self.search_provider.search(query, max_results=max_results)
+        return {
+            "configured": True,
+            "count": len(items),
+            "results": [it.to_dict() for it in items],
+        }

@@ -1,82 +1,59 @@
-# BoxPilot 项目框架
+# BoxPilot 项目框架（V3.1 最新基线）
 
-本框架按照 2026-11-04 最新版《BoxPilot 项目一个月双人开发详细计划》调整。
+本文档记录 BoxPilot 截至 **2026-12-02（V3.1 融合架构版）** 的真实目录结构、双模式架构与运行边界。
+
+## 核心架构模式
+
+BoxPilot 采用 **「确定性工作流（轨道 A）+ 受控智能探索（轨道 B）」** 双模式架构，运行在单进程单 Worker（`--workers 1`）FastAPI 服务内：
+- **轨道 A（确定性工作流）**：由 `TaskRunner`、`ScheduleRunner` 与五大业务模板承接，确保单页网页整理、多网页对比、CSV 基础画像、代码仓库测试体检、网页检查与验收及定时任务 100% 确定可复现，执行结论与 AI 解读严格解耦。
+- **轨道 B（受控智能探索）**：基于 **LangGraph StateGraph + SqliteSaver（复用 `boxpilot.db`）× V2.1 六项 Harness 防线**，承载云端 Agent 工作空间、6 步轻量 DeepWiki 架构导读与有界 Deep Research 多源研究，并沉淀至 L0(`memory.md`) / L1(`catalog.jsonl`) / L2(`wiki/*.md`) / L3(`sources/` & `artifacts/`) 四层统一知识空间。
 
 ## 目录结构
 
 ```text
 BoxPilot/
 ├── backend/
-│   ├── main.py                 FastAPI 应用、静态页面挂载和公共路由装配
-│   ├── db.py                   TaskStore 契约和内存实现（SQLite 见 sqlite_store.py）
-│   ├── sqlite_store.py         SQLite 持久化、schema 迁移到 v3 与重启恢复
-│   ├── cron.py                 五段 cron 解析与下一次执行时间
-│   ├── schedules.py            定时任务扫描线程，到期后创建普通任务
-│   ├── routes_schedules.py     定时任务增删改查与用户隔离
-│   ├── llm.py                  OpenAI 兼容网关：对话、JSON、嵌入与重试
-│   ├── rag.py                  文本分块、向量入库与余弦检索
-│   ├── auth.py                 密码哈希与会话签名
-│   ├── auth_store.py           用户表访问（SQLite 与内存实现）
-│   ├── routes_auth.py          登录、登出、首次注册与建号
-│   ├── scheduler.py            状态流转、固定步骤调度、取消与重试
-│   ├── logging_config.py       JSON Lines 结构化日志
-│   ├── sandbox_client.py       Shell / File / Browser（含 Readability 正文）统一调用
-│   ├── routes_tasks.py         任务查询分页、取消/重试、批量清理和产物预览
-│   ├── routes_csv.py           CSV multipart 上传与参数校验
-│   ├── models.py               Pydantic 数据模型
-│   ├── storage.py              任务产物存储
-│   ├── config.py               运行配置
-│   ├── validation.py           路径与 URL 校验
-│   └── templates/
-│       ├── base.py             模板公共契约（含 StepOutcome.result）
-│       ├── csv_analysis.py     陈咏忻负责
-│       ├── web_collect.py      陈咏忻负责
-│       ├── repo_check.py       曾雨格负责
-│       ├── web_accept.py       曾雨格负责
-│       └── mock.py             开发期调度验证模板
-├── frontend/
-│   ├── login.html              登录与首次创建管理员
-│   ├── login.js                登录表单交互
-│   ├── create_task.html        创建任务页面，陈咏忻负责
-│   ├── create_task.js          创建任务交互，陈咏忻负责
-│   ├── task_list.html          任务工作台，曾雨格负责
-│   ├── task_list.js            搜索分页、批量清理、取消/重试、预览，曾雨格负责
-│   └── styles.css              共用样式
-├── tests/                      单元测试、进阶用例和真实沙箱集成测试
-│   └── support.py              工作区临时目录辅助（避开 Windows 沙箱权限限制）
-├── samples/                    样例输入
-├── scripts/                    建库、建号、沙箱扩展依赖脚本
-├── artifacts/                  程序运行产物
-├── logs/                       结构化日志输出（不提交）
-├── docs/                       接口、框架和验收文档
-├── main.py                     兼容入口，指向 backend.main
-└── README.md                   启动与使用说明
+│   ├── main.py                         FastAPI 应用唯一入口、依赖注入装配与 /ui/ 静态托管
+│   ├── config.py                       全局运行配置（支持 .env 覆盖，含 LangGraph/沙箱/搜索配置）
+│   ├── sqlite_store.py / db.py         SQLite WAL 持久化（schema v10）与重启中断恢复
+│   ├── storage.py                      任务产物持久化存储与路径边界校验
+│   ├── scheduler.py / schedules.py     串行步骤调度器与五段 Cron 定时扫描线程
+│   ├── sandbox_client.py               AIO Sandbox 1.11.0 统一适配器（回环自动绕过系统代理）
+│   ├── llm.py                          OpenAI 兼容 LLM 网关（原生 Tool Calling / 流式 / 嵌入）
+│   ├── kb.py / rag.py                  既有知识库（Chroma + SQLite FTS5 混合检索 + 只读桥接）
+│   ├── repo_mapper.py                  代码仓库 0-Token 静态骨架扫描器与路径/行号引用校验器
+│   ├── web_search.py                   可插拔外部搜索适配器（Tavily / Serper / Brave）
+│   ├── inspection.py / inspection_worker.py  新版网页多目标检查规则与独立 Playwright 执行器
+│   ├── routes_*.py                     tasks / csv / kb / workspace / schedules / auth / tags / notifications 路由
+│   ├── agent/
+│   │   ├── service.py                  云端工作空间 AgentService（LangGraph 主运行时 + SSE）
+│   │   ├── tools.py                    ToolGateway（11 类受控工具：大纲/读写/搜/Python/发布/Skill/kb_search/repo_scan/web_fetch_guarded/web_search_optional）
+│   │   └── graphs/
+│   │       ├── checkpointer.py         复用 boxpilot.db 的线程安全 SqliteSaver
+│   │       ├── workspace_graph.py      内嵌 6 项 V2.1 Harness 防线的工作空间主状态图
+│   │       ├── repo_wiki_graph.py      6 步轻量 DeepWiki 状态图（扫描→有界追踪→导读→引用校验）
+│   │       └── deep_research_graph.py  有界 Deep Research 状态图（规划→人工确认→Send 并行→引用核验）
+│   ├── workspace/
+│   │   ├── models.py / store.py        宿主机持久工作空间、增强 catalog.jsonl、L0 memory.md、L2 wiki/*.md
+│   ├── skills/registry.py              平台 Skill 注册表（L0 稳定前缀 / L1 按需加载与哈希校验）
+│   ├── chat/                           任务级只读对话服务与各任务类型 Profile
+│   └── templates/                      web_collect / web_compare / csv_analysis / repo_check / web_accept / url_guard
+├── skills/platform/                    6 个内置平台 Skill（csv/pdf/repo-capability/task-evidence/repo-wiki/web-deep-research）
+├── frontend-src/                       React 19 + TypeScript 5.8 + Vite 6 + ECharts 5.6 源码与 Vitest 单测
+├── frontend/dist/                      FastAPI 托管的生产构建产物与 version.json 版本清单
+├── scripts/                            本地启动、沙箱检查器安装、前端版本生成与线上一致性校验脚本
+├── deploy/                             systemd 服务、初始化脚本与反向代理配置示例
+├── tests/                              后端单元、接口、安全、LangGraph 状态图与 UI 发布回归测试
+├── docs/                               架构说明、优化方案、接口契约、安全边界与部署文档
+└── main.py                             兼容入口，指向 backend.main:app
 ```
 
 ## 入口与路径
 
-- 后端入口：`backend.main:app`
-- 根目录 `main.py`：仅保留兼容导出，避免出现第二套实现
-- 任务工作台：`/ui/task_list.html`
-- 登录页：`/ui/login.html`
-- 创建任务页：`/ui/create_task.html`
-- API 文档：`/docs`
-- 本地产物根目录：`artifacts/`
-- 日志文件：`logs/boxpilot.jsonl`
-- 沙箱任务目录：`/home/gem/boxpilot/<task_id>`
-
-## 当前状态
-
-- 已迁移原 `app/` 下的沙箱、调度、任务接口、存储和测试功能。
-- 旧 `app/` 包已删除，不再保留双入口。
-- `MOCK` 模板可完整执行并下载产物。
-- `WEB_DIGEST`、`CSV_ANALYSIS`、`REPO_CHECK`、`WEB_ACCEPTANCE` 四个正式模板均已接入统一调度器。
-- 任务对话由 `backend/chat` 的 profile 注册表按任务类型装配资料；`REPO_CHECK` 的仓库元数据保存在任务结果中，README 不进入产物，只在问答时从沙箱按需读取；问答只依据 README、体检报告与任务结果，不重新执行测试。
-- `routes_csv.py` 已实现 multipart CSV 上传、大小/扩展名校验和统一调度接入。
-- 任务支持取消、失败重试、批量删除和历史清理；运行中取消在步骤边界生效。
-- 列表查询改为服务端分页与搜索，产物支持文本/图片预览和内联下载。
-- `WEB_DIGEST` 使用沙箱 Readability 提取正文，输出 `article.md` 和整页截图；列表页额外产出 `items.json`/`items.csv` 与表格型正文。
-- 调度器输出 JSON Lines 日志，前端展示“任务结论”和重试来源。
-- 任务默认持久化到 SQLite（`user_version=2`：`tasks`/`steps`/`artifacts`/`users`），支持跨进程重启恢复与按用户隔离。
-- 需要登录才能访问任务；管理员可查看全部，普通用户只看到自己的任务。
-- 自动化测试 127 项，其中真实沙箱集成测试默认跳过，需显式开启。
+- 后端入口：`backend.main:app`（必须 `--workers 1`）
+- 任务工作台：`/ui/tasks`（兼容 `/ui/task_list.html`）
+- 云端 Agent 工作空间：`/ui/agent`（兼容 `/ui/agent.html`）
+- 知识库：`/ui/kb`（兼容 `/ui/kb.html`）
+- 定时任务：`/ui/schedules`（兼容 `/ui/schedules.html`）
+- 登录页：`/ui/login`（兼容 `/ui/login.html`）
+- API 文档：`/docs` | 健康检查：`/health`

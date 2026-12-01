@@ -1,29 +1,31 @@
 # BoxPilot
 
-BoxPilot 是基于 AIO Sandbox 的轻量任务执行工作台，支持网页资料整理、多网页对比、CSV 数据分析、代码仓库体检和网页检查与验收。系统按固定步骤执行任务，保存执行记录、报告、截图与原始证据，并支持围绕任务结果向 AI 提问、将资料归档到知识库。
+BoxPilot 是基于 AIO Sandbox 的轻量任务执行与云端 Agent 协作工作台，采用「确定性工作流 + 受控智能探索」双模式架构，支持网页资料整理（含三档与有界深度研究）、多网页对比、CSV 数据分析、代码仓库体检（含可选 6 步轻量 DeepWiki 架构导读）、网页检查与验收，以及基于 LangGraph StateGraph 的云端 Agent 工作空间。
 
-适用于重复检查、批量处理、协作查看结果及保留证据的场景。任务执行与 AI 解读分开：检查结论由规则和观测数据生成，AI 用于解释结果、生成网页导读与辅助分析。
+适用于重复检查、批量处理、多源调研、代码架构理解与协作留证场景。核心设计坚持**任务执行与 AI 解读解耦**：检查结论与观测证据由确定性规则和实际采集生成，AI 仅用于导读、解读、归因与受控探索，绝不在问答中重新访问外部网页或篡改检查结论。
 
 ## 当前进度
 
-更新日期：**2026-12-01**。
+更新日期：**2026-12-02**（V3.1 融合架构版）。
 
 近期核心更新：
-- **前端 React + TypeScript SPA 重构**：前端从原生多页静态脚本升级为基于 **React 19 + TypeScript 5.8 + Vite 6 + React Router 7 + ECharts 5.6** 的单页工作台（源码位于 `frontend-src/`，构建产物输出至 `frontend/dist/` 并由 FastAPI `/ui/` 直接托管），兼容 `/ui/task_list.html` 等历史路径与 `/ui/tasks` 等新路径，通过持久化导航壳（`AppShell`）、统一错误边界（`ErrorBoundary`）和共享分栏组件（`SplitPane`）实现全模块无刷新切换，并补齐 15 组前端自动化测试。
-- **执行稳定性与沙箱加固**：`backend/sandbox_client.py` 为沙箱各操作显式传递请求超时，避免大文件传输、依赖安装或长步骤提前触发客户端超时；`backend/inspection_worker.py` 在桌面/性能采样/手机多视口观察间复用 DNS 校验缓存并在关闭上下文前解绑路由监听，减少重复阻塞与回调竞争；`scripts/setup_inspection_sandbox.sh` 新增快速就绪探针，避免重复启动无头浏览器。
-- **前期能力延续**：保留独立 Playwright/Chromium 网页检查环境、四类定时任务（含 CSV 输入快照）、现有报告格式、图表交互、知识库混合检索与检查规则兼容。相关专项说明见 [执行器、模块切换与定时 CSV](docs/runtime_navigation_schedules.md)。
+- **V3.1 云端 Agent 工作空间与 LangGraph 状态图融合**：接入 `LangGraph StateGraph + SqliteSaver`（复用 `boxpilot.db`，零新增数据库容器）并下沉 6 项 Agent Harness 防线（大文件大纲防整读、历史观测滑动压缩、重复调用哈希去重、软/硬双预算优雅收尾、稳定前缀 Prefix Cache、强/快双模型路由）；构建 L0(`memory.md`) / L1(`catalog.jsonl`) / L2(`wiki/*.md`) / L3(`sources/` & `artifacts/`) 四层统一知识空间与 6 个按需渐进披露平台 Skill，新增 `kb_search`、`repo_scan`、`web_fetch_guarded`、`web_search_optional` 工具并支持任务详情「一键转入云端工作空间」自动预选 Skill。
+- **代码仓库体检轻量 DeepWiki 化**：`REPO_CHECK` 保留 6 步确定性体检零破坏，新增可选 6 步轻量 DeepWiki 架构理解子图（`repo_mapper.py` 0-Token 静态骨架 `repo-map.json` → 有界 ReAct 源码追踪 ≤6 步 → 5 问架构导读 `repo-wiki.md` 含 Mermaid 图 → 确定性文件路径/行号引用校验与自动回退修正），前端详情新增「架构导读 (DeepWiki)」标签页。
+- **网页资料整理有界 Deep Research 与多网页对比增强**：`WEB_DIGEST` 保持单页导读与字段提取的零循环确定性执行，新增第 3 档「有界深度研究」（子问题拆解 + 可选 `interrupt()` 人工计划确认 + `Send` API 并行安全抓取 ≤2 跳/≤8 源 + 100% SSRF 校验 + 观点级 `[1][2]` 引用与信息缺口披露）；`WEB_COMPARE` 新增未填维度自动建议与确定性引用核验。
+- **前端 React + TypeScript SPA 重构与运行稳定性加固**：前端基于 **React 19 + TypeScript 5.8 + Vite 6 + React Router 7 + ECharts 5.6** 构建至 `frontend/dist/` 并由 FastAPI `/ui/` 托管；`backend/sandbox_client.py` 对回环沙箱自动绕过系统代理并显式传递超时；修复 `backend/routes_kb.py` 会话异常返回并新增 `scripts/start_local.ps1` 本地启动脚本。
 
 | 模块 | 当前实现 |
 |---|---|
-| 全部任务 | 状态筛选、服务端搜索与分页、批次筛选、标签、取消、重试、批量删除及产物打包下载 |
-| 网页资料整理 `WEB_DIGEST` | 提取去噪正文与列表条目、保留截图；支持 LLM 导读与首条摘要、预设或自定义阅读目标、字段采集、批量提交及任务问答 |
-| 多网页对比 `WEB_COMPARE` | 从网页资料整理入口创建，对 2–10 个地址按维度分析，报告标注来源，保留各来源正文、截图与结构化条目 |
-| CSV 数据分析 `CSV_ANALYSIS` | 上传 1–5 个 CSV，生成表画像、完整度、重复行、列角色、推荐视图与中文报告；支持多数据集切换、多种图表、放大与 SVG/PNG 下载、AI 解读及追问 |
-| 代码仓库体检 `REPO_CHECK` | 对允许的仓库主机执行克隆、环境准备和预设测试命令，保存报告及失败日志；整理项目说明与依赖，问答时按需读取 README，支持围绕仓库技术栈、功能和测试结论继续追问；支持离线演示 `demo://python` |
+| 全部任务 | 状态筛选、服务端搜索与分页、批次筛选、标签、取消、重试、批量删除、产物打包下载及一键转入云端工作空间 |
+| 网页资料整理 `WEB_DIGEST` | 三档模式：① 标准单页导读（去噪正文、截图、导读/目标精读）；② 结构化字段提取；③ 有界深度研究（子问题拆解、≤2 跳/≤8 源安全抓取、交叉验证与观点级 `[1][2]` 引用报告） |
+| 多网页对比 `WEB_COMPARE` | 从网页资料整理入口创建，对 2–10 个地址按维度分析（未填维度可自动建议），报告标注来源并做引用核验，保留各来源正文、截图与结构化条目 |
+| CSV 数据分析 `CSV_ANALYSIS` | 上传 1–5 个 CSV，生成表画像、完整度、重复行、列角色、推荐视图与中文报告；支持多数据集切换、多种图表、放大与 SVG/PNG 下载、AI 解读及一键转入工作空间全量计算 |
+| 代码仓库体检 `REPO_CHECK` | 对允许的仓库主机执行克隆、环境准备和预设测试命令，保存报告及失败日志；可选生成轻量 DeepWiki 架构导读（`repo-map.json` + `repo-wiki.md` + `wiki-citations.json`），前端提供专属「架构导读」视图；支持离线演示 `demo://python` |
 | 网页检查与验收 `WEB_ACCEPTANCE` | 原“网页应用验收”升级，支持七类基础检查及可选标题检查、单选或多选目标、批量检查、证据报告、截图与任务 AI 助手；保留旧请求和旧产物兼容 |
-| 知识库 | 任务与对话归档、PDF/TXT/Markdown 上传、文档管理、Chroma 向量与 SQLite FTS5 混合检索、带引用的流式问答、会话管理及对话导出 |
+| 云端 Agent 工作空间 | 路由 `/ui/agent.html`（`/ui/agent`）：LangGraph StateGraph + SqliteSaver 持久化、6 项 Harness 防线、L0–L3 四层知识空间（含右侧「专题 Wiki」一键生成与人机共编）、6 个按需平台 Skill、SSE 实时节点与工具轨迹展示 |
+| 知识库（归档检索） | 任务与对话归档、PDF/TXT/Markdown 上传、文档管理、Chroma 向量与 SQLite FTS5 混合检索、带引用的流式问答、会话管理及对话导出；并通过 `kb_search` 工具与云端工作空间双轨互通 |
 | 定时任务与通知 | 五段 cron 规则、立即执行、执行历史和站内通知，调度记录保存在 SQLite |
-| 账号与登录 | 首次创建管理员、账号管理、签名 Cookie、scrypt 密码哈希、任务按用户隔离；管理员可查看全部任务，知识库按用户隔离 |
+| 账号与登录 | 首次创建管理员、账号管理、签名 Cookie、scrypt 密码哈希、任务与工作空间按用户隔离；管理员可查看全部任务 |
 | 执行底座 | 固定步骤、状态流转、串行执行、超时、步骤边界取消、失败重试、产物持久化及 JSON Lines 结构化日志 |
 
 ### 统一分栏与详情关闭
@@ -41,8 +43,8 @@ BoxPilot 是基于 AIO Sandbox 的轻量任务执行工作台，支持网页资�
 | 层级 | 技术与职责 |
 |---|---|
 | 前端 | React 19、TypeScript 5.8、Vite 6、React Router 7、ECharts 5.6、Vitest 3 / React Testing Library；源码位于 `frontend-src/`，构建产物输出至 `frontend/dist/` 由后端直接托管（运行部署无需 Node，仅开发构建前端时需要 Node.js） |
-| 后端 | Python 3.13、FastAPI、Uvicorn、Pydantic / pydantic-settings；`uv` 与 `uv.lock` 管理依赖 |
-| 数据与检索 | SQLite schema v10、WAL；Chroma 向量索引与 SQLite FTS5，RRF 融合检索；产物存文件系统 |
+| 后端 | Python 3.13、FastAPI、Uvicorn、Pydantic / pydantic-settings、LangGraph + `langgraph-checkpoint-sqlite`；`uv` 与 `uv.lock` 管理依赖 |
+| 数据与检索 | SQLite schema v10、WAL（同时承载 LangGraph `SqliteSaver` Checkpoint）；Chroma 向量索引与 SQLite FTS5，RRF 融合检索；宿主机 `data/workspaces/` 四层知识空间与 `artifacts/` 产物持久化 |
 | 执行环境 | Docker 中的 AIO Sandbox 1.11.0，统一调用 Shell、文件和浏览器能力；新版网页检查使用独立 Playwright 1.56.0 环境 |
 | 网页与文档 | trafilatura 正文提取，Readability / 可见文本回退；pypdf 提取上传 PDF 的文字 |
 | AI | OpenAI 兼容协议的对话与嵌入网关，支持超时、重试、结构化输出校验及可配置备用模型 |
@@ -83,10 +85,10 @@ AI 对话不会重新访问网页、执行网页操作或修改检查结论。�
 
 | 任务 | 主要产物及内容 |
 |---|---|
-| 网页资料整理 | `article.md` 正文、`digest.md` 导读、`screenshot.png` 截图、`web-digest.json` 统计与元数据；列表页可增加 `items.json` / `items.csv`，按需增加 `reading.md` 目标精读、`fields.json` / `fields.csv` 字段采集 |
-| 多网页对比 | `compare.md` / `compare.json` 对比分析；各来源 `source-N.md`、`source-N.png`、`source-N.items.json` |
+| 网页资料整理 | 单页模式：`article.md`、`digest.md`、`screenshot.png`、`web-digest.json`（按需 `items.json/csv`、`reading.md`、`fields.json/csv`）；有界深度研究模式：`research-report.md`、`research-evidence.json`、`source-N.md`、`web-digest.json` |
+| 多网页对比 | `compare.md` / `compare.json`（含 `citation_audit` 引用核验）；各来源 `source-N.md`、`source-N.png`、`source-N.items.json` |
 | CSV 数据分析 | `summary.json` 保存行列数、完整度、画像、列角色、可用视图及图表数据；`report.md` 保存中文分析报告；多文件结果包含 `datasets[]` |
-| 代码仓库体检 | `check-report.md`、`check-report.json`、`test.log`；README 不写入产物，问答时按需读取；按情况保留 `clone.log`、`install.log`、`clone-failure.json` 等证据 |
+| 代码仓库体检 | `check-report.md`、`check-report.json`、`test.log`；开启 DeepWiki 架构导读后新增 `repo-map.json`、`repo-wiki.md`、`wiki-citations.json`；按情况保留 `clone.log`、`install.log`、`clone-failure.json` 等证据 |
 | 网页检查与验收 | 保留 `acceptance.json` 及实际可得的 `page.png`；新增 `inspection-report.md`、`issues.csv`；按所选目标生成 `navigation.json`、`content-check.json`、`images.json`、`console.json`、`network.json`、`responsive.json`、`performance.json`、`title-check.json`；手机检查增加实际可得的 `mobile.png` |
 
 网页检查报告含所选目标、各项结论、问题编号、证据与检查环境。没有问题时 `issues.csv` 仍保留表头；无可用截图时记录证据缺失，不生成替代图片。`acceptance.json` 的 `report_version` 区分旧版标题结果和新版多目标结果。
@@ -190,6 +192,10 @@ uv run python scripts/version_frontend.py
 | `LLM_TIMEOUT_SECONDS` / `LLM_MAX_RETRIES` | 网关超时与重试；具体功能可能设置更短的请求预算 |
 | `LLM_TEMPERATURE` | 可选，留空时不携带；部分推理模型不接受此参数 |
 | `CHROMA_PATH` | 知识库向量持久化目录 |
+| `WORKSPACE_ROOT` / `SKILL_ROOT` | 云端 Agent 工作空间持久化目录（生产建议使用 `/var/lib/boxpilot/data/workspaces`）与内置平台 Skill 目录（默认 `skills/platform`） |
+| `AGENT_USE_LANGGRAPH` / `AGENT_USE_SANDBOX` | 是否启用 LangGraph StateGraph 编排（默认 `true`）及是否将 Agent `exec_python` 切至 AIO Sandbox 容器执行（生产建议 `true`） |
+| `AGENT_LLM_BASE_URL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_MODEL` / `AGENT_FAST_MODEL` | 可选，云端 Agent 独立大小模型路由配置（留空自动复用主 `LLM_*`） |
+| `SEARCH_PROVIDER` / `SEARCH_API_KEY` | 可选，有界深度研究外接搜索适配器（`tavily` / `serper` / `brave`；留空则使用种子 URL 拓展） |
 
 修改 `.env` 或服务器环境文件后重启后端。不要把本机密钥提交到 GitHub；队友部署时需要单独配置同等可用的对话、嵌入模型及权限。
 
@@ -207,8 +213,10 @@ Ubuntu 初始化与 systemd 示例见 [部署文档](docs/deployment.md) 和 [�
 DATABASE_PATH=/var/lib/boxpilot/data/boxpilot.db
 ARTIFACT_ROOT=/var/lib/boxpilot/artifacts
 CHROMA_PATH=/var/lib/boxpilot/data/chroma
+WORKSPACE_ROOT=/var/lib/boxpilot/data/workspaces
 LOG_FILE=/var/lib/boxpilot/logs/boxpilot.jsonl
 SANDBOX_URL=http://127.0.0.1:8080
+AGENT_USE_SANDBOX=true
 AUTH_REQUIRED=true
 TRUST_PROXY_DNS=false
 ```
@@ -252,10 +260,10 @@ sudo grep -q '^DATABASE_PATH=' /etc/boxpilot.env || \
   echo 'DATABASE_PATH=/var/lib/boxpilot/data/boxpilot.db' | sudo tee -a /etc/boxpilot.env
 
 cd /opt/boxpilot
-sudo rm -rf backend frontend deploy docs tests scripts
+sudo rm -rf backend frontend deploy docs tests scripts skills
 sudo tar -xzf "$TAR" -C /opt/boxpilot
 sudo chown -R boxpilot:boxpilot /opt/boxpilot
-sudo -u boxpilot bash -lc 'cd /opt/boxpilot && uv sync'
+sudo -u boxpilot bash -lc 'cd /opt/boxpilot && uv sync --locked'
 
 sudo systemctl daemon-reload
 sudo systemctl start boxpilot
@@ -298,9 +306,9 @@ Set-Location frontend-src
 npm.cmd test
 ```
 
-2026-12-01 最新回归记录：
-- **后端**：**204 项测试，203 项通过、1 项真实沙箱集成测试默认跳过**（包含前端资源版本与缓存回归）。默认套件以替身验证业务与接口，不等同于所有外部网站、模型及公网部署均已验证。
-- **前端**：**15 个测试文件、65 项测试全部通过**，覆盖路由与鉴权守卫、登录与管理员引导、任务工作台、创建表单、CSV/网页验收详情视图与弹窗、知识库双分栏与 SSE 引用、定时任务、账号管理、通知中心及错误边界。
+2026-12-02 最新回归记录：
+- **后端**：**217 项测试，216 项通过、1 项真实沙箱集成测试默认跳过**（涵盖 LangGraph `SqliteSaver` 持久化、6 步 DeepWiki 追踪与引用校验、有界 Deep Research `interrupt()` 与 `Send` 并行抓取、L0–L3 工作空间与 `kb_search`、前端资源版本与缓存回归）。默认套件以替身验证业务与接口，不等同于所有外部网站、模型及公网部署均已验证。
+- **前端**：**16 个测试文件、67 项测试全部通过**，覆盖路由与鉴权守卫、登录与管理员引导、任务工作台、创建表单（含 DeepWiki 开关与有界深研档）、CSV/网页验收/架构导读详情视图、云端工作空间（含 L2 专题 Wiki）、知识库双分栏与 SSE 引用、定时任务、账号管理、通知中心及错误边界。
 
 真实沙箱冒烟检查：
 
@@ -335,6 +343,7 @@ Remove-Item Env:BOXPILOT_RUN_SANDBOX_TESTS
 | `GET /tasks/artifacts/archive` | 按 `task_ids` 批量打包，最多 50 个任务 |
 | `GET /artifacts/{id}/preview` / `download` | 产物预览与下载 |
 | `/kb`、`/kb/{id}/documents`、`/kb/{id}/ask` | 知识库、文档管理与检索问答 |
+| `/workspaces`、`/workspaces/{id}/resources`、`/wiki`、`/memory`、`/runs/stream` | 云端 Agent 工作空间、资料导入、L0 记忆、L2 专题 Wiki 与 LangGraph SSE 运行 |
 | `/schedules`、`/notifications` | 定时任务与站内通知 |
 
 新版网页检查请求示例：
@@ -361,14 +370,20 @@ Remove-Item Env:BOXPILOT_RUN_SANDBOX_TESTS
 
 ```text
 backend/                 FastAPI、配置、存储、任务调度、AI 与 RAG
-  templates/             网页整理/对比、CSV、仓库体检、网页验收模板
+  agent/                 LangGraph StateGraph 编排器（graphs/）、V2.1 Harness 与 ToolGateway
+  workspace/             宿主机持久工作空间存储、增强 catalog.jsonl、L0 memory 与 L2 wiki
+  skills/                平台 Skill L0/L1 渐进披露注册表
+  templates/             网页整理（含深研）/对比、CSV、仓库体检（含 DeepWiki）、网页验收模板
   chat/                  任务对话画像、契约与服务
+  repo_mapper.py         代码仓库 0-Token 静态骨架扫描器与引用校验器
+  web_search.py          可插拔外部搜索适配器（Tavily / Serper / Brave）
   inspection.py          检查配置、规则判定与报告生成
   inspection_worker.py   沙箱内浏览器观测执行器
+skills/platform/         6 个内置平台 Skill（版本锁定 + SKILL.md）
 frontend-src/            React + TypeScript + Vite 前端源码
   src/api/               类型化后端 API 客户端
   src/components/        持久化导航壳 AppShell、分栏 SplitPane、通知与错误边界
-  src/features/          tasks / kb / schedules / users 业务功能组件
+  src/features/          tasks / workspace / kb / schedules / users 业务功能组件
   src/pages/             页面容器与路由入口
   src/test/              Vitest 前端单元测试
 frontend/                后端托管的前端构建产物目录

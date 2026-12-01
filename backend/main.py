@@ -35,6 +35,11 @@ from backend.routes_tags import router as tags_router
 from backend.routes_notifications import router as notifications_router
 from backend.routes_schedules import router as schedules_router
 from backend.routes_tasks import router as tasks_router
+from backend.routes_workspace import router as workspace_router
+from backend.agent import AgentService, ToolGateway
+from backend.agent.graphs import SharedSqliteCheckpointer
+from backend.skills import SkillRegistry
+from backend.workspace import SQLiteWorkspaceStore, WorkspaceService
 from backend.sandbox_client import SandboxAdapter, sandbox_adapter
 from backend.scheduler import TaskRunner, build_runner
 from backend.schedules import ScheduleRunner
@@ -63,6 +68,10 @@ def create_app(
     auth_store: AuthStore | None = None,
     auth_required: bool | None = None,
     templates: Iterable[tuple[TaskType, TaskTemplate]] | None = None,
+    workspace_root: Path | None = None,
+    skill_root: Path | None = None,
+    agent_llm: LLMClient | None = None,
+    agent_fast_llm: LLMClient | None = None,
 ) -> FastAPI:
     # 所有依赖都允许从参数注入：生产环境使用真实实现，单元测试使用轻量替身。
     selected_store = task_store if task_store is not None else SQLiteTaskStore(database_path or settings.DATABASE_PATH)
@@ -132,6 +141,62 @@ def create_app(
             llm_client,
             readme_reader=SandboxReadmeReader(selected_adapter).read,
         )
+        # 云端 Agent 工作空间与 Skill 引擎（复用同一 SQLite WAL 数据库，或测试临时库）
+        effective_ws_root = Path(workspace_root) if workspace_root is not None else Path(settings.WORKSPACE_ROOT)
+        ws_db_path = (
+            selected_store.path
+            if isinstance(selected_store, SQLiteTaskStore)
+            else (effective_ws_root / "workspace.db")
+        )
+        ws_store = SQLiteWorkspaceStore(ws_db_path)
+        ws_store.init_db()
+        ws_service = WorkspaceService(
+            ws_store,
+            effective_ws_root,
+            task_store=selected_store,
+            artifact_store=selected_artifacts,
+        )
+        effective_skill_root = Path(skill_root) if skill_root is not None else Path(settings.SKILL_ROOT)
+        skill_reg = SkillRegistry(effective_skill_root)
+        tool_gw = ToolGateway(
+            ws_service,
+            skill_reg,
+            sandbox_adapter=selected_adapter,
+            kb_service=app.state.kb_service,
+        )
+        if agent_llm is not None:
+            strong_client = agent_llm
+        elif settings.AGENT_LLM_API_KEY or settings.AGENT_LLM_MODEL or settings.AGENT_LLM_BASE_URL:
+            strong_client = LLMClient(
+                base_url=settings.AGENT_LLM_BASE_URL or settings.LLM_BASE_URL,
+                api_key=settings.AGENT_LLM_API_KEY or settings.LLM_API_KEY,
+                model=settings.AGENT_LLM_MODEL or settings.LLM_MODEL,
+            )
+        else:
+            strong_client = llm_client
+        if agent_fast_llm is not None:
+            fast_client = agent_fast_llm
+        elif settings.AGENT_FAST_MODEL:
+            fast_client = LLMClient(
+                base_url=settings.AGENT_LLM_BASE_URL or settings.LLM_BASE_URL,
+                api_key=settings.AGENT_LLM_API_KEY or settings.LLM_API_KEY,
+                model=settings.AGENT_FAST_MODEL,
+            )
+        else:
+            fast_client = strong_client
+        app.state.workspace_store = ws_store
+        app.state.workspace_service = ws_service
+        app.state.skill_registry = skill_reg
+        lg_checkpointer = SharedSqliteCheckpointer(ws_db_path)
+        app.state.langgraph_checkpointer = lg_checkpointer
+        app.state.agent_service = AgentService(
+            ws_service,
+            skill_reg,
+            tool_gw,
+            strong_llm=strong_client,
+            fast_llm=fast_client,
+            checkpointer=lg_checkpointer,
+        )
         # 定时任务线程随应用启动/停止，避免测试或重启后残留后台扫描。
         nonlocal selected_schedules
         selected_schedules = ScheduleRunner(selected_store, selected_runner)
@@ -141,6 +206,7 @@ def create_app(
             yield
         finally:
             selected_schedules.stop()
+            lg_checkpointer.close()
 
     app = FastAPI(
         title=settings.PROJECT_NAME,
@@ -156,6 +222,7 @@ def create_app(
     app.include_router(auth_router)
     app.include_router(schedules_router)
     app.include_router(notifications_router)
+    app.include_router(workspace_router)
     # 中间件可能早于 lifespan 读取，先在对象上放一份；lifespan 会覆盖为同一值。
     app.state.session_secret = session_secret
     # 前端构建产物由 Vite 输出到 frontend/dist；访问 /ui 即可打开 React 工作台。

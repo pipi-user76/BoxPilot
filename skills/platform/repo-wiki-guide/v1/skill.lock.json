@@ -1,0 +1,9 @@
+{
+  "name": "repo-wiki-guide",
+  "version": "v1",
+  "status": "enabled",
+  "license": "MIT",
+  "upstream_commit": null,
+  "max_steps": 6,
+  "triggers": ["架构", "怎么运行", "如何运行", "怎么通信", "数据流", "改哪些文件", "DeepWiki", "deepwiki", "代码导读", "源码结构"]
+}

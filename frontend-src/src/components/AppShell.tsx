@@ -34,6 +34,27 @@ const NAV_ITEMS: NavItem[] = [
     ),
   },
   {
+    to: '/agent.html',
+    label: '云端工作空间',
+    matchPrefixes: ['/agent.html', '/agent'],
+    icon: (
+      <svg
+        viewBox="0 0 24 24"
+        width="18"
+        height="18"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" />
+        <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" />
+      </svg>
+    ),
+  },
+  {
     to: '/kb.html',
     label: '知识库',
     matchPrefixes: ['/kb.html', '/kb'],
@@ -102,6 +123,7 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 function resolveTitle(pathname: string): string {
+  if (pathname.startsWith('/agent')) return '云端工作空间';
   if (pathname.startsWith('/kb')) return '知识库';
   if (pathname.startsWith('/schedules')) return '定时任务';
   if (pathname.startsWith('/users')) return '账号管理';

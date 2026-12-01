@@ -1,0 +1,10 @@
+{
+  "name": "repository-capability-research",
+  "version": "v1",
+  "status": "enabled",
+  "source": "boxpilot-native",
+  "upstream_commit": null,
+  "license": "MIT",
+  "max_steps": 4,
+  "dependencies": ["python3"]
+}

@@ -15,6 +15,7 @@ from backend.models import (
     KbAskRequest,
     KbAnswer,
     KbBatchCreate,
+    KbConversationRename,
     KbDocumentCreate,
     KbDocumentRecord,
     KbDocumentSummary,
@@ -245,7 +246,7 @@ def rename_conversation(kb_id: str, conversation_id: str, payload: KbConversatio
             kb_id, _user_id(request), conversation_id, payload.title
         )
     except KnowledgeBaseError as exc:
-        raise _error(exc) from exc
+        return _error(exc)
     if not ok:
         raise HTTPException(status_code=404, detail="会话不存在")
     return {"ok": True}
@@ -256,7 +257,7 @@ def delete_conversation(kb_id: str, conversation_id: str, request: Request):
     try:
         ok = _service(request).delete_conversation(kb_id, _user_id(request), conversation_id)
     except KnowledgeBaseError as exc:
-        raise _error(exc) from exc
+        return _error(exc)
     if not ok:
         raise HTTPException(status_code=404, detail="会话不存在")
     return {"ok": True}
@@ -267,7 +268,7 @@ def conversations(kb_id: str, request: Request, limit: int = 50):
     try:
         return _service(request).conversations(kb_id, _user_id(request), limit)
     except KnowledgeBaseError as exc:
-        raise _error(exc) from exc
+        return _error(exc)
 
 
 @router.get("/kb/{kb_id}/messages", response_model=list[KbMessageRecord])

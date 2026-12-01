@@ -82,10 +82,43 @@ class Settings(BaseSettings):
     # 定时任务：后台线程按固定间隔扫描到期记录，不依赖外部 cron 服务。
     SCHEDULE_POLL_SECONDS: int = 20
     SCHEDULE_MAX_PER_TICK: int = 5
+    # 云端 Agent 工作空间与 Skill 执行配置（V2.1）
+    WORKSPACE_ROOT: Path = Path("data/workspaces")
+    SKILL_ROOT: Path = Path("skills/platform")
+    WORKSPACE_AGENT_ENABLED: bool = True
+    WORKSPACE_UPLOAD_MAX_BYTES: int = 20 * 1024 * 1024
+    # Agent Harness 6 项防线默认预算：软预算强制优雅收尾，硬预算物理兜底。
+    AGENT_SOFT_STEPS: int = 6
+    AGENT_HARD_STEPS: int = 8
+    AGENT_MAX_TOKEN_BUDGET: int = 80_000
+    AGENT_RUN_TIMEOUT_SECONDS: int = 180
+    AGENT_TOOL_TIMEOUT_SECONDS: int = 30
+    AGENT_MAX_READ_LINES: int = 150
+    AGENT_MAX_READ_CHARS: int = 5000
+    AGENT_MAX_EXEC_OUTPUT_CHARS: int = 6000
+    AGENT_LARGE_FILE_OUTLINE_BYTES: int = 20 * 1024
+    AGENT_MEMORY_MAX_CHARS: int = 6000
+    # Agent 独立模型路由（留空则回退主 LLM_* 配置；可配置 Google Gemini OpenAI 兼容端点实现高低搭配）
+    AGENT_LLM_BASE_URL: str = ""
+    AGENT_LLM_API_KEY: str = ""
+    AGENT_LLM_MODEL: str = ""
+    AGENT_FAST_MODEL: str = ""
+    # V3.1 融合演进配置：LangGraph 状态图编排、真实沙箱开关、DeepWiki 与有界深研约束
+    AGENT_USE_LANGGRAPH: bool = True
+    AGENT_USE_SANDBOX: bool = False
+    REPO_WIKI_ENABLED_DEFAULT: bool = False
+    REPO_WIKI_MAX_TRACE_STEPS: int = 6
+    DEEP_RESEARCH_MAX_HOPS: int = 2
+    DEEP_RESEARCH_MAX_SOURCES: int = 8
+    DEEP_RESEARCH_SOURCE_MAX_CHARS: int = 6000
+    # 可插拔外部搜索适配器（tavily / serper / brave；留空则走种子 URL 站内/关联页有界拓展）
+    SEARCH_PROVIDER: str = ""
+    SEARCH_API_KEY: str = ""
+    SEARCH_API_BASE_URL: str = ""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
+        env_file=Path(__file__).resolve().parents[1] / ".env",
+        env_file_encoding="utf-8-sig",
         extra="ignore",
     )
 

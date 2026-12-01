@@ -1,0 +1,49 @@
+import React, { useEffect, useRef, useState } from 'react';
+import * as echarts from 'echarts';
+
+export interface EChartsArtifactCardProps {
+  title: string;
+  jsonContent: string;
+}
+
+export const EChartsArtifactCard: React.FC<EChartsArtifactCardProps> = ({ title, jsonContent }) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [parseError, setParseError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!hostRef.current) return;
+    let option: Record<string, unknown>;
+    try {
+      option = JSON.parse(jsonContent) as Record<string, unknown>;
+      setParseError(null);
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : 'ECharts JSON 解析失败');
+      return;
+    }
+
+    const chart = echarts.init(hostRef.current);
+    try {
+      chart.setOption(option as echarts.EChartsOption);
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : '图表渲染失败');
+    }
+
+    const onResize = () => chart.resize();
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      chart.dispose();
+    };
+  }, [jsonContent]);
+
+  return (
+    <div className="ws-chart-card">
+      <div className="ws-chart-title">{title}</div>
+      {parseError ? (
+        <div className="ws-error-box">图表配置异常：{parseError}</div>
+      ) : (
+        <div ref={hostRef} className="ws-chart-canvas" />
+      )}
+    </div>
+  );
+};

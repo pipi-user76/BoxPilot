@@ -1,0 +1,10 @@
+{
+  "name": "csv-data-analyst",
+  "version": "v1",
+  "status": "enabled",
+  "source": "adapted-from-anthropics-xlsx",
+  "upstream_commit": "e4bb5d960d87126ff3b3a8af1a104b7db67560ba",
+  "license": "Apache-2.0",
+  "max_steps": 6,
+  "dependencies": ["python3"]
+}

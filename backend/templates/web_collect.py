@@ -14,6 +14,7 @@ import re
 from datetime import datetime, timezone
 from urllib.parse import urljoin
 
+from backend.agent.graphs.deep_research_graph import run_deep_research_graph
 from backend.config import settings
 from backend.extract import extract_article
 from backend.llm import LLMError, llm_client
@@ -21,6 +22,8 @@ from backend.sandbox_client import SandboxAdapter
 from backend.storage import ArtifactSpec
 from backend.templates.base import StepDefinition, StepExecutionError, StepOutcome, TaskContext
 from backend.templates.url_guard import validate_public_url_step
+from backend.validation import ValidationFailure, validate_public_url
+from backend.web_search import SearchProvider, default_search_provider
 
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 _WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9'-]*")
@@ -173,17 +176,62 @@ class WebDigestTemplate:
 
     name = "WEB_DIGEST"
 
-    def __init__(self, sandbox: SandboxAdapter, timeout_s: int | None = None, llm=None) -> None:
+    def __init__(
+        self,
+        sandbox: SandboxAdapter,
+        timeout_s: int | None = None,
+        llm=None,
+        fast_llm=None,
+        search_provider: SearchProvider | None = None,
+    ) -> None:
         self.sandbox = sandbox
         self.timeout_s = timeout_s or settings.WEB_ACCEPTANCE_TIMEOUT_SECONDS
         self.llm = llm if llm is not None else llm_client
+        self.fast_llm = fast_llm if fast_llm is not None else self.llm
+        self.search_provider = search_provider or default_search_provider
         self.steps = (
-            StepDefinition("校验网页地址", validate_public_url_step),
+            StepDefinition("校验网页地址", self._validate_step),
             StepDefinition("打开网页", self._open_page),
             StepDefinition("提取正文与条目", self._extract_article),
             StepDefinition("截取整页截图", self._capture_screenshot),
             StepDefinition("生成整理报告", self._write_report),
         )
+
+    @staticmethod
+    def _is_deep_research(context: TaskContext) -> bool:
+        return str(context.params.get("mode") or "").strip().lower() == "deep_research"
+
+    def _validate_step(self, context: TaskContext) -> StepOutcome:
+        if not self._is_deep_research(context):
+            return validate_public_url_step(context)
+
+        goal = str(context.params.get("research_goal") or context.params.get("goal_custom") or "").strip()
+        if not goal:
+            raise StepExecutionError("VALIDATION_ERROR", "深度研究模式必须填写研究目标（research_goal）")
+
+        raw_urls: list[str] = []
+        if isinstance(context.params.get("urls"), list):
+            raw_urls.extend(str(u).strip() for u in context.params["urls"] if str(u).strip())
+        single = str(context.params.get("url") or "").strip()
+        if single and single not in raw_urls:
+            raw_urls.insert(0, single)
+
+        safe_urls: list[str] = []
+        for raw in raw_urls[: settings.DEEP_RESEARCH_MAX_SOURCES]:
+            try:
+                safe_urls.append(validate_public_url(raw))
+            except ValidationFailure as exc:
+                raise StepExecutionError("VALIDATION_ERROR", f"种子网页地址不可用：{exc}") from exc
+
+        if not safe_urls and not self.search_provider.available():
+            raise StepExecutionError(
+                "VALIDATION_ERROR",
+                "当前未配置外部搜索接口，深度研究模式请至少提供 1 个公网种子 URL（1–5 个）。",
+            )
+        context.state["research_goal"] = goal
+        context.state["seed_urls"] = safe_urls
+        context.state["url"] = safe_urls[0] if safe_urls else ""
+        return StepOutcome(output=f"深度研究参数校验通过：目标已确认，种子来源 {len(safe_urls)} 个")
 
     def _validate_url(self, context: TaskContext) -> StepOutcome:
         """保留旧方法名，实际委托给共用的公网地址校验。"""
@@ -191,6 +239,8 @@ class WebDigestTemplate:
 
     def _open_page(self, context: TaskContext) -> StepOutcome:
         """打开页面并记录标题、HTTP 状态和加载耗时。"""
+        if self._is_deep_research(context):
+            return StepOutcome(output="有界深度研究模式：将由状态图执行多源安全抓取与交叉核验")
         result = self.sandbox.navigate(context.state["url"], timeout_s=self.timeout_s)
         if not result["success"]:
             error = result["error"]
@@ -205,7 +255,9 @@ class WebDigestTemplate:
         return StepOutcome(output=f"页面已打开，标题：{context.state['title'] or '未获取到标题'}")
 
     def _extract_article(self, context: TaskContext) -> StepOutcome:
-        """先尝试结构化抽取；列表页产出条目表，普通页面退回正文整理。"""
+        """先尝试结构化抽取；列表页产出条目表，普通页面退回正文整理；深度研究模式运行有界深研状态图。"""
+        if self._is_deep_research(context):
+            return self._run_deep_research(context)
         items, selector = self._extract_items()
         if items:
             # 通用 li 组也会命中教程页的侧栏/标题链接；只有过半条目带商品信号时
@@ -374,7 +426,70 @@ class WebDigestTemplate:
             artifacts=[article_spec, json_spec, csv_spec],
         )
 
+    def _run_deep_research(self, context: TaskContext) -> StepOutcome:
+        """有界 Deep Research：安全并发采集 ≤8 源、≤2 跳、证据抽取与观点级引用核验。"""
+        def _fetch_one(target_url: str) -> dict:
+            nav = self.sandbox.navigate(target_url, timeout_s=min(45, self.timeout_s))
+            if not nav.get("success"):
+                err = (nav.get("error") or {}).get("message") or "页面打开失败"
+                return {"title": target_url, "markdown": "", "links": [], "error": err}
+            nav_data = nav.get("data") or {}
+            title = str(nav_data.get("title") or target_url).strip()
+            html = ""
+            if hasattr(self.sandbox, "get_page_html"):
+                hr = self.sandbox.get_page_html(settings.EXTRACT_MAX_HTML)
+                if hr.get("success"):
+                    html = str((hr.get("data") or {}).get("html") or "")
+            markdown = ""
+            links: list[str] = []
+            if html:
+                ext = extract_article(html, target_url)
+                markdown = str(ext.get("markdown") or "")
+                for m in re.finditer(r'href=["\'](https?://[^"\']+)["\']', html, re.I):
+                    cand = m.group(1).strip()
+                    if cand not in links:
+                        links.append(cand)
+                    if len(links) >= 12:
+                        break
+            if not markdown:
+                mr = self.sandbox.get_page_markdown()
+                if mr.get("success"):
+                    markdown = str((mr.get("data") or {}).get("markdown") or "").strip()
+            if not markdown:
+                tr = self.sandbox.get_page_text()
+                if tr.get("success"):
+                    markdown = str((tr.get("data") or {}).get("text") or "").strip()
+            for m in _MD_LINK.finditer(markdown):
+                cand = m.group(2).strip()
+                if cand.startswith(("http://", "https://")) and cand not in links:
+                    links.append(cand)
+            return {"title": title, "markdown": _tidy_markdown(markdown), "links": links[:12], "error": ""}
+
+        res = run_deep_research_graph(
+            research_goal=context.state["research_goal"],
+            seed_urls=list(context.state.get("seed_urls") or []),
+            fetch_url_fn=_fetch_one,
+            strong_llm=self.llm,
+            fast_llm=self.fast_llm,
+            search_provider=self.search_provider,
+            max_hops=int(context.params.get("max_hops") or settings.DEEP_RESEARCH_MAX_HOPS),
+            max_sources=int(context.params.get("max_sources") or settings.DEEP_RESEARCH_MAX_SOURCES),
+            thread_id=f"web-research-{context.task_id}",
+        )
+        context.state["deep_research"] = res
+        source_specs: list[ArtifactSpec] = []
+        for idx, src in enumerate(res["sources"], start=1):
+            header = f"# [{idx}] {src['title']}\n\n> 来源：{src['url']}\n> 跳数：hop={src.get('hop', 0)}\n\n---\n\n"
+            sp = context.artifact_store.write_text(context.task_id, f"source-{idx}.md", header + (src.get("markdown") or ""))
+            source_specs.append(sp)
+        return StepOutcome(
+            output=f"有界深度研究采集完成：拆解 {len(res['sub_questions'])} 个子问题，有效来源 {len(res['sources'])} 篇",
+            artifacts=source_specs,
+        )
+
     def _capture_screenshot(self, context: TaskContext) -> StepOutcome:
+        if self._is_deep_research(context):
+            return StepOutcome(output="深度研究模式已保存全部来源正文，跳过单页截图")
         """保存整页截图，页面较长时也能在预览中看到完整内容。"""
         task_dir = context.artifact_store.ensure_task_dir(context.task_id)
         screenshot_path = task_dir / "screenshot.png"
@@ -457,7 +572,61 @@ class WebDigestTemplate:
         return text[:18] or "网页资料整理"
 
     def _write_report(self, context: TaskContext) -> StepOutcome:
-        """生成轻量元数据报告；正文本身在 article.md，截图在 screenshot.png。"""
+        """生成轻量元数据报告；正文本身在 article.md，截图在 screenshot.png；深度研究模式输出 research-report.md。"""
+        if self._is_deep_research(context):
+            res = context.state["deep_research"]
+            goal = context.state["research_goal"]
+            report_md = res["report_markdown"]
+            report_spec = context.artifact_store.write_text(context.task_id, "research-report.md", report_md)
+            evidence_payload = {
+                "mode": "deep_research",
+                "research_goal": goal,
+                "sub_questions": res["sub_questions"],
+                "sources": [
+                    {"index": idx, "title": s["title"], "url": s["url"], "hop": s.get("hop", 0), "excerpt": s.get("excerpt", "")}
+                    for idx, s in enumerate(res["sources"], start=1)
+                ],
+                "gaps": res["gaps"],
+                "citation_audit": res["citation_audit"],
+                "degraded": res["degraded"],
+                "error": res["error"],
+                "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            ev_spec = context.artifact_store.write_text(
+                context.task_id,
+                "research-evidence.json",
+                json.dumps(evidence_payload, ensure_ascii=False, indent=2),
+            )
+            digest_spec = context.artifact_store.write_text(
+                context.task_id,
+                "web-digest.json",
+                json.dumps(evidence_payload, ensure_ascii=False, indent=2),
+            )
+            words = _count_words(report_md)
+            conclusion = _brief_text(report_md, limit=260) or f"完成「{goal}」有界深度研究，覆盖 {len(res['sources'])} 篇来源。"
+            return StepOutcome(
+                output=f"有界深度研究报告已生成：{len(res['sources'])} 篇来源，{words} 词",
+                artifacts=[report_spec, ev_spec, digest_spec],
+                result={
+                    "kind": "web_digest",
+                    "mode": "deep_research",
+                    "message": "有界深度研究完成",
+                    "title": f"深度研究：{goal[:40]}",
+                    "label": f"深研 · {goal[:18]}",
+                    "url": context.state.get("url") or "",
+                    "research_goal": goal,
+                    "sub_questions": res["sub_questions"],
+                    "source_count": len(res["sources"]),
+                    "citation_audit": res["citation_audit"],
+                    "words": words,
+                    "reading_time_minutes": max(1, round(words / 250)),
+                    "extraction": "deep_research",
+                    "conclusion": conclusion,
+                    "degraded": bool(res["degraded"]),
+                    "summary_error": res["error"] or None,
+                    "excerpt": conclusion,
+                },
+            )
         markdown = context.state["article"]
         words = _count_words(markdown)
         reading_minutes = max(1, round(words / 300))

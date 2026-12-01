@@ -212,6 +212,11 @@ class SandboxTimeoutTests(unittest.TestCase):
         self.assertNotIn(b"\r", raw)
         self.assertIn(b"fast_probe()", raw)
 
+    def test_loopback_sandbox_bypasses_system_proxy(self) -> None:
+        adapter = SandboxAdapter(base_url="http://127.0.0.1:8080", work_root="/home/gem/boxpilot")
+        raw_httpx = adapter.client._client_wrapper.httpx_client.httpx_client
+        self.assertFalse(raw_httpx._trust_env)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ import shlex
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from agent_sandbox import Sandbox
@@ -53,7 +54,18 @@ class SandboxAdapter:
             )
             + 30
         )
-        self.client = Sandbox(base_url=self.base_url, timeout=self.client_timeout_s)
+        # 本地回环沙箱绝不走系统代理（避免 Windows 系统代理劫持 127.0.0.1:8080 返回 502）。
+        parsed_host = (urlparse(self.base_url).hostname or "").strip().lower()
+        httpx_client = (
+            httpx.Client(timeout=self.client_timeout_s, trust_env=False)
+            if parsed_host in {"127.0.0.1", "localhost", "::1"}
+            else None
+        )
+        self.client = Sandbox(
+            base_url=self.base_url,
+            timeout=self.client_timeout_s,
+            httpx_client=httpx_client,
+        )
 
     def health(self) -> dict[str, Any]:
         """探测沙箱服务并返回环境摘要，不暴露完整敏感配置。"""

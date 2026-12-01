@@ -10,6 +10,7 @@ htmlcov/
 .vscode/
 data/boxpilot.db*
 data/artifacts/
+data/workspaces/
 artifacts/*
 !artifacts/.gitkeep
 *.log
@@ -18,4 +19,5 @@ logs/
 runtime/
 frontend-src/node_modules/
 frontend-src/.vitest/
+~$*.docx
 

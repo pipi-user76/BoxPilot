@@ -10,6 +10,7 @@ import { CreateTaskPage } from './pages/CreateTaskPage';
 import { KbPage } from './pages/KbPage';
 import { SchedulesPage } from './pages/SchedulesPage';
 import { UsersPage } from './pages/UsersPage';
+import { WorkspacePage } from './pages/WorkspacePage';
 
 const WorkspaceRedirect: React.FC = () => {
   const [searchParams] = useSearchParams();
@@ -46,6 +47,9 @@ export const AppRoutes: React.FC = () => (
 
       <Route path="/kb.html" element={<KbPage />} />
       <Route path="/kb" element={<KbPage />} />
+
+      <Route path="/agent.html" element={<WorkspacePage />} />
+      <Route path="/agent" element={<WorkspacePage />} />
 
       <Route path="/schedules.html" element={<SchedulesPage />} />
       <Route path="/schedules" element={<SchedulesPage />} />

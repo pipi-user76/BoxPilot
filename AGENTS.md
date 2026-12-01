@@ -4,9 +4,10 @@
 
 ## 项目概述与核心原则
 
-BoxPilot 是基于 **AIO Sandbox** 的轻量任务执行工作台，包含以下核心模块：
-- 任务类型：`WEB_DIGEST`（网页资料整理）、`WEB_COMPARE`（多网页对比）、`CSV_ANALYSIS`（CSV 数据分析）、`REPO_CHECK`（代码仓库体检）、`WEB_ACCEPTANCE`（网页检查与验收）
-- 平台能力：知识库（Chroma + SQLite FTS5 混合检索 RAG）、定时任务与站内通知、用户账号与鉴权、产物持久化与打包下载
+BoxPilot 是基于 **AIO Sandbox** 的轻量任务执行与云端 Agent 协作工作台，采用「确定性工作流 + 受控智能探索」双模式架构，包含以下核心模块：
+- 确定性任务类型：`WEB_DIGEST`（网页资料整理，支持单页导读/字段提取/有界深度研究三档）、`WEB_COMPARE`（多网页对比，含维度自动补全与来源引用核验）、`CSV_ANALYSIS`（CSV 数据分析）、`REPO_CHECK`（代码仓库体检，支持可选 6 步轻量 DeepWiki 架构导读与路径引用校验）、`WEB_ACCEPTANCE`（网页检查与验收）
+- 云端 Agent 工作空间（V3.1）：基于 **LangGraph StateGraph + SqliteSaver（复用 `boxpilot.db`）× V2.1 六项 Harness 防线**，提供 L0(`memory.md`) / L1(`catalog.jsonl`) / L2(`wiki/*.md`) / L3(`sources/` & `artifacts/`) 四层统一知识空间、6 个按需渐进披露平台 Skill 及 `ToolGateway`（含 `kb_search`、`repo_scan`、`web_fetch_guarded`、`web_search_optional`）
+- 平台能力：既有知识库（Chroma + SQLite FTS5 混合检索 RAG，通过 `kb_search` 与云端工作空间双轨互通）、定时任务与站内通知、用户账号与鉴权、产物持久化与打包下载
 
 核心设计红线：
 - **执行与 AI 解读解耦**：检查结论与观测数据必须由确定性规则和实际采集结果生成；AI 仅用于解读、导读与追问，**不得**在问答中重新访问外部网页或篡改检查结论。
@@ -16,7 +17,7 @@ BoxPilot 是基于 **AIO Sandbox** 的轻量任务执行工作台，包含以下
 
 ## 技术栈与目录结构
 
-- **后端**：Python 3.13、`uv` + `uv.lock`、FastAPI、Uvicorn、Pydantic / `pydantic-settings`、SQLite（schema v10, WAL）、ChromaDB、APScheduler、trafilatura、pypdf
+- **后端**：Python 3.13、`uv` + `uv.lock`、FastAPI、Uvicorn、Pydantic / `pydantic-settings`、SQLite（schema v10, WAL）、LangGraph + `langgraph-checkpoint-sqlite`、ChromaDB、APScheduler、trafilatura、pypdf
 - **前端**：React 19 + TypeScript 5.8 + Vite 6 + React Router 7 + ECharts 5.6 + Vitest 3 / React Testing Library（源码位于 `frontend-src/`，生产产物构建至 `frontend/dist/`，由 FastAPI `/ui/` 提供 SPA 静态托管）
 - **沙箱**：Docker AIO Sandbox 1.11.0；新版网页检查使用容器内独立 Playwright 1.56.0 虚拟环境（`/home/gem/boxpilot-inspection-venv`）
 

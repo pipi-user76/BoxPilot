@@ -1,0 +1,9 @@
+{
+  "name": "web-deep-research",
+  "version": "v1",
+  "status": "enabled",
+  "license": "MIT",
+  "upstream_commit": null,
+  "max_steps": 6,
+  "triggers": ["深度研究", "深研", "DeepResearch", "deep research", "行业调研", "技术选型", "多源交叉验证", "专题研究"]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "task-evidence-investigator",
+  "version": "v1",
+  "status": "enabled",
+  "source": "adapted-from-superpowers",
+  "upstream_commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+  "license": "MIT",
+  "max_steps": 6,
+  "dependencies": ["python3"]
+}

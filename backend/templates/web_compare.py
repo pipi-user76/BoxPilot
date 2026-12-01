@@ -200,6 +200,27 @@ class WebCompareTemplate:
                 "多页对比需要调用大模型做归纳分析，请先在 .env 配置 LLM_API_KEY 再重试。",
             )
 
+        # 未填对比维度时自动基于来源主题建议 4-5 个核心维度（无 LLM 时走默认维度）
+        user_dims = context.params.get("dimensions")
+        if not user_dims and pages:
+            try:
+                titles_preview = "\n".join(f"[{p['index']}] {p['title']}" for p in pages[:8])
+                sug = self.llm.chat(
+                    [
+                        {"role": "system", "content": "请根据待对比页面主题提炼 4-5 个最关键的横向对比维度，用中文顿号分隔输出一行，不要解释。"},
+                        {"role": "user", "content": titles_preview},
+                    ],
+                    max_tokens=80,
+                    timeout=20,
+                    retries=0,
+                )
+                auto_dims = [d.strip() for d in re.split(r"[、,，\n]+", (sug.text or "").strip()) if d.strip()][:6]
+                if len(auto_dims) >= 2:
+                    dims = auto_dims
+                    context.state["dimensions"] = dims
+            except Exception:  # noqa: BLE001
+                pass
+
         # 单次请求只带每页压缩后的摘要，避免长上下文导致网关直接断连。
         blocks = []
         for page in pages:
@@ -275,6 +296,15 @@ class WebCompareTemplate:
             for p in pages
         ]
         payload["dimensions"] = context.state["dimensions"]
+        cited = sorted({int(m) for m in re.findall(r"\[(\d{1,2})\]", payload.get("report") or "")})
+        valid_cites = [idx for idx in cited if 1 <= idx <= len(pages)]
+        invalid_cites = [idx for idx in cited if idx < 1 or idx > len(pages)]
+        payload["citation_audit"] = {
+            "source_count": len(pages),
+            "cited_indices": valid_cites,
+            "invalid_indices": invalid_cites,
+            "passed": len(invalid_cites) == 0,
+        }
 
         store = context.artifact_store
         extra_specs = []

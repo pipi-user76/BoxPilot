@@ -106,6 +106,24 @@ class LLMTests(unittest.TestCase):
             client.chat([{"role": "user", "content": "hi"}])
         self.assertEqual(caught.exception.code, "LLM_NOT_CONFIGURED")
 
+    def test_chat_with_tools_falls_back_on_http_error(self) -> None:
+        client = LLMClient(base_url="http://fake", api_key="k", model="primary-bad", max_retries=0)
+        called_models: list[str] = []
+
+        def fake_post(self_obj, path, payload, *, timeout=None, retries=None):
+            called_models.append(payload["model"])
+            if payload["model"] == "primary-bad":
+                raise LLMError("LLM_HTTP_ERROR", "model not found", status=400)
+            return _chat_body("fallback ok")
+
+        with (
+            mock.patch.object(settings, "LLM_FALLBACK_MODEL", "qwen-plus"),
+            mock.patch.object(LLMClient, "_post", fake_post),
+        ):
+            result = client.chat_with_tools([{"role": "user", "content": "hi"}])
+        self.assertEqual(result.text, "fallback ok")
+        self.assertEqual(called_models, ["primary-bad", "qwen-plus"])
+
 
 if __name__ == "__main__":
     unittest.main()

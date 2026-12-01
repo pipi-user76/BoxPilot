@@ -201,6 +201,7 @@ describe('CreateTaskPage', () => {
           repo_url: 'demo://python',
           install_deps: false,
           allow_version_mismatch: true,
+          generate_wiki: true,
         },
       });
     });

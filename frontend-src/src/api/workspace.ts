@@ -1,0 +1,178 @@
+import type {
+  AgentArtifactRecord,
+  AgentRunCreatePayload,
+  AgentRunRecord,
+  SkillMetaRecord,
+  WorkspaceMemoryRecord,
+  WorkspaceRecord,
+  WorkspaceResourceRecord,
+  WorkspaceRunCheckpointRecord,
+  WorkspaceWikiPageRecord,
+} from '../types';
+import { apiRequest, triggerUnauthorized } from './client';
+
+export interface WorkspaceStreamEvent {
+  event: string;
+  data: Record<string, unknown>;
+}
+
+export const workspaceApi = {
+  list: () => apiRequest<WorkspaceRecord[]>('/workspaces'),
+
+  create: (name: string, description = '') =>
+    apiRequest<WorkspaceRecord>('/workspaces', {
+      method: 'POST',
+      body: { name, description },
+    }),
+
+  listResources: (workspaceId: string) =>
+    apiRequest<WorkspaceResourceRecord[]>(`/workspaces/${workspaceId}/resources`),
+
+  uploadResource: (workspaceId: string, file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return apiRequest<WorkspaceResourceRecord>(`/workspaces/${workspaceId}/resources/upload`, {
+      method: 'POST',
+      body: form,
+    });
+  },
+
+  importFromTask: (workspaceId: string, taskId: string, includeChat = true) =>
+    apiRequest<WorkspaceResourceRecord>(`/workspaces/${workspaceId}/resources/from-task`, {
+      method: 'POST',
+      body: { task_id: taskId, include_chat: includeChat },
+    }),
+
+  deleteResource: (workspaceId: string, resourceId: string) =>
+    apiRequest<void>(`/workspaces/${workspaceId}/resources/${resourceId}`, { method: 'DELETE' }),
+
+  previewResourceFile: (workspaceId: string, resourceId: string, filename: string) =>
+    apiRequest<{
+      resource_id: string;
+      filename: string;
+      kind: string;
+      size_bytes: number;
+      truncated?: boolean;
+      content: string;
+    }>(`/workspaces/${workspaceId}/resources/${resourceId}/preview`, {
+      query: { filename },
+    }),
+
+  getMemory: (workspaceId: string) =>
+    apiRequest<WorkspaceMemoryRecord>(`/workspaces/${workspaceId}/memory`),
+
+  updateMemory: (workspaceId: string, content: string) =>
+    apiRequest<WorkspaceMemoryRecord>(`/workspaces/${workspaceId}/memory`, {
+      method: 'PUT',
+      body: { content },
+    }),
+
+  listWiki: (workspaceId: string) =>
+    apiRequest<WorkspaceWikiPageRecord[]>(`/workspaces/${workspaceId}/wiki`),
+
+  saveWiki: (workspaceId: string, slug: string, content: string, title?: string) =>
+    apiRequest<WorkspaceWikiPageRecord>(`/workspaces/${workspaceId}/wiki/${encodeURIComponent(slug)}`, {
+      method: 'PUT',
+      body: { content, title },
+    }),
+
+  deleteWiki: (workspaceId: string, slug: string) =>
+    apiRequest<{ deleted: boolean; slug: string }>(
+      `/workspaces/${workspaceId}/wiki/${encodeURIComponent(slug)}`,
+      { method: 'DELETE' },
+    ),
+
+  generateWiki: (
+    workspaceId: string,
+    payload: { slug?: string; topic?: string; resource_ids?: string[] | null } = {},
+  ) =>
+    apiRequest<WorkspaceWikiPageRecord>(`/workspaces/${workspaceId}/wiki/generate`, {
+      method: 'POST',
+      body: { slug: payload.slug || 'overview', topic: payload.topic || '', resource_ids: payload.resource_ids ?? null },
+    }),
+
+  getRunCheckpoint: (workspaceId: string, runId: string) =>
+    apiRequest<WorkspaceRunCheckpointRecord>(`/workspaces/${workspaceId}/runs/${runId}/checkpoint`),
+
+  listSkills: (workspaceId: string) =>
+    apiRequest<SkillMetaRecord[]>(`/workspaces/${workspaceId}/skills`),
+
+  listRuns: (workspaceId: string, conversationId?: string) =>
+    apiRequest<AgentRunRecord[]>(`/workspaces/${workspaceId}/runs`, {
+      query: conversationId ? { conversation_id: conversationId } : undefined,
+    }),
+
+  cancelRun: (workspaceId: string, runId: string) =>
+    apiRequest<{ cancelled: boolean; run_id: string }>(
+      `/workspaces/${workspaceId}/runs/${runId}/cancel`,
+      { method: 'POST' },
+    ),
+
+  listArtifacts: (workspaceId: string) =>
+    apiRequest<AgentArtifactRecord[]>(`/workspaces/${workspaceId}/artifacts`),
+
+  artifactDownloadUrl: (workspaceId: string, artifactId: string) =>
+    `/workspaces/${workspaceId}/artifacts/${artifactId}/download`,
+
+  artifactContent: (workspaceId: string, artifactId: string) =>
+    apiRequest<{
+      artifact: AgentArtifactRecord;
+      content: string;
+      truncated?: boolean;
+      is_binary: boolean;
+    }>(`/workspaces/${workspaceId}/artifacts/${artifactId}/content`),
+
+  async streamRun(
+    workspaceId: string,
+    payload: AgentRunCreatePayload,
+    onEvent: (ev: WorkspaceStreamEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const res = await fetch(`/workspaces/${workspaceId}/runs/stream`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (res.status === 401) {
+      triggerUnauthorized();
+      throw new Error('登录已过期，请重新登录');
+    }
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => '');
+      throw new Error(text || `运行失败（HTTP ${res.status}）`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let currentEvent = 'message';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() || '';
+      for (const block of blocks) {
+        let evName = currentEvent;
+        const dataLines: string[] = [];
+        for (const rawLine of block.split('\n')) {
+          const line = rawLine.trim();
+          if (line.startsWith('event:')) {
+            evName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trim());
+          }
+        }
+        if (dataLines.length > 0) {
+          try {
+            const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+            onEvent({ event: evName, data: parsed });
+          } catch {
+            onEvent({ event: evName, data: { raw: dataLines.join('\n') } });
+          }
+        }
+      }
+    }
+  },
+};

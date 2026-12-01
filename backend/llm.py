@@ -39,12 +39,46 @@ class LLMError(RuntimeError):
 
 
 @dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+    raw_arguments: str = ""
+
+
+@dataclass
 class ChatResult:
     text: str
-    model: str
+    model: str = ""
     usage: dict[str, int] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    finish_reason: str = ""
 
+
+
+def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
+    """提取模型接口 HTTP 错误响应中的简短原因，方便定位模型名或鉴权问题。"""
+    try:
+        raw = exc.read().decode("utf-8", errors="ignore").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or err.get("code") or "").strip()
+                if msg:
+                    return msg[:220]
+            msg = str(parsed.get("message") or "").strip()
+            if msg:
+                return msg[:220]
+    except json.JSONDecodeError:
+        pass
+    return " ".join(raw.split())[:220]
 
 
 def _loads_json_object(text: str) -> dict[str, Any] | None:
@@ -206,6 +240,121 @@ class LLMClient:
             raise LLMError("LLM_BAD_JSON", "模型没有返回合法 JSON")
         return parsed
 
+    def chat_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        retries: int | None = None,
+    ) -> ChatResult:
+        """支持 OpenAI 协议原生 Function Calling（tools / tool_calls / cached_tokens 统计）。"""
+        if not self.api_key:
+            raise LLMError("LLM_NOT_CONFIGURED", "未配置 LLM_API_KEY")
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": settings.LLM_MAX_OUTPUT_TOKENS if max_tokens is None else max_tokens,
+        }
+        effective_temperature = settings.LLM_TEMPERATURE if temperature is None else temperature
+        if effective_temperature is not None:
+            payload["temperature"] = effective_temperature
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
+        try:
+            body = self._post("/chat/completions", payload, timeout=timeout, retries=retries)
+        except Exception as exc:
+            code = exc.code if isinstance(exc, LLMError) else "LLM_UNAVAILABLE"
+            fallback = (settings.LLM_FALLBACK_MODEL or "").strip()
+            if (
+                self._transport is None
+                and fallback
+                and fallback != self.model
+                and code in {"LLM_UNAVAILABLE", "LLM_HTTP_ERROR"}
+            ):
+                logger.warning("llm_tools_fallback model=%s from=%s reason=%s", fallback, self.model, code)
+                return LLMClient(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    model=fallback,
+                    embedding_model=self.embedding_model,
+                    timeout=self.timeout,
+                    max_retries=self.max_retries,
+                    sleep=self._sleep,
+                ).chat_with_tools(
+                    messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                    retries=retries,
+                )
+            if isinstance(exc, LLMError):
+                raise
+            raise LLMError(code, str(exc) or "模型服务不可用") from exc
+        try:
+            choice_obj = body["choices"][0]
+            message = choice_obj["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMError("LLM_BAD_RESPONSE", "模型返回结构不完整") from exc
+
+        content = str(message.get("content") or "").strip()
+        raw_calls = message.get("tool_calls") or []
+        parsed_calls: list[ToolCall] = []
+        for idx, item in enumerate(raw_calls):
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") or {}
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            call_id = str(item.get("id") or f"call_{idx + 1}")
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, dict):
+                args_dict = raw_args
+                raw_args_str = json.dumps(raw_args, ensure_ascii=False)
+            else:
+                raw_args_str = str(raw_args or "{}")
+                loaded = _loads_json_object(raw_args_str)
+                args_dict = loaded if isinstance(loaded, dict) else {}
+            parsed_calls.append(
+                ToolCall(id=call_id, name=name, arguments=args_dict, raw_arguments=raw_args_str)
+            )
+
+        raw_usage = body.get("usage") or {}
+        usage: dict[str, int] = {
+            key: int(value) for key, value in raw_usage.items() if isinstance(value, int)
+        }
+        # 提取 OpenAI / Gemini 兼容格式的 prompt_tokens_details.cached_tokens
+        prompt_details = raw_usage.get("prompt_tokens_details")
+        if isinstance(prompt_details, dict) and isinstance(prompt_details.get("cached_tokens"), int):
+            usage["cached_tokens"] = int(prompt_details["cached_tokens"])
+
+        result = ChatResult(
+            text=content,
+            model=str(body.get("model") or self.model),
+            usage=usage,
+            raw=body,
+            tool_calls=parsed_calls,
+            finish_reason=str(choice_obj.get("finish_reason") or ""),
+        )
+        logger.info(
+            "llm_chat_with_tools",
+            extra={
+                "model": result.model,
+                "prompt_tokens": result.usage.get("prompt_tokens", 0),
+                "completion_tokens": result.usage.get("completion_tokens", 0),
+                "cached_tokens": result.usage.get("cached_tokens", 0),
+                "tool_calls": len(parsed_calls),
+            },
+        )
+        return result
+
     # ---------- 向量 ----------
 
     def embed(
@@ -253,6 +402,7 @@ class LLMClient:
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
             method="POST",
         )
+        yielded_any = False
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 for raw in response:
@@ -271,12 +421,29 @@ class LLMClient:
                         continue
                     piece = choices[0].get("delta") or {}
                     if piece.get("reasoning_content"):
+                        yielded_any = True
                         yield {"type": "reasoning", "text": piece["reasoning_content"]}
                     if piece.get("content"):
+                        yielded_any = True
                         yield {"type": "content", "text": piece["content"]}
         except urllib.error.HTTPError as exc:
             code = "LLM_RATE_LIMITED" if exc.code == 429 else "LLM_HTTP_ERROR"
-            raise LLMError(code, f"模型服务返回 {exc.code}", status=exc.code) from exc
+            detail = _extract_http_error_detail(exc)
+            fallback = (settings.LLM_FALLBACK_MODEL or "").strip()
+            if not yielded_any and fallback and fallback != self.model and code == "LLM_HTTP_ERROR":
+                logger.warning("llm_stream_fallback model=%s from=%s status=%s", fallback, self.model, exc.code)
+                yield from LLMClient(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    model=fallback,
+                    embedding_model=self.embedding_model,
+                    timeout=self.timeout,
+                    max_retries=self.max_retries,
+                    sleep=self._sleep,
+                ).chat_stream_events(messages, max_tokens=max_tokens)
+                return
+            suffix = f"（{detail}）" if detail else ""
+            raise LLMError(code, f"模型服务返回 {exc.code}{suffix}", status=exc.code) from exc
         except TimeoutError as exc:
             raise LLMError("LLM_TIMEOUT", "模型调用超时") from exc
         except urllib.error.URLError as exc:
@@ -333,7 +500,9 @@ class LLMClient:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             code = "LLM_RATE_LIMITED" if exc.code == 429 else "LLM_HTTP_ERROR"
-            raise LLMError(code, f"模型服务返回 {exc.code}", status=exc.code) from exc
+            detail = _extract_http_error_detail(exc)
+            suffix = f"（{detail}）" if detail else ""
+            raise LLMError(code, f"模型服务返回 {exc.code}{suffix}", status=exc.code) from exc
         except TimeoutError as exc:
             raise LLMError("LLM_TIMEOUT", "模型调用超时") from exc
         except urllib.error.URLError as exc:
