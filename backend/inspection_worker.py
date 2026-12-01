@@ -53,6 +53,8 @@ def run(cfg, destination):
             "timezone": "UTC",
         }
         try:
+            # 跨 desktop / performance 采样 / mobile 复用 DNS 校验缓存，避免重复阻塞 getaddrinfo。
+            hosts = {}
 
             def observe(name, viewport, diagnostic=True, screenshot=None):
                 if time.monotonic() > deadline:
@@ -77,7 +79,6 @@ def run(cfg, destination):
                 }
                 seen = {}
                 pending = {}
-                hosts = {}
 
                 def guard(route):
                     p = urlsplit(route.request.url)
@@ -92,21 +93,24 @@ def run(cfg, destination):
                             p.port or (443 if p.scheme == "https" else 80),
                         )
                         if key not in hosts:
-                            ips = [
-                                x[4][0]
-                                for x in socket.getaddrinfo(
-                                    *key, type=socket.SOCK_STREAM
+                            try:
+                                ips = [
+                                    x[4][0]
+                                    for x in socket.getaddrinfo(
+                                        *key, type=socket.SOCK_STREAM
+                                    )
+                                ]
+                                hosts[key] = bool(ips) and all(
+                                    ipaddress.ip_address(x).is_global
+                                    or (
+                                        cfg.get("trust_proxy_dns")
+                                        and ipaddress.ip_address(x)
+                                        in ipaddress.ip_network("198.18.0.0/15")
+                                    )
+                                    for x in ips
                                 )
-                            ]
-                            hosts[key] = bool(ips) and all(
-                                ipaddress.ip_address(x).is_global
-                                or (
-                                    cfg.get("trust_proxy_dns")
-                                    and ipaddress.ip_address(x)
-                                    in ipaddress.ip_network("198.18.0.0/15")
-                                )
-                                for x in ips
-                            )
+                            except OSError:
+                                hosts[key] = False
                         if not hosts[key]:
                             raise ValueError("拒绝内网地址")
                         route.continue_()
@@ -284,6 +288,10 @@ def run(cfg, destination):
                         item.pop("started", None)
                         if item["status"] is None and not item["error"]:
                             item["error"] = "观察结束时请求尚未完成"
+                    try:
+                        context.unroute("**/*")
+                    except Exception:  # noqa: BLE001 - 关闭前解绑路由防止残留回调竞争
+                        pass
                     context.close()
                 return d
 

@@ -45,12 +45,24 @@ class SandboxAdapter:
         self.base_url = base_url or settings.SANDBOX_URL
         self.work_root = work_root or settings.SANDBOX_WORK_ROOT
         self.default_timeout_s = default_timeout_s or settings.SANDBOX_TIMEOUT_SECONDS
-        self.client = Sandbox(base_url=self.base_url)
+        self.client_timeout_s = (
+            max(
+                self.default_timeout_s,
+                settings.STEP_TIMEOUT_SECONDS,
+                settings.REPO_INSTALL_TIMEOUT_SECONDS,
+            )
+            + 30
+        )
+        self.client = Sandbox(base_url=self.base_url, timeout=self.client_timeout_s)
 
     def health(self) -> dict[str, Any]:
         """探测沙箱服务并返回环境摘要，不暴露完整敏感配置。"""
         try:
-            response = self.client.sandbox.get_context()
+            response = self.client.sandbox.get_context(
+                request_options={
+                    "timeout_in_seconds": max(1, int(settings.SANDBOX_HEALTH_TIMEOUT_SECONDS))
+                }
+            )
             if not response.success:
                 return self._failure("SANDBOX_UNAVAILABLE", response.message or "sandbox health check failed")
             context = response.data if isinstance(response.data, str) else str(response.data)
@@ -132,7 +144,12 @@ class SandboxAdapter:
             mkdir = self._exec_raw(f"mkdir -p {shlex.quote(str(parent))}", exec_dir="/home/gem", timeout_s=15)
             if not mkdir["success"]:
                 return mkdir
-            response = self.client.file.write_file(file=str(remote_path), content=content, encoding="utf-8")
+            response = self.client.file.write_file(
+                file=str(remote_path),
+                content=content,
+                encoding="utf-8",
+                request_options={"timeout_in_seconds": max(30, int(self.default_timeout_s))},
+            )
             if not response.success:
                 return self._failure("INTERNAL_ERROR", response.message or "file write failed")
             return {"success": True, "data": {"path": str(remote_path)}, "error": None}
@@ -144,7 +161,10 @@ class SandboxAdapter:
         try:
             relative = safe_relative_path(relative_path)
             remote_path = PurePosixPath(self.task_workdir(task_id)) / relative
-            response = self.client.file.read_file(file=str(remote_path))
+            response = self.client.file.read_file(
+                file=str(remote_path),
+                request_options={"timeout_in_seconds": max(30, int(self.default_timeout_s))},
+            )
             if not response.success or response.data is None:
                 return self._failure("FILE_NOT_FOUND", response.message or "file read failed")
             return {"success": True, "data": {"content": response.data.content, "path": str(remote_path)}, "error": None}
@@ -170,6 +190,7 @@ class SandboxAdapter:
             response = self.client.file.upload_file(
                 file=(source.name, payload, "application/octet-stream"),
                 path=str(remote_path),
+                request_options={"timeout_in_seconds": max(60, int(self.default_timeout_s))},
             )
             if not response.success:
                 return self._failure("INTERNAL_ERROR", response.message or "file upload failed")
@@ -185,7 +206,10 @@ class SandboxAdapter:
             target = Path(local_path)
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("wb") as stream:
-                for chunk in self.client.file.download_file(path=str(remote_path)):
+                for chunk in self.client.file.download_file(
+                    path=str(remote_path),
+                    request_options={"timeout_in_seconds": max(60, int(self.default_timeout_s))},
+                ):
                     stream.write(chunk)
             size = target.stat().st_size
             if size <= 0:
@@ -198,10 +222,12 @@ class SandboxAdapter:
         """打开 HTTP/HTTPS 页面；页面加载失败不会伪装成成功。"""
         try:
             validate_http_url(url)
+            effective_timeout = timeout_s or self.default_timeout_s
             response = self.client.browser_page.navigate(
                 url=url,
                 wait_until="domcontentloaded",
-                timeout=timeout_s or self.default_timeout_s,
+                timeout=effective_timeout,
+                request_options={"timeout_in_seconds": int(effective_timeout) + 15},
             )
             if not response.success:
                 return self._failure("COMMAND_FAILED", response.message or "browser navigation failed")
@@ -283,7 +309,11 @@ class SandboxAdapter:
             target = Path(save_path)
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("wb") as stream:
-                for chunk in self.client.browser_page.screenshot(full_page=full_page, format="png"):
+                for chunk in self.client.browser_page.screenshot(
+                    full_page=full_page,
+                    format="png",
+                    request_options={"timeout_in_seconds": max(30, int(self.default_timeout_s))},
+                ):
                     stream.write(chunk)
             size = target.stat().st_size
             if size <= 0:
@@ -310,6 +340,7 @@ class SandboxAdapter:
                 hard_timeout=timeout,
                 strict=True,
                 truncate=True,
+                request_options={"timeout_in_seconds": int(timeout) + 15},
             )
             if not response.success or response.data is None:
                 return self._failure("COMMAND_FAILED", response.message or "shell command failed")
