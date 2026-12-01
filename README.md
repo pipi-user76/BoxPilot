@@ -6,9 +6,12 @@ BoxPilot 是基于 AIO Sandbox 的轻量任务执行工作台，支持网页资�
 
 ## 当前进度
 
-更新日期：**2026-11-29**。
+更新日期：**2026-12-01**。
 
-本次增量修复：网页检查器自动准备及验证独立 Playwright/Chromium 环境；工作台以同源页面容器保留模块，切换时不再重载顶层文档；新建定时任务提供四个业务类型，并补齐 CSV 输入快照与定时执行。现有报告、图表、知识库和检查规则沿用原实现。详见 [执行器、模块切换与定时 CSV](docs/runtime_navigation_schedules.md)。
+近期核心更新：
+- **前端 React + TypeScript SPA 重构**：前端从原生多页静态脚本升级为基于 **React 19 + TypeScript 5.8 + Vite 6 + React Router 7 + ECharts 5.6** 的单页工作台（源码位于 `frontend-src/`，构建产物输出至 `frontend/dist/` 并由 FastAPI `/ui/` 直接托管），兼容 `/ui/task_list.html` 等历史路径与 `/ui/tasks` 等新路径，通过持久化导航壳（`AppShell`）、统一错误边界（`ErrorBoundary`）和共享分栏组件（`SplitPane`）实现全模块无刷新切换，并补齐 15 组前端自动化测试。
+- **执行稳定性与沙箱加固**：`backend/sandbox_client.py` 为沙箱各操作显式传递请求超时，避免大文件传输、依赖安装或长步骤提前触发客户端超时；`backend/inspection_worker.py` 在桌面/性能采样/手机多视口观察间复用 DNS 校验缓存并在关闭上下文前解绑路由监听，减少重复阻塞与回调竞争；`scripts/setup_inspection_sandbox.sh` 新增快速就绪探针，避免重复启动无头浏览器。
+- **前期能力延续**：保留独立 Playwright/Chromium 网页检查环境、四类定时任务（含 CSV 输入快照）、现有报告格式、图表交互、知识库混合检索与检查规则兼容。相关专项说明见 [执行器、模块切换与定时 CSV](docs/runtime_navigation_schedules.md)。
 
 | 模块 | 当前实现 |
 |---|---|
@@ -31,13 +34,13 @@ BoxPilot 是基于 AIO Sandbox 的轻量任务执行工作台，支持网页资�
 - 定时任务、账号管理保留原有列表和弹窗，增加导航与工作区之间的宽度调节。
 - 宽度大于 **860 CSS 像素**时启用拖动分栏；窄屏使用单页详情与关闭返回。浏览器缩放也会影响 CSS 视口宽度。
 
-刷新稳定性采用共享、可重复调用的布局初始化，覆盖首次加载、刷新、浏览器返回和窗口变化；关闭详情会清理当前选择，并忽略迟到的详情请求，避免轮询重新打开详情。静态资源增加内容版本号和部署校验。实现范围见 [统一布局与部署一致性](docs/unified_layout.md)。
+刷新稳定性由共享 React 分栏组件（`frontend-src/src/components/SplitPane.tsx`）与持久化导航壳（`AppShell`）统一管理，覆盖首次加载、刷新、浏览器返回和窗口变化；关闭详情会清理当前选择，并忽略迟到的详情请求，避免轮询重新打开详情。构建产物通过 `frontend/dist/version.json` 记录内容版本号并配合部署校验。实现范围见 [统一布局与部署一致性](docs/unified_layout.md)。
 
 ## 技术栈与架构
 
 | 层级 | 技术与职责 |
 |---|---|
-| 前端 | 原生 HTML、CSS、JavaScript，无需 Node 构建；ECharts 5.5.1 本地资源用于图表；`layout.js` / `layout.css` 提供共享分栏交互 |
+| 前端 | React 19、TypeScript 5.8、Vite 6、React Router 7、ECharts 5.6、Vitest 3 / React Testing Library；源码位于 `frontend-src/`，构建产物输出至 `frontend/dist/` 由后端直接托管（运行部署无需 Node，仅开发构建前端时需要 Node.js） |
 | 后端 | Python 3.13、FastAPI、Uvicorn、Pydantic / pydantic-settings；`uv` 与 `uv.lock` 管理依赖 |
 | 数据与检索 | SQLite schema v10、WAL；Chroma 向量索引与 SQLite FTS5，RRF 融合检索；产物存文件系统 |
 | 执行环境 | Docker 中的 AIO Sandbox 1.11.0，统一调用 Shell、文件和浏览器能力；新版网页检查使用独立 Playwright 1.56.0 环境 |
@@ -142,12 +145,33 @@ docker exec boxpilot-sandbox sh /home/gem/setup-inspection.sh
 uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-- 工作台：[http://127.0.0.1:8000/ui/task_list.html](http://127.0.0.1:8000/ui/task_list.html)
-- 登录页：[http://127.0.0.1:8000/ui/login.html](http://127.0.0.1:8000/ui/login.html)
+- 工作台：[http://127.0.0.1:8000/ui/tasks](http://127.0.0.1:8000/ui/tasks)（兼容旧路径 `/ui/task_list.html`）
+- 登录页：[http://127.0.0.1:8000/ui/login](http://127.0.0.1:8000/ui/login)（兼容旧路径 `/ui/login.html`）
 - API 文档：[http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
 - 健康检查：[http://127.0.0.1:8000/health](http://127.0.0.1:8000/health)
 
-单个功能页使用 `/ui/task_list.html?type=WEB_DIGEST`，类型可换成 `CSV_ANALYSIS`、`REPO_CHECK` 或 `WEB_ACCEPTANCE`。静态页面由后端提供，不需要另起前端构建服务。
+单个功能页使用 `/ui/tasks?type=WEB_DIGEST`（兼容 `/ui/task_list.html?type=WEB_DIGEST`），类型可换成 `CSV_ANALYSIS`、`REPO_CHECK` 或 `WEB_ACCEPTANCE`。仓库已附带最新构建产物 `frontend/dist/`，由后端直接提供托管，日常运行无需额外启动前端服务。
+
+### 6. 前端开发与构建（仅修改 `frontend-src/` 时需要）
+
+如需修改前端源码，先准备 Node.js 与 npm：
+
+```powershell
+Set-Location frontend-src
+npm.cmd install
+# 开发调试（默认 5173 端口，自动代理 API 至 http://127.0.0.1:8000）
+npm.cmd run dev
+```
+
+修改完成后，按以下顺序运行前端测试、生产构建并更新资源版本清单（将 `frontend/dist/` 一并提交）：
+
+```powershell
+Set-Location frontend-src
+npm.cmd test
+npm.cmd run build
+Set-Location ..
+uv run python scripts/version_frontend.py
+```
 
 ## AI 与知识库配置
 
@@ -198,12 +222,13 @@ TRUST_PROXY_DNS=false
 本地打包（Windows PowerShell，在项目根目录执行）：
 
 ```powershell
-$stamp = "20261129-1610"
+$stamp = "20261201-1200"
 $tar = "$env:TEMP\boxpilot-$stamp.tar.gz"
 
 tar --exclude=.venv --exclude=.git --exclude=runtime --exclude=data `
     --exclude=artifacts --exclude=logs --exclude=.tmp `
     --exclude=.env --exclude=__pycache__ --exclude="*.pyc" `
+    --exclude=node_modules --exclude=.vitest `
     -czf $tar .
 
 scp -i .\runtime\deploy_key $tar "admin@服务器地址:/tmp/boxpilot-$stamp.tar.gz"
@@ -212,7 +237,7 @@ scp -i .\runtime\deploy_key $tar "admin@服务器地址:/tmp/boxpilot-$stamp.tar
 服务器解压与重启（`STAMP` 改成实际上传文件名中的时间戳）：
 
 ```bash
-STAMP=20261129-1610
+STAMP=20261201-1200
 TAR=/tmp/boxpilot-$STAMP.tar.gz
 
 sudo mkdir -p /var/lib/boxpilot/backups
@@ -244,14 +269,14 @@ curl -fsS http://127.0.0.1:8000/health
 
 ### 前端资源与刷新稳定性
 
-前端 JS/CSS 引用带内容哈希版本；后端 `/ui/` 响应设置 `Cache-Control: no-store`，并提供 `X-BoxPilot-UI-Version`。服务器需完整部署同一提交并重启后端，不能只上传部分 JS 或 CSS。
+前端由 Vite 构建至 `frontend/dist/`，静态 JS/CSS 资源带内容哈希版本；后端 `/ui/` 响应设置 `Cache-Control: no-store`，并提供 `X-BoxPilot-UI-Version`。服务器需完整部署同一提交中的 `frontend/dist/` 并重启后端，不能只上传部分 JS 或 CSS。
 
-- nginx 的 `/ui/` 应指向当前版本后端；自行托管静态文件时，必须同步同版本完整资源，保证 HTML 和 `version.json` 不被旧缓存覆盖。
-- 修改前端资源后，先运行 `python scripts/version_frontend.py`，将生成的 HTML 引用和 `frontend/version.json` 与源码一起提交。
+- nginx 的 `/ui/` 应指向当前版本后端；自行托管静态文件时，必须同步同版本完整 `frontend/dist/` 资源，保证 `index.html` 和 `version.json` 不被旧缓存覆盖。
+- 修改 `frontend-src/` 后，先在 `frontend-src/` 执行 `npm.cmd test` 与 `npm.cmd run build`，再在根目录运行 `uv run python scripts/version_frontend.py`，将 `frontend/dist/`（含 `frontend/dist/version.json`）与源码一起提交。
 - 部署后在**持有目标版本代码**的本机或服务器运行：
 
 ```powershell
-python scripts/check_frontend_release.py https://你的公网域名
+uv run python scripts/check_frontend_release.py https://你的公网域名
 ```
 
 成功时输出“前端版本和全部静态资源一致”。脚本逐一核对版本及 JS/CSS 内容，兼容 Windows/Linux 换行差异；若不一致，检查旧后端进程、旧发布目录、反向代理和 CDN 缓存。
@@ -260,11 +285,22 @@ python scripts/check_frontend_release.py https://你的公网域名
 
 ## 测试与验证
 
+后端默认测试套件：
+
 ```powershell
 uv run python -m unittest discover -s tests -q
 ```
 
-2026-11-29 执行器、模块切换与定时任务修复版本的回归记录为 **191 项测试，190 项通过、1 项真实沙箱集成测试默认跳过**。默认套件以替身验证业务与接口，不等同于所有外部网站、模型及公网部署均已验证。
+前端单元测试（Vitest + React Testing Library）：
+
+```powershell
+Set-Location frontend-src
+npm.cmd test
+```
+
+2026-12-01 最新回归记录：
+- **后端**：**204 项测试，203 项通过、1 项真实沙箱集成测试默认跳过**（包含前端资源版本与缓存回归）。默认套件以替身验证业务与接口，不等同于所有外部网站、模型及公网部署均已验证。
+- **前端**：**15 个测试文件、65 项测试全部通过**，覆盖路由与鉴权守卫、登录与管理员引导、任务工作台、创建表单、CSV/网页验收详情视图与弹窗、知识库双分栏与 SSE 引用、定时任务、账号管理、通知中心及错误边界。
 
 真实沙箱冒烟检查：
 
@@ -326,17 +362,21 @@ Remove-Item Env:BOXPILOT_RUN_SANDBOX_TESTS
 ```text
 backend/                 FastAPI、配置、存储、任务调度、AI 与 RAG
   templates/             网页整理/对比、CSV、仓库体检、网页验收模板
+  chat/                  任务对话画像、契约与服务
   inspection.py          检查配置、规则判定与报告生成
   inspection_worker.py   沙箱内浏览器观测执行器
-frontend/                原生 HTML/CSS/JavaScript 工作台
-  layout.js / layout.css 共享分栏与关闭交互
-  inspection.*           网页检查创建、结果及 AI 界面
-  version.json           前端资源版本与内容哈希
-  vendor/                本地图表资源与许可证
+frontend-src/            React + TypeScript + Vite 前端源码
+  src/api/               类型化后端 API 客户端
+  src/components/        持久化导航壳 AppShell、分栏 SplitPane、通知与错误边界
+  src/features/          tasks / kb / schedules / users 业务功能组件
+  src/pages/             页面容器与路由入口
+  src/test/              Vitest 前端单元测试
+frontend/                后端托管的前端构建产物目录
+  dist/                  Vite 生产构建产物（含 index.html、assets/ 与 version.json）
 scripts/                 初始化、账号、沙箱验证与发布辅助脚本
   setup_inspection_sandbox.sh  新版网页检查运行环境安装
-  version_frontend.py         生成前端资源版本
-  check_frontend_release.py   校验已部署前端资源
+  version_frontend.py         生成 frontend/dist/version.json 资源版本
+  check_frontend_release.py   校验已部署前端资源一致性
 deploy/                  systemd、初始化脚本与反向代理示例
 tests/                   业务、接口、安全、检查规则及资源版本测试
 samples/                 演示输入
