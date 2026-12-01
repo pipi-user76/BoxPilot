@@ -17,8 +17,18 @@ const NAV_ITEMS: NavItem[] = [
     label: '任务工作台',
     matchPrefixes: ['/task_list.html', '/tasks', '/create_task.html', '/create', '/workspace.html'],
     icon: (
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8">
-        <rect x="3" y="4" width="18" height="16" rx="2" />
+      <svg
+        viewBox="0 0 24 24"
+        width="18"
+        height="18"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="3" y="4" width="18" height="16" rx="2.5" />
         <path d="M8 9h8M8 13h8M8 17h5" />
       </svg>
     ),
@@ -28,7 +38,17 @@ const NAV_ITEMS: NavItem[] = [
     label: '知识库',
     matchPrefixes: ['/kb.html', '/kb'],
     icon: (
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8">
+      <svg
+        viewBox="0 0 24 24"
+        width="18"
+        height="18"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
         <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
         <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
       </svg>
@@ -39,9 +59,19 @@ const NAV_ITEMS: NavItem[] = [
     label: '定时任务',
     matchPrefixes: ['/schedules.html', '/schedules'],
     icon: (
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8">
+      <svg
+        viewBox="0 0 24 24"
+        width="18"
+        height="18"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
         <circle cx="12" cy="12" r="9" />
-        <path d="M12 7v5l3 3" />
+        <path d="M12 7v5l3 2.5" />
       </svg>
     ),
   },
@@ -51,7 +81,17 @@ const NAV_ITEMS: NavItem[] = [
     matchPrefixes: ['/users.html', '/users'],
     adminOnly: true,
     icon: (
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8">
+      <svg
+        viewBox="0 0 24 24"
+        width="18"
+        height="18"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
         <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
         <circle cx="9" cy="7" r="4" />
         <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
@@ -65,7 +105,11 @@ function resolveTitle(pathname: string): string {
   if (pathname.startsWith('/kb')) return '知识库';
   if (pathname.startsWith('/schedules')) return '定时任务';
   if (pathname.startsWith('/users')) return '账号管理';
-  if (pathname.startsWith('/create_task') || pathname === '/create' || pathname.startsWith('/create/')) {
+  if (
+    pathname.startsWith('/create_task') ||
+    pathname === '/create' ||
+    pathname.startsWith('/create/')
+  ) {
     return '新建任务';
   }
   return '任务工作台';
@@ -86,9 +130,30 @@ export const AppShell: React.FC = () => {
   return (
     <div className="bp-shell">
       <aside className="bp-rail" aria-label="主导航">
-        <div className="bp-rail-mark" title="BoxPilot">
-          BP
-        </div>
+        <NavLink to="/task_list.html" className="bp-rail-brand" title="Boxpilot">
+          <span className="bp-rail-emblem" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
+              <path
+                d="M14 3.5L22.5 8.4V18.2L14 23.1L5.5 18.2V8.4L14 3.5Z"
+                stroke="currentColor"
+                strokeWidth="1.65"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M14 13.3L22.5 8.4M14 13.3L5.5 8.4M14 13.3V23.1"
+                stroke="currentColor"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+                opacity="0.72"
+              />
+              <circle cx="14" cy="13.3" r="2.1" fill="currentColor" />
+            </svg>
+          </span>
+          <span className="bp-rail-brand-text">Boxpilot</span>
+        </NavLink>
+
+        <div className="bp-rail-divider" aria-hidden="true" />
+
         <nav className="bp-rail-nav">
           {visibleItems.map((item) => {
             const isActive = item.matchPrefixes.some((prefix) =>
@@ -102,7 +167,8 @@ export const AppShell: React.FC = () => {
                 aria-label={item.label}
                 className={`bp-rail-link ${isActive ? 'is-active' : ''}`}
               >
-                {item.icon}
+                <span className="bp-rail-link-icon">{item.icon}</span>
+                <span className="bp-rail-link-label">{item.label}</span>
               </NavLink>
             );
           })}

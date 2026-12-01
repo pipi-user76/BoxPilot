@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -24,7 +24,48 @@ describe('LoginPage', () => {
     vi.restoreAllMocks();
   });
 
-  it('logs in and redirects to sanitized next URL', async () => {
+  it('renders hero title, slogan ring, and toggles blurred glassmorphism login modal', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/auth/me') {
+        return new Response(null, { status: 401 });
+      }
+      if (url === '/auth/bootstrap') {
+        return new Response(JSON.stringify({ needs_admin: false }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { container } = renderLogin();
+
+    expect(screen.getByRole('heading', { name: 'Boxpilot' })).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        '网页整理验收、CSV 数据分析、代码仓库体检、知识库问答——沙箱隔离执行，结果可验可溯。',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('Pilot sandboxed tasks with verifiable clarity.'),
+    ).toBeInTheDocument();
+    expect(container.querySelectorAll('.login-botanical')).toHaveLength(2);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(container.querySelector('.login-stage--blurred')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: '登录' }));
+
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(container.querySelector('.login-stage--blurred')).not.toBeNull();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(container.querySelector('.login-stage--blurred')).toBeNull();
+  });
+
+  it('logs in through the glass modal and redirects to sanitized next URL', async () => {
     const user = userEvent.setup();
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
@@ -43,7 +84,13 @@ describe('LoginPage', () => {
       if (url === '/auth/login') {
         return new Response(
           JSON.stringify({
-            user: { id: 'u1', username: 'alice', is_admin: true, created_at: '2026-01-01T00:00:00Z', last_login_at: null },
+            user: {
+              id: 'u1',
+              username: 'alice',
+              is_admin: true,
+              created_at: '2026-01-01T00:00:00Z',
+              last_login_at: null,
+            },
             expires_at: '2026-01-02T00:00:00Z',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
@@ -54,9 +101,12 @@ describe('LoginPage', () => {
 
     renderLogin('/login.html?next=%2Fui%2Fkb.html');
 
-    await user.type(screen.getByLabelText('用户名'), 'alice');
-    await user.type(screen.getByLabelText('密码'), 'secret123');
     await user.click(screen.getByRole('button', { name: '登录' }));
+    const dialog = screen.getByRole('dialog');
+
+    await user.type(within(dialog).getByLabelText('用户名'), 'alice');
+    await user.type(within(dialog).getByLabelText('密码'), 'secret123');
+    await user.click(within(dialog).getByRole('button', { name: '登录' }));
 
     expect(await screen.findByText('KB Destination')).toBeInTheDocument();
   });
@@ -85,11 +135,14 @@ describe('LoginPage', () => {
 
     renderLogin();
 
-    await user.type(screen.getByLabelText('用户名'), 'alice');
-    await user.type(screen.getByLabelText('密码'), 'wrongpass');
     await user.click(screen.getByRole('button', { name: '登录' }));
+    const dialog = screen.getByRole('dialog');
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('用户名或密码不正确');
+    await user.type(within(dialog).getByLabelText('用户名'), 'alice');
+    await user.type(within(dialog).getByLabelText('密码'), 'wrongpass');
+    await user.click(within(dialog).getByRole('button', { name: '登录' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('用户名或密码不正确');
   });
 
   it('shows bootstrap admin registration when needs_admin is true', async () => {
@@ -108,7 +161,13 @@ describe('LoginPage', () => {
       if (url === '/auth/register') {
         return new Response(
           JSON.stringify({
-            user: { id: 'u1', username: 'admin', is_admin: true, created_at: '2026-01-01T00:00:00Z', last_login_at: null },
+            user: {
+              id: 'u1',
+              username: 'admin',
+              is_admin: true,
+              created_at: '2026-01-01T00:00:00Z',
+              last_login_at: null,
+            },
             expires_at: '2026-01-02T00:00:00Z',
           }),
           { status: 201, headers: { 'content-type': 'application/json' } },
@@ -119,13 +178,16 @@ describe('LoginPage', () => {
 
     renderLogin();
 
-    const createAdminBtn = await screen.findByRole('button', { name: '创建管理员' });
+    await user.click(screen.getByRole('button', { name: '登录' }));
+    const dialog = screen.getByRole('dialog');
+
+    const createAdminBtn = await within(dialog).findByRole('button', { name: '创建管理员' });
     await user.click(createAdminBtn);
 
-    expect(screen.getByRole('heading', { name: '创建管理员账号' })).toBeInTheDocument();
-    await user.type(screen.getByLabelText('管理员用户名'), 'admin');
-    await user.type(screen.getByLabelText('密码（至少 8 位）'), 'admin12345');
-    await user.click(screen.getByRole('button', { name: '创建管理员账号' }));
+    expect(within(dialog).getByRole('heading', { name: '创建管理员账号' })).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText('管理员用户名'), 'admin');
+    await user.type(within(dialog).getByLabelText('密码（至少 8 位）'), 'admin12345');
+    await user.click(within(dialog).getByRole('button', { name: '创建管理员账号' }));
 
     await waitFor(() => {
       expect(screen.getByText('Tasks Destination')).toBeInTheDocument();

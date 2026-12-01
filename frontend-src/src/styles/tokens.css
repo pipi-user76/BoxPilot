@@ -1,20 +1,41 @@
 :root {
-  --bg: #f4f6f9;
-  --surface: #ffffff;
-  --surface-soft: #f8fafc;
-  --ink: #111827;
-  --muted: #6b7280;
-  --line: #e5e7eb;
-  --line-strong: #d8dde5;
-  --navy: #101b2d;
-  --navy-soft: #17253c;
-  --primary: #1d4ed8;
-  --primary-strong: #173fb0;
-  --success: #0f9d76;
-  --warn: #b45309;
-  --danger: #c2413a;
-  --radius: 10px;
-  --shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+  /* Warm off-white paper canvas matching the Boxpilot login page */
+  --bg: #f7f4ec;
+  --surface: #fdfbf6;
+  --surface-soft: #f2eee4;
+  --surface-hover: #ece7db;
+  --rail-bg: #efece3;
+  --topbar-bg: #faf7f0;
+
+  /* Ink & borders */
+  --ink: #22303c;
+  --ink-secondary: #4b5b68;
+  --muted: #76838e;
+  --line: #e5dfd2;
+  --line-strong: #d5cebe;
+
+  /* Serene celadon-teal brand accent (softened counterpart to login cyan) */
+  --navy: #274454;
+  --navy-soft: #335567;
+  --primary: #2b7d8c;
+  --primary-strong: #226673;
+  --primary-soft: #e9f3f5;
+  --primary-border: #bdd9df;
+  --focus-ring: rgba(43, 125, 140, 0.16);
+
+  /* Muted semantic tones (calm, non-garish) */
+  --success: #2f7d68;
+  --success-soft: #e9f4f0;
+  --success-border: #c5e2d8;
+  --warn: #9a6b2f;
+  --warn-soft: #f7f0e2;
+  --warn-border: #e6d5b3;
+  --danger: #b34b44;
+  --danger-soft: #f9eceb;
+  --danger-border: #e9c8c5;
+
+  --radius: 12px;
+  --shadow: 0 1px 3px rgba(34, 48, 60, 0.04), 0 1px 1px rgba(34, 48, 60, 0.02);
 }
 
 *,
@@ -33,10 +54,31 @@ body,
 body {
   background: var(--bg);
   color: var(--ink);
-  font-family: 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font-family:
+    'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, 'Segoe UI',
+    sans-serif;
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Subtle warm scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(118, 131, 142, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(118, 131, 142, 0.45);
 }
 
 [hidden] {

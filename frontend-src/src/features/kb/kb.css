@@ -15,7 +15,7 @@
   gap: 12px;
   flex-wrap: wrap;
   padding: 12px 18px;
-  background: var(--surface);
+  background: var(--topbar-bg);
   border-bottom: 1px solid var(--line);
 }
 
@@ -43,7 +43,7 @@
 .bp-kb-select:focus {
   outline: none;
   border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.12);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .bp-kb-meta {
@@ -117,13 +117,13 @@
 }
 
 .bp-kb-session-item:hover {
-  background: #f3f5ff;
+  background: var(--surface-soft);
 }
 
 .bp-kb-session-item.is-active {
-  background: #e8efff;
-  border-color: #c7d7ff;
-  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+  color: var(--primary-strong);
 }
 
 .bp-kb-session-main {
@@ -178,8 +178,8 @@
 
 .bp-kb-icon-btn.danger:hover {
   color: var(--danger);
-  border-color: #fecaca;
-  background: #fef2f2;
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
 }
 
 .bp-kb-side-empty {
@@ -207,7 +207,7 @@
 .bp-kb-chat.is-drag {
   outline: 2px dashed var(--primary);
   outline-offset: -8px;
-  background: #f8faff;
+  background: var(--primary-soft);
 }
 
 .bp-kb-chat-bar {
@@ -218,7 +218,7 @@
   flex-wrap: wrap;
   padding: 8px 14px;
   border-bottom: 1px solid var(--line);
-  background: #fbfcfe;
+  background: var(--topbar-bg);
 }
 
 .bp-kb-mobile-back {
@@ -234,15 +234,15 @@
   border-radius: 999px;
   border: 1px solid var(--line-strong);
   background: var(--surface);
-  color: #475569;
+  color: var(--ink-secondary);
   font-size: 12px;
   cursor: pointer;
 }
 
 .bp-kb-scope-pill.is-dirty {
-  border-color: #f59e0b;
-  background: #fffbeb;
-  color: #b45309;
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 .bp-kb-history-toggle {
@@ -250,7 +250,7 @@
   align-items: center;
   gap: 6px;
   font-size: 12.5px;
-  color: #475569;
+  color: var(--ink-secondary);
   margin-left: auto;
   cursor: pointer;
 }
@@ -296,18 +296,18 @@
 }
 
 .bp-kb-msg.user .bp-kb-bubble {
-  background: #e8efff;
-  border: 1px solid #d6e2ff;
-  color: #17356b;
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+  color: #1f4d59;
   border-radius: 12px 4px 12px 12px;
   white-space: pre-wrap;
 }
 
 .bp-kb-msg.assistant .bp-kb-bubble {
-  background: #fff;
+  background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 4px 12px 12px 12px;
-  box-shadow: 0 4px 14px rgba(16, 27, 45, 0.04);
+  box-shadow: 0 3px 12px rgba(34, 48, 60, 0.04);
 }
 
 .bp-kb-bubble p {
@@ -326,7 +326,7 @@
   padding-left: 20px;
 }
 .bp-kb-bubble code {
-  background: #eef1f6;
+  background: var(--surface-soft);
   padding: 1px 5px;
   border-radius: 4px;
   font-size: 12.5px;
@@ -347,9 +347,9 @@
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 6px 10px;
-  background: #fcfdff;
+  background: var(--topbar-bg);
   font-size: 12px;
-  color: #4b5563;
+  color: var(--ink-secondary);
   max-width: 100%;
 }
 
@@ -416,16 +416,16 @@
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--surface);
-  color: #334155;
+  color: var(--ink-secondary);
   text-align: left;
   font-size: 13px;
   cursor: pointer;
 }
 
 .bp-kb-suggestion:hover {
-  border-color: #c7d2fe;
-  background: #f8faff;
-  color: var(--primary);
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--primary-strong);
 }
 
 .bp-kb-composer {
@@ -464,7 +464,7 @@
 .bp-kb-ask-row textarea:focus {
   outline: none;
   border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.12);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 /* Docs sidebar */
@@ -482,7 +482,7 @@
   display: grid;
   gap: 8px;
   border-bottom: 1px solid var(--line);
-  background: #fbfcfe;
+  background: var(--topbar-bg);
 }
 
 .bp-kb-docs-filter-row {
@@ -543,8 +543,8 @@
 }
 
 .bp-kb-doc-card.is-selected {
-  border-color: #bfdbfe;
-  background: #f8fbff;
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
 }
 
 .bp-kb-doc-main {
@@ -581,14 +581,14 @@
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 999px;
-  background: #eef2ff;
-  color: #2643c4;
+  background: var(--primary-soft);
+  color: var(--primary-strong);
 }
 
 .bp-kb-doc-preview {
   margin: 0;
   font-size: 12px;
-  color: #5b6678;
+  color: var(--ink-secondary);
   line-height: 1.45;
   display: -webkit-box;
   -webkit-line-clamp: 2;

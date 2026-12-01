@@ -1,64 +1,137 @@
-/* AppShell & persistent navigation */
+/* AppShell & persistent navigation — warm off-white & serene celadon-teal theme */
 .bp-shell {
   display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
+  grid-template-columns: 204px minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
   background: var(--bg);
 }
 
 .bp-rail {
-  background: var(--navy);
+  background: var(--rail-bg);
+  border-right: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  align-items: center;
-  padding: 14px 0 16px;
-  gap: 16px;
+  align-items: stretch;
+  padding: 16px 12px 18px;
+  gap: 10px;
   z-index: 30;
 }
 
-.bp-rail-mark {
-  width: 34px;
-  height: 34px;
+/* Refined celadon-teal Boxpilot brand header */
+.bp-rail-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 11px;
+  color: var(--primary-strong);
+  transition: background 0.16s ease;
+}
+
+.bp-rail-brand:hover {
+  background: rgba(43, 125, 140, 0.06);
+}
+
+.bp-rail-emblem {
+  width: 32px;
+  height: 32px;
+  flex: none;
   border-radius: 9px;
-  background: linear-gradient(135deg, #1f9a76, #12705a);
+  background: linear-gradient(145deg, #e7f3f5 0%, #dcecef 100%);
+  border: 1px solid #c5dfe4;
   display: grid;
   place-items: center;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
-  color: #eaf6f1;
-  font-size: 12px;
+  color: var(--primary);
+  box-shadow: 0 1px 2px rgba(34, 48, 60, 0.04);
+}
+
+.bp-rail-brand-text {
+  font-family:
+    'Inter', 'Helvetica Neue', Helvetica, 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  font-size: 19px;
   font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #1f6f7f;
+  line-height: 1;
+}
+
+.bp-rail-divider {
+  height: 1px;
+  margin: 2px 6px 4px;
+  background: linear-gradient(90deg, transparent 0%, var(--line) 16%, var(--line) 84%, transparent 100%);
 }
 
 .bp-rail-nav {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   flex: 1;
 }
 
 .bp-rail-link {
-  width: 40px;
+  position: relative;
+  width: 100%;
   height: 40px;
-  border-radius: 9px;
-  display: grid;
-  place-items: center;
-  color: #9aa7bb;
-  border: 0;
+  padding: 0 12px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  color: var(--ink-secondary);
+  border: 1px solid transparent;
   background: transparent;
+  font-size: 13.5px;
+  font-weight: 500;
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.bp-rail-link-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  opacity: 0.85;
+}
+
+.bp-rail-link-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bp-rail-link:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: #e6ecf5;
+  background: rgba(43, 125, 140, 0.07);
+  color: var(--ink);
 }
 
 .bp-rail-link.is-active {
-  background: rgba(64, 132, 255, 0.18);
-  color: #9ec2ff;
-  box-shadow: inset 0 0 0 1px rgba(120, 170, 255, 0.25);
+  background: var(--surface);
+  color: var(--primary-strong);
+  font-weight: 600;
+  border-color: #dfd8c9;
+  box-shadow: 0 2px 6px rgba(34, 48, 60, 0.05);
+}
+
+.bp-rail-link.is-active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--primary);
+}
+
+.bp-rail-link.is-active .bp-rail-link-icon {
+  color: var(--primary);
+  opacity: 1;
 }
 
 .bp-rail-footer {
@@ -75,17 +148,18 @@
   min-height: 0;
   height: 100%;
   overflow: hidden;
+  background: var(--bg);
 }
 
 .bp-topbar {
   height: 56px;
   flex: none;
-  background: var(--surface);
+  background: var(--topbar-bg);
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 20px;
+  padding: 0 22px;
   gap: 16px;
   z-index: 25;
 }
@@ -94,6 +168,7 @@
   margin: 0;
   font-size: 16px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--ink);
   display: flex;
   align-items: center;
@@ -103,33 +178,37 @@
 .bp-topbar-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 
 .bp-user-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
-  color: var(--muted);
-  padding: 4px 10px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  padding: 5px 12px;
   border-radius: 999px;
-  background: var(--surface-soft);
+  background: var(--surface);
   border: 1px solid var(--line);
 }
 
 .bp-logout-btn {
-  padding: 5px 10px;
-  border-radius: 7px;
+  padding: 6px 12px;
+  border-radius: 8px;
   border: 1px solid var(--line-strong);
   background: var(--surface);
-  color: var(--ink);
-  font-size: 12px;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
   cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .bp-logout-btn:hover {
   background: var(--surface-soft);
+  border-color: #c8c0ae;
+  color: var(--ink);
 }
 
 .bp-workspace-body {
@@ -139,6 +218,7 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  background: var(--bg);
 }
 
 /* Notifications bell */
@@ -148,19 +228,22 @@
 
 .bp-notify-btn {
   position: relative;
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: 9px;
   border: 1px solid var(--line);
   background: var(--surface);
-  color: var(--ink);
+  color: var(--ink-secondary);
   display: grid;
   place-items: center;
   cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .bp-notify-btn:hover {
   background: var(--surface-soft);
+  border-color: var(--line-strong);
+  color: var(--ink);
 }
 
 .bp-notify-dot {
@@ -183,7 +266,7 @@
   background: var(--surface);
   border: 1px solid var(--line-strong);
   border-radius: 12px;
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+  box-shadow: 0 14px 34px rgba(34, 48, 60, 0.12);
   z-index: 60;
   display: flex;
   flex-direction: column;
@@ -196,6 +279,7 @@
   justify-content: space-between;
   padding: 12px 14px;
   border-bottom: 1px solid var(--line);
+  background: var(--topbar-bg);
 }
 
 .bp-notify-read-all {
@@ -234,7 +318,7 @@
 }
 
 .bp-notify-item.is-unread {
-  background: #eff6ff;
+  background: var(--primary-soft);
 }
 
 .bp-notify-kind {
@@ -247,12 +331,12 @@
 }
 
 .bp-notify-kind.is-success {
-  background: #ecfdf5;
+  background: var(--success-soft);
   color: var(--success);
 }
 
 .bp-notify-kind.is-error {
-  background: #fef2f2;
+  background: var(--danger-soft);
   color: var(--danger);
 }
 
@@ -284,6 +368,7 @@
   min-width: 0;
   position: relative;
   overflow: hidden;
+  background: var(--bg);
 }
 
 .bp-split-pane.is-resizing,
@@ -334,17 +419,17 @@
   bottom: 0;
   width: 2px;
   background: transparent;
-  transition: background 0.12s ease;
+  transition: background 0.14s ease;
 }
 
 .bp-split-splitter:hover::after,
 .bp-split-splitter:focus-visible::after,
 .bp-split-pane.is-resizing .bp-split-splitter::after {
-  background: #2453e6;
+  background: var(--primary);
 }
 
 .bp-split-splitter:focus-visible {
-  outline: 2px solid #93b4ff;
+  outline: 2px solid var(--primary-border);
   outline-offset: -2px;
 }
 
@@ -387,7 +472,7 @@
   border: 1px solid var(--line-strong);
   border-radius: var(--radius);
   padding: 28px;
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+  box-shadow: 0 12px 32px rgba(34, 48, 60, 0.08);
 }
 
 .bp-error-boundary-card h2 {
@@ -439,26 +524,45 @@
 @media (max-width: 860px) {
   .bp-shell {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) 56px;
+    grid-template-rows: minmax(0, 1fr) 60px;
   }
 
   .bp-rail {
     order: 2;
     flex-direction: row;
+    align-items: center;
     justify-content: space-around;
-    padding: 0 12px;
-    height: 56px;
+    border-right: 0;
+    border-top: 1px solid var(--line);
+    padding: 4px 8px;
+    height: 60px;
     gap: 4px;
   }
 
-  .bp-rail-mark {
+  .bp-rail-brand,
+  .bp-rail-divider {
     display: none;
   }
 
   .bp-rail-nav {
     flex-direction: row;
-    flex: none;
-    gap: 8px;
+    flex: 1;
+    justify-content: space-around;
+    gap: 4px;
+  }
+
+  .bp-rail-link {
+    width: auto;
+    height: 48px;
+    padding: 4px 10px;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    font-size: 11px;
+  }
+
+  .bp-rail-link.is-active::before {
+    display: none;
   }
 
   .bp-rail-footer {
@@ -479,7 +583,7 @@
     top: 56px;
     left: 0;
     right: 0;
-    bottom: 56px;
+    bottom: 60px;
     height: auto;
     z-index: 40;
     border-left: 0;

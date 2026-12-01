@@ -64,9 +64,10 @@ describe('AppShell', () => {
     const { unmount } = renderShell('/task_list.html');
 
     expect(await screen.findByText('bob')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: '任务工作台' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: '知识库' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: '定时任务' })).toBeInTheDocument();
+    expect(screen.getByText('Boxpilot')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '任务工作台' })).toHaveTextContent('任务工作台');
+    expect(screen.getByRole('link', { name: '知识库' })).toHaveTextContent('知识库');
+    expect(screen.getByRole('link', { name: '定时任务' })).toHaveTextContent('定时任务');
     expect(screen.queryByRole('link', { name: '账号管理' })).not.toBeInTheDocument();
     unmount();
 
