@@ -113,13 +113,13 @@ class CsvApiTests(unittest.TestCase):
         self.assertEqual(summary["rows"], 3)
         self.assertEqual(summary["columns"], 2)
         self.assertEqual(summary["missing_cells"], 0)
-        self.assertEqual(summary["completeness"], 1.0)
+        self.assertEqual(summary["completeness"], 100.0)
         report_artifact = next(item for item in task["artifacts"] if item["filename"] == "report.md")
         report = self.client.get(f"/artifacts/{report_artifact['id']}/download")
         self.assertIn("CSV 分析报告", report.text)
         self.assertEqual(task["result"]["summary"]["kind"], "csv_analysis")
         self.assertEqual(task["result"]["summary"]["rows"], 3)
-        self.assertEqual(task["result"]["summary"]["completeness"], 1.0)
+        self.assertEqual(task["result"]["summary"]["completeness"], 100.0)
         self.assertEqual(task["steps"][0]["name"], "校验 CSV 文件")
 
     def test_csv_upload_supports_multiple_files(self) -> None:

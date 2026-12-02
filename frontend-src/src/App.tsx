@@ -10,6 +10,7 @@ import { CreateTaskPage } from './pages/CreateTaskPage';
 import { KbPage } from './pages/KbPage';
 import { SchedulesPage } from './pages/SchedulesPage';
 import { UsersPage } from './pages/UsersPage';
+import { WorkHomePage } from './pages/WorkHomePage';
 import { WorkspacePage } from './pages/WorkspacePage';
 
 const WorkspaceRedirect: React.FC = () => {
@@ -36,7 +37,8 @@ export const AppRoutes: React.FC = () => (
         </ProtectedRoute>
       }
     >
-      <Route path="/" element={<Navigate to="/task_list.html" replace />} />
+      <Route path="/" element={<WorkHomePage />} />
+      <Route path="/work" element={<WorkHomePage />} />
       <Route path="/workspace.html" element={<WorkspaceRedirect />} />
 
       <Route path="/task_list.html" element={<TasksPage />} />

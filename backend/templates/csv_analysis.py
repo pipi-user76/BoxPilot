@@ -6,6 +6,8 @@ CSV 输入由 POST /tasks/csv 保存到当前任务目录。单文件保留 v2 �
 
 from __future__ import annotations
 
+from backend.reporting import csv_report
+
 import json
 import logging
 from pathlib import Path
@@ -214,8 +216,9 @@ class CsvAnalysisTemplate:
             "columns": summary.get("columns"),
             "duplicate_rows": summary.get("duplicate_rows"),
             "missing_cells": summary.get("missing_cells"),
-            "completeness": summary.get("completeness"),
+            "completeness": round(100 * (1 - int(summary.get("missing_cells") or 0) / max(1, int(summary.get("rows") or 0) * int(summary.get("columns") or 0))), 2),
             "profile": summary.get("profile", {}),
+            "column_summary": summary.get("column_summary", []),
             "table_kind": summary.get("table_kind"),
             "recommended_view": recommended,
             "view_options": summary.get("view_options", []),
@@ -255,7 +258,7 @@ class CsvAnalysisTemplate:
             total_dupes = sum(int(item.get("duplicate_rows") or 0) for item in datasets)
             total_missing = sum(int(item.get("missing_cells") or 0) for item in datasets)
             completeness = (
-                sum(float(item.get("completeness") or 0) for item in datasets) / len(datasets)
+                (sum(int(item.get("rows") or 0) * int(item.get("columns") or 0) - int(item.get("missing_cells") or 0) for item in datasets) / max(1, sum(int(item.get("rows") or 0) * int(item.get("columns") or 0) for item in datasets))) * 100
                 if datasets
                 else 100.0
             )
@@ -274,7 +277,7 @@ class CsvAnalysisTemplate:
                     {"id": "profile_bar", "label": VIEW_LABELS["profile_bar"], "enabled": True, "score": 1, "reason": "多数据集总览"}
                 ],
                 "charts": datasets[0].get("charts", {}) if datasets else {},
-                "insight": "",
+                "insight": f"已对 {len(datasets)} 个数据集完成独立统计，共 {total_rows} 行；未进行跨表连接或口径对齐。",
                 "palette": PALETTE,
             }
         else:
@@ -305,84 +308,7 @@ class CsvAnalysisTemplate:
             size_bytes=summary_path.stat().st_size,
         )
 
-        report_lines = ["# CSV 分析报告", ""]
-        if multi:
-            report_lines.extend(
-                [
-                    f"- 数据集：{len(datasets)} 个",
-                    f"- 合计规模：{summary['rows']} 行",
-                    f"- 重复行：{summary['duplicate_rows']}",
-                    f"- 缺失值：{summary['missing_cells']} 个",
-                    "",
-                    "## 数据集概览",
-                    "",
-                    "| 文件 | 行 | 列 | 表型 | 推荐视图 |",
-                    "| --- | ---: | ---: | --- | --- |",
-                ]
-            )
-            for item in datasets:
-                report_lines.append(
-                    f"| {item['name']} | {item.get('rows')} | {item.get('columns')} | "
-                    f"{TABLE_LABELS.get(item.get('table_kind'), item.get('table_kind'))} | "
-                    f"{VIEW_LABELS.get(item.get('recommended_view'), item.get('recommended_view'))} |"
-                )
-            report_lines.extend(["", "多数据集模式会为每个数据集生成全部可用图表。"])
-        else:
-            item = datasets[0]
-            type_labels = {"integer": "整数", "number": "数值", "string": "文本"}
-            report_lines.extend(
-                [
-                    f"- 文件：{item['name']}",
-                    f"- 数据规模：{item.get('rows')} 行 × {item.get('columns')} 列",
-                    f"- 重复行：{item.get('duplicate_rows')}",
-                    f"- 缺失值：{item.get('missing_cells')} 个（完整度 {item.get('completeness')}%）",
-                    f"- 表型：{TABLE_LABELS.get(item.get('table_kind'), item.get('table_kind'))}",
-                    f"- 推荐视图：{VIEW_LABELS.get(item.get('recommended_view'), item.get('recommended_view'))}",
-                    "",
-                    "## 分析结论",
-                    "",
-                    item.get("insight") or "模型解读暂不可用；图表与列画像已根据本地规则生成。",
-                    "",
-                    "## 视图建议",
-                    "",
-                ]
-            )
-            enabled_views = [option.get("label") for option in item.get("view_options", []) if option.get("enabled")]
-            disabled_views = [
-                f"{option.get('label')}（{option.get('reason')}）"
-                for option in item.get("view_options", [])
-                if not option.get("enabled")
-            ]
-            report_lines.extend(
-                [
-                    f"- 可用：{'、'.join(enabled_views) or '仅列总览'}",
-                    f"- 不适合：{'；'.join(disabled_views) or '无'}",
-                    "",
-                    "## 列概览",
-                    "",
-                    "| 列名 | 类型 | 角色 | 非空 | 缺失 | 唯一值 | 摘要 |",
-                    "| --- | --- | --- | ---: | ---: | ---: | --- |",
-                ]
-            )
-            for column in item.get("profile", {}).get("columns", []):
-                label = type_labels.get(column.get("type"), column.get("type"))
-                role = ROLE_LABELS.get(column.get("role"), column.get("role"))
-                if column.get("type") in {"integer", "number"}:
-                    detail = (
-                        f"最小 {column.get('min')}，最大 {column.get('max')}，"
-                        f"均值 {column.get('mean'):.2f}"
-                    )
-                else:
-                    examples = "、".join(column.get("examples", []))
-                    tops = "、".join(
-                        f"{top['value']}({top['count']})" for top in column.get("top_values", [])
-                    )
-                    detail = f"示例：{examples}" + (f"；高频：{tops}" if tops else "")
-                report_lines.append(
-                    f"| {column.get('name')} | {label} | {role} | {column.get('count')} | "
-                    f"{column.get('missing')} | {column.get('unique')} | {detail} |"
-                )
-
+        report_lines = [csv_report(datasets, str(context.params.get('goal') or context.params.get('description') or ''))]
         report_spec = context.artifact_store.write_text(
             context.task_id,
             "report.md",
@@ -410,6 +336,7 @@ class CsvAnalysisTemplate:
                 "table_kind": summary.get("table_kind"),
                 "recommended_view": summary.get("recommended_view"),
                 "profile": summary.get("profile", {}),
+            "column_summary": summary.get("column_summary", []),
                 "view_options": summary.get("view_options", []),
                 "charts": summary.get("charts", {}),
                 "insight": summary.get("insight", ""),

@@ -18,6 +18,7 @@ function mockAuthFetch(user: { id: string; username: string; is_admin: boolean }
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     }
+    if (url.startsWith('/workspaces')) return new Response(JSON.stringify([{ id: 'ws_recent', name: '最近的数据分析' }]), { status: 200 });
     if (url.startsWith('/notifications')) {
       return new Response(JSON.stringify({ items: [], unread: 0 }), {
         status: 200,
@@ -65,7 +66,9 @@ describe('AppShell', () => {
 
     expect(await screen.findByText('bob')).toBeInTheDocument();
     expect(screen.getByText('Boxpilot')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: '任务工作台' })).toHaveTextContent('任务工作台');
+    expect(await screen.findByRole('link', { name: '最近的数据分析' })).toHaveAttribute('href', '/agent?workspace=ws_recent');
+    expect(screen.queryByRole('link', { name: '任务历史' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '云端工作台' })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: '知识库' })).toHaveTextContent('知识库');
     expect(screen.getByRole('link', { name: '定时任务' })).toHaveTextContent('定时任务');
     expect(screen.queryByRole('link', { name: '账号管理' })).not.toBeInTheDocument();
@@ -85,7 +88,7 @@ describe('AppShell', () => {
 
     expect(await screen.findByText('Create Body')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '新建任务' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: '任务工作台' })).toHaveClass('is-active');
+    expect(screen.queryByRole('link', { name: '任务历史' })).not.toBeInTheDocument();
   });
 
   it('logs out and redirects to /login.html', async () => {

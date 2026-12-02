@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { MarkdownContent } from '../../components/MarkdownContent';
 import { tasksApi } from '../../api';
 import type { TaskChatMessage, TaskRecord } from '../../types';
 import { getTaskSummary } from './constants';
@@ -10,47 +11,6 @@ export interface TaskChatPanelProps {
   suggestions?: string[];
   draftPrompt?: { text: string; seq: number } | null;
   onJumpInspectionCheck?: (checkId: string) => void;
-}
-
-function normalizeAssistantText(content: string): string {
-  if (content.startsWith('这张表共')) {
-    const match = content.match(/^这张表共 ([\d,]+) 行 × ([\d,]+) 列，识别为([^，。]+)/);
-    return match
-      ? `${match[3]}，${match[1]} 行 × ${match[2]} 列。可以问趋势或列含义。`
-      : '可以问趋势、列含义，或让我进一步分析。';
-  }
-  if (content.startsWith('这次共上传')) {
-    const match = content.match(/^这次共上传 (\d+) 个数据集，合计 ([\d,]+) 行/);
-    return match
-      ? `${match[1]} 个数据集，共 ${match[2]} 行。可以问趋势或让我生成图表。`
-      : '可以问某个数据集的趋势，或让我生成图表。';
-  }
-  return content;
-}
-
-function renderInlineFormatting(text: string): React.ReactNode[] {
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g;
-  const parts: React.ReactNode[] = [];
-  let cursor = 0;
-  let keyIdx = 0;
-
-  for (const match of text.matchAll(pattern)) {
-    const idx = match.index ?? 0;
-    if (idx > cursor) {
-      parts.push(text.slice(cursor, idx));
-    }
-    const token = match[0];
-    if (token.startsWith('**')) {
-      parts.push(<strong key={`b-${keyIdx++}`}>{token.slice(2, -2)}</strong>);
-    } else {
-      parts.push(<code key={`c-${keyIdx++}`}>{token.slice(1, -1)}</code>);
-    }
-    cursor = idx + token.length;
-  }
-  if (cursor < text.length) {
-    parts.push(text.slice(cursor));
-  }
-  return parts;
 }
 
 interface InspectionIssueRef {
@@ -217,13 +177,13 @@ export const TaskChatPanel: React.FC<TaskChatPanelProps> = ({
         )}
         {messages.map((msg) => {
           const isAssistant = msg.role === 'assistant';
-          const content = isAssistant ? normalizeAssistantText(msg.content || '') : msg.content || '';
+          const content = msg.content || '';
           const citations = isAssistant ? extractInspectionCitations(content, task) : [];
           return (
             <div key={msg.id} className={`tp-chat-msg ${isAssistant ? 'is-assistant' : 'is-user'}`}>
               <span className="tp-chat-role">{isAssistant ? '助手' : '我'}</span>
               <div className="tp-chat-bubble">
-                <div>{isAssistant ? renderInlineFormatting(content) : content}</div>
+                <div>{isAssistant ? <MarkdownContent content={content} /> : content}</div>
                 {citations.length > 0 && onJumpInspectionCheck && (
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
                     {citations.map((cit) => (

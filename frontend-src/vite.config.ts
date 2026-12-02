@@ -21,6 +21,10 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
+      '/work-drafts': 'http://127.0.0.1:8000',
+      '/workspaces': 'http://127.0.0.1:8000',
+      '/archive-proposals': 'http://127.0.0.1:8000',
+      '/wiki-proposals': 'http://127.0.0.1:8000',
       '/auth': 'http://127.0.0.1:8000',
       '/tasks': 'http://127.0.0.1:8000',
       '/artifacts': 'http://127.0.0.1:8000',

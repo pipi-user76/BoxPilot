@@ -1,4 +1,6 @@
-"""SQLite implementation of the shared TaskStore contract."""
+"""文件职责：实现 SQLite 任务存储、增量迁移与历史数据兼容。"""
+
+from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -104,7 +106,12 @@ MIGRATION_V5 = (
     'CREATE INDEX IF NOT EXISTS kb_msg_kb ON kb_messages(kb_id, created_at)',
 )
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
+
+# v10 -> v11：保留知识文档扩展元数据；默认空对象兼容既有写入接口。
+MIGRATION_V11 = (
+    "ALTER TABLE kb_documents ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'",
+)
 
 MIGRATION_V6 = (
     "ALTER TABLE kb_messages ADD COLUMN conversation_id TEXT NOT NULL DEFAULT 'default'",
@@ -254,6 +261,10 @@ class SQLiteTaskStore:
             if version == 9:
                 for statement in MIGRATION_V10:
                     db.execute(statement)
+                version = 10
+            if version == 10:
+                for statement in MIGRATION_V11:
+                    db.execute(statement)
                 db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
                 return
             if version != 0 or db.execute(
@@ -277,6 +288,8 @@ class SQLiteTaskStore:
             for statement in MIGRATION_V9:
                 db.execute(statement)
             for statement in MIGRATION_V10:
+                db.execute(statement)
+            for statement in MIGRATION_V11:
                 db.execute(statement)
             db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
 

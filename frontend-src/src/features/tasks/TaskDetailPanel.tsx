@@ -16,6 +16,7 @@ import {
   targetLabel,
   TASK_TYPE_LABELS,
 } from './constants';
+import { PrimaryReport } from './PrimaryReport';
 import { CsvEchartsView } from './CsvEchartsView';
 import { KbIngestModal, useTaskKbStatus } from './KbIngestModal';
 import { TaskChatPanel } from './TaskChatPanel';
@@ -85,7 +86,7 @@ const ArtifactListGrid: React.FC<{
         >
           <span className="tp-artifact-kind">{artifactIcon(artifact.filename)}</span>
           <span className="tp-artifact-name" title={artifact.filename}>
-            {artifact.filename}
+            {artifact.title || artifact.filename}
           </span>
           <span className="tp-artifact-size">{formatSize(artifact.size_bytes)}</span>
         </button>
@@ -493,6 +494,7 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
       </div>
 
       <div className="tp-detail-body">
+        <PrimaryReport task={task} onPreview={onPreviewArtifact} />
         {task.task_type === 'WEB_ACCEPTANCE' ? (
           <WebInspectionView
             task={task}
@@ -589,7 +591,7 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
                     </section>
                   )}
 
-                  <details className="tp-card" open={repoVisibleArtifacts.length > 0}>
+                  <details className="tp-card" >
                     <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
                       任务产物（{repoVisibleArtifacts.length}）
                     </summary>
@@ -656,7 +658,7 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
                 </details>
               )}
 
-              <details className="tp-card" open={task.artifacts.length > 0}>
+              <details className="tp-card" >
                 <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
                   任务产物（{task.artifacts.length}）
                 </summary>

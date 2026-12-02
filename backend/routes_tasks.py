@@ -15,7 +15,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, Response
+from urllib.parse import quote
 
 from backend.config import settings
 from backend.db import TaskStore
@@ -585,21 +586,25 @@ def post_task_chat(task_id: str, payload: TaskChatRequest, request: Request) -> 
 
 
 @router.get("/artifacts/{artifact_id}/download")
-def download_artifact(artifact_id: str, request: Request, inline: bool = False) -> FileResponse:
+def download_artifact(artifact_id: str, request: Request, inline: bool = False, expected_sha256: str | None = None) -> Response:
     # 下载入口只接受产物 ID，真实路径必须来自已登记记录并经过 ArtifactStore 校验。
     task, artifact, path = _resolve_artifact(artifact_id, request)
+    import hashlib
     try:
-        with path.open("rb"):
-            pass
+        payload = path.read_bytes()
+        digest = hashlib.sha256(payload).hexdigest()
     except OSError as exc:
         raise _artifact_read_error(artifact, task.id) from exc
+    if (artifact.sha256 and digest != artifact.sha256) or (expected_sha256 and digest != expected_sha256):
+        raise HTTPException(status_code=409, detail={'code': 'ARTIFACT_CHANGED', 'message': '内容已变化，请重新打开预览'})
+    safe_inline = inline and artifact.content_type in {'image/png', 'image/jpeg', 'image/webp', 'image/gif', 'text/plain', 'application/json'}
     # 附件下载带上任务名，避免不同任务的同名产物在下载目录里互相覆盖。
     filename = artifact.filename if inline else f"{task_stem(task)}_{artifact.filename}"
-    return FileResponse(
-        path=path,
+    disposition = 'inline' if safe_inline else 'attachment'
+    return Response(
+        content=payload,
         media_type=artifact.content_type,
-        filename=filename,
-        content_disposition_type="inline" if inline else "attachment",
+        headers={"ETag": f'"{digest}"', "X-Content-Type-Options": "nosniff", 'Content-Disposition': f"{disposition}; filename*=utf-8''{quote(filename)}"},
     )
 
 
@@ -607,8 +612,16 @@ def download_artifact(artifact_id: str, request: Request, inline: bool = False) 
 def preview_artifact(artifact_id: str, request: Request) -> ArtifactPreviewResponse:
     """返回文本预览内容或图片元数据；大文件会截断并标记 truncated。"""
     task, artifact, path = _resolve_artifact(artifact_id, request)
+    import hashlib
+    try:
+        payload = path.read_bytes()
+        digest = hashlib.sha256(payload).hexdigest()
+    except OSError as exc:
+        raise _artifact_read_error(artifact, task.id) from exc
+    if artifact.sha256 and digest != artifact.sha256:
+        raise HTTPException(status_code=409, detail={'code': 'ARTIFACT_CHANGED', 'message': '产物与登记版本不一致'})
     suffix = path.suffix.lower()
-    is_image = artifact.content_type.startswith("image/")
+    is_image = artifact.content_type in {"image/png", "image/jpeg", "image/webp", "image/gif"}
     is_text = (
         artifact.content_type.startswith("text/")
         or artifact.content_type in {"application/json", "application/xml"}
@@ -620,12 +633,8 @@ def preview_artifact(artifact_id: str, request: Request) -> ArtifactPreviewRespo
     if kind == "text":
         # 先限制读取字节数，再按字符上限截断，避免大文件占满内存。
         byte_limit = settings.PREVIEW_TEXT_LIMIT * 4
-        try:
-            with path.open("rb") as handle:
-                raw = handle.read(byte_limit)
-            truncated = path.stat().st_size > len(raw)
-        except OSError as exc:
-            raise _artifact_read_error(artifact, task.id) from exc
+        raw = payload[:byte_limit]
+        truncated = len(payload) > len(raw)
         decoded = raw.decode("utf-8", errors="replace")
         if len(decoded) > settings.PREVIEW_TEXT_LIMIT:
             decoded = decoded[: settings.PREVIEW_TEXT_LIMIT]
@@ -639,5 +648,6 @@ def preview_artifact(artifact_id: str, request: Request) -> ArtifactPreviewRespo
         kind=kind,
         text=text,
         truncated=truncated,
-        url=f"/artifacts/{artifact.id}/download?inline=1",
+        sha256=digest,
+        url=f"/artifacts/{artifact.id}/download?inline=1&expected_sha256={digest}",
     )

@@ -17,7 +17,7 @@ BoxPilot 是基于 **AIO Sandbox** 的轻量任务执行与云端 Agent 协作�
 
 ## 技术栈与目录结构
 
-- **后端**：Python 3.13、`uv` + `uv.lock`、FastAPI、Uvicorn、Pydantic / `pydantic-settings`、SQLite（schema v10, WAL）、LangGraph + `langgraph-checkpoint-sqlite`、ChromaDB、APScheduler、trafilatura、pypdf
+- **后端**：Python 3.13、`uv` + `uv.lock`、FastAPI、Uvicorn、Pydantic / `pydantic-settings`、SQLite（schema v11, WAL）、LangGraph + `langgraph-checkpoint-sqlite`、ChromaDB、APScheduler、trafilatura、pypdf
 - **前端**：React 19 + TypeScript 5.8 + Vite 6 + React Router 7 + ECharts 5.6 + Vitest 3 / React Testing Library（源码位于 `frontend-src/`，生产产物构建至 `frontend/dist/`，由 FastAPI `/ui/` 提供 SPA 静态托管）
 - **沙箱**：Docker AIO Sandbox 1.11.0；新版网页检查使用容器内独立 Playwright 1.56.0 虚拟环境（`/home/gem/boxpilot-inspection-venv`）
 

@@ -8,15 +8,15 @@ import '../styles/login.css';
 
 export function sanitizeNextTarget(raw: string | null): string {
   if (!raw || !raw.startsWith('/ui/') || raw.startsWith('//')) {
-    return '/task_list.html';
+    return '/work';
   }
   const stripped = raw.slice('/ui'.length);
   if (!stripped.startsWith('/') || stripped.startsWith('//')) {
-    return '/task_list.html';
+    return '/work';
   }
   const pathname = stripped.split(/[?#]/, 1)[0].toLowerCase();
   if (pathname === '/login' || pathname === '/login.html' || pathname.startsWith('/login/')) {
-    return '/task_list.html';
+    return '/work';
   }
   return stripped;
 }

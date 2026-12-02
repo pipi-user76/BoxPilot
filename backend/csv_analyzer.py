@@ -183,6 +183,13 @@ def _column_stats(name: str, values: list[str]) -> dict[str, Any]:
     }
     if nonempty and numeric_ratio >= 0.98:
         numbers.sort()
+        def quantile(q: float) -> float:
+            position = (len(numbers) - 1) * q
+            low = int(position)
+            high = min(low + 1, len(numbers) - 1)
+            return numbers[low] + (numbers[high] - numbers[low]) * (position - low)
+        q25, q75 = quantile(.25), quantile(.75)
+        iqr = q75 - q25
         is_integer = all(float(number).is_integer() for number in numbers)
         item.update(
             {
@@ -190,7 +197,11 @@ def _column_stats(name: str, values: list[str]) -> dict[str, Any]:
                 "min": _round(min(numbers)),
                 "max": _round(max(numbers)),
                 "mean": _round(sum(numbers) / len(numbers)),
-                "median": _round(numbers[len(numbers) // 2]),
+                "median": _round(quantile(.5)),
+                "p25": _round(q25),
+                "p75": _round(q75),
+                "p95": _round(quantile(.95)),
+                "outlier_candidates": sum(n < q25 - 1.5 * iqr or n > q75 + 1.5 * iqr for n in numbers),
                 "stdev": _round(_stdev(numbers)),
             }
         )

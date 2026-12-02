@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
+import { parseSafeChart } from './chartSafety';
 
 export interface EChartsArtifactCardProps {
   title: string;
@@ -14,7 +15,7 @@ export const EChartsArtifactCard: React.FC<EChartsArtifactCardProps> = ({ title,
     if (!hostRef.current) return;
     let option: Record<string, unknown>;
     try {
-      option = JSON.parse(jsonContent) as Record<string, unknown>;
+      option = parseSafeChart(jsonContent);
       setParseError(null);
     } catch (err) {
       setParseError(err instanceof Error ? err.message : 'ECharts JSON 解析失败');
@@ -39,11 +40,8 @@ export const EChartsArtifactCard: React.FC<EChartsArtifactCardProps> = ({ title,
   return (
     <div className="ws-chart-card">
       <div className="ws-chart-title">{title}</div>
-      {parseError ? (
-        <div className="ws-error-box">图表配置异常：{parseError}</div>
-      ) : (
-        <div ref={hostRef} className="ws-chart-canvas" />
-      )}
+      {parseError && <div className="ws-error-box">图表配置异常：{parseError}</div>}
+      <div ref={hostRef} className="ws-chart-canvas" hidden={!!parseError} />
     </div>
   );
 };

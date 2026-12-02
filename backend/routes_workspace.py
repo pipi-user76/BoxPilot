@@ -25,8 +25,65 @@ from backend.workspace.models import (
     WorkspaceWikiUpdate,
 )
 from backend.workspace.store import WorkspaceError, WorkspaceService
+from backend.kb import KnowledgeBaseError
+from pydantic import BaseModel, Field
+from backend.task_drafts import TaskCardDraftCreate, build_draft
+from uuid import uuid4
 
 router = APIRouter(tags=["workspaces"])
+
+
+@router.post('/work-drafts', status_code=201)
+def save_task_card_draft(payload: TaskCardDraftCreate, request: Request):
+    try:
+        draft = build_draft(payload)
+        draft_id = 'draft_' + uuid4().hex
+        with _ws(request).store._connection(write=True) as db:
+            db.execute('INSERT INTO work_drafts VALUES (?,?,?)', (draft_id, _uid(request), json.dumps(draft, ensure_ascii=False)))
+        return {'draft_id': draft_id, **draft}
+    except WorkspaceError as exc:
+        return _err(exc)
+
+
+class KnowledgeBindingsUpdate(BaseModel):
+    kb_ids: list[str] = Field(default_factory=list, max_length=20)
+
+
+class ArchiveProposalCreate(BaseModel):
+    kb_id: str = Field(min_length=1, max_length=80)
+    artifact_id: str = Field(min_length=1, max_length=80)
+
+
+@router.get('/workspaces/{workspace_id}/knowledge-bindings')
+def knowledge_bindings(workspace_id: str, request: Request):
+    try:
+        return {'kb_ids': request.app.state.knowledge_bridge.bindings(workspace_id, _uid(request))}
+    except (WorkspaceError, KnowledgeBaseError) as exc:
+        return _err(exc)
+
+
+@router.put('/workspaces/{workspace_id}/knowledge-bindings')
+def update_knowledge_bindings(workspace_id: str, payload: KnowledgeBindingsUpdate, request: Request):
+    try:
+        return {'kb_ids': request.app.state.knowledge_bridge.bind(workspace_id, _uid(request), payload.kb_ids)}
+    except (WorkspaceError, KnowledgeBaseError) as exc:
+        return _err(exc)
+
+
+@router.post('/workspaces/{workspace_id}/archive-proposals', status_code=201)
+def propose_archive(workspace_id: str, payload: ArchiveProposalCreate, request: Request):
+    try:
+        return request.app.state.knowledge_bridge.propose(workspace_id, _uid(request), payload.kb_id, payload.artifact_id)
+    except (WorkspaceError, KnowledgeBaseError) as exc:
+        return _err(exc)
+
+
+@router.post('/archive-proposals/{proposal_id}/commit')
+def commit_archive(proposal_id: str, request: Request):
+    try:
+        return request.app.state.knowledge_bridge.commit(proposal_id, _uid(request))
+    except (WorkspaceError, KnowledgeBaseError) as exc:
+        return _err(exc)
 
 
 def _ws(request: Request) -> WorkspaceService:
@@ -59,8 +116,9 @@ def _err(exc: WorkspaceError) -> JSONResponse:
 # ---------- 工作空间 ----------
 
 @router.get("/workspaces", response_model=list[WorkspaceRecord])
-def list_workspaces(request: Request):
-    return _ws(request).list_workspaces(_uid(request))
+def list_workspaces(request: Request, create_default: bool = True):
+    ws = _ws(request)
+    return ws.list_workspaces(_uid(request)) if create_default else ws.store.list_workspaces(_uid(request))
 
 
 @router.post("/workspaces", response_model=WorkspaceRecord, status_code=status.HTTP_201_CREATED)
@@ -236,6 +294,9 @@ def create_run_sync(workspace_id: str, payload: AgentRunCreate, request: Request
             resource_ids=payload.resource_ids,
             preferred_skill=payload.preferred_skill,
             model_tier=payload.model_tier,
+            delivery_mode=payload.delivery_mode,
+            request_id=payload.request_id,
+            draft_id=payload.draft_id,
         )
     except WorkspaceError as exc:
         return _err(exc)
@@ -245,7 +306,13 @@ def create_run_sync(workspace_id: str, payload: AgentRunCreate, request: Request
 def create_run_stream(workspace_id: str, payload: AgentRunCreate, request: Request):
     uid = _uid(request)
     try:
-        _ws(request).require_workspace(workspace_id, uid)
+        ws = _ws(request)
+        ws.require_workspace(workspace_id, uid)
+        if payload.draft_id:
+            with ws.store._connection() as db:
+                draft = db.execute('SELECT 1 FROM work_drafts WHERE id=? AND owner_id=?', (payload.draft_id, uid)).fetchone()
+            if draft is None:
+                raise WorkspaceError('DRAFT_NOT_FOUND', '任务卡片配置不存在或无权使用', 404)
     except WorkspaceError as exc:
         return _err(exc)
 
@@ -260,6 +327,9 @@ def create_run_stream(workspace_id: str, payload: AgentRunCreate, request: Reque
             resource_ids=payload.resource_ids,
             preferred_skill=payload.preferred_skill,
             model_tier=payload.model_tier,
+            delivery_mode=payload.delivery_mode,
+            request_id=payload.request_id,
+            draft_id=payload.draft_id,
         ):
             name = ev["event"]
             body = json.dumps(ev["data"], ensure_ascii=False)
@@ -345,8 +415,21 @@ def get_wiki_page(workspace_id: str, slug: str, request: Request):
 def save_wiki_page(workspace_id: str, slug: str, payload: WorkspaceWikiUpdate, request: Request):
     try:
         return _ws(request).save_wiki_page(
-            workspace_id, _uid(request), slug, payload.content, title=payload.title
+            workspace_id, _uid(request), slug, payload.content, title=payload.title, expected_revision=payload.expected_revision
         )
+    except WorkspaceError as exc:
+        return _err(exc)
+
+
+@router.get('/workspaces/{workspace_id}/wiki/{slug}/revisions')
+def list_wiki_revisions(workspace_id: str, slug: str, request: Request):
+    ws = _ws(request)
+    try:
+        ws.require_workspace(workspace_id, _uid(request))
+        safe = ws._sanitize_slug(slug)
+        with ws.store._connection() as db:
+            rows = db.execute('SELECT revision,content,created_at FROM workspace_wiki_revisions WHERE workspace_id=? AND slug=? ORDER BY created_at DESC LIMIT 30', (workspace_id, safe)).fetchall()
+        return [dict(r) for r in rows]
     except WorkspaceError as exc:
         return _err(exc)
 
@@ -369,6 +452,7 @@ def generate_wiki_page(workspace_id: str, payload: WorkspaceWikiGenerateRequest,
             _uid(request),
             slug=payload.slug,
             topic=payload.topic,
+            draft_only=payload.draft_only,
             resource_ids=payload.resource_ids,
             llm=agent.strong_llm or agent.fast_llm,
         )

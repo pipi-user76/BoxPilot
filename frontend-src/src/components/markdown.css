@@ -1,0 +1,14 @@
+.bp-markdown { white-space: normal; overflow-wrap: anywhere; line-height: 1.75; font-size: 15px; }
+.bp-markdown > :first-child { margin-top: 0; }
+.bp-markdown h1 { font-size: 1.6em; }.bp-markdown h2 { font-size: 1.3em; }.bp-markdown h3 { font-size: 1.12em; }
+.bp-markdown p,.bp-markdown ul,.bp-markdown ol { margin: .7em 0; }
+.bp-markdown blockquote { margin: 1em 0; padding: .2em 1em; border-left: 3px solid #32969b; background: #32969b0b; }
+.bp-table-scroll { overflow-x: auto; max-width: 100%; margin: 1em 0; }
+.bp-markdown table { width: 100%; border-collapse: collapse; font-size: .95em; }
+.bp-markdown th,.bp-markdown td { border: 1px solid #9baaaa55; padding: .55em .8em; min-width: 80px; text-align: left; }
+.bp-markdown th { background: #32969b10; }
+.bp-markdown pre { white-space: pre; overflow-x: auto; padding: 14px; background: #122c3510; border-radius: 8px; }
+.bp-markdown code { font-family: Consolas,monospace; font-size: .9em; }
+.bp-code-block { position: relative; }.bp-code-block > button { float: right; margin: 6px; font-size: 12px; cursor: pointer; }
+.bp-mermaid { overflow-x: auto; }.bp-mermaid svg { max-width: 100%; height: auto; }
+.bp-image-placeholder { color: #687d80; font-size: .9em; }

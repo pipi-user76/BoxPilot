@@ -12,6 +12,7 @@ function renderLogin(initialEntry = '/login.html') {
         <Routes>
           <Route path="/login.html" element={<LoginPage />} />
           <Route path="/task_list.html" element={<div>Tasks Destination</div>} />
+          <Route path="/work" element={<div>Tasks Destination</div>} />
           <Route path="/kb.html" element={<div>KB Destination</div>} />
         </Routes>
       </AuthProvider>
@@ -195,11 +196,11 @@ describe('LoginPage', () => {
   });
 
   it('rejects /ui/login* and external URLs in sanitizeNextTarget while preserving valid deep links', () => {
-    expect(sanitizeNextTarget('/ui/login.html')).toBe('/task_list.html');
-    expect(sanitizeNextTarget('/ui/login?foo=1')).toBe('/task_list.html');
-    expect(sanitizeNextTarget('/ui/login/callback')).toBe('/task_list.html');
-    expect(sanitizeNextTarget('https://evil.example/ui/kb.html')).toBe('/task_list.html');
-    expect(sanitizeNextTarget('//evil.example/ui/kb.html')).toBe('/task_list.html');
+    expect(sanitizeNextTarget('/ui/login.html')).toBe('/work');
+    expect(sanitizeNextTarget('/ui/login?foo=1')).toBe('/work');
+    expect(sanitizeNextTarget('/ui/login/callback')).toBe('/work');
+    expect(sanitizeNextTarget('https://evil.example/ui/kb.html')).toBe('/work');
+    expect(sanitizeNextTarget('//evil.example/ui/kb.html')).toBe('/work');
     expect(sanitizeNextTarget('/ui/task_list.html?task=t-1')).toBe('/task_list.html?task=t-1');
     expect(sanitizeNextTarget('/ui/kb.html')).toBe('/kb.html');
   });

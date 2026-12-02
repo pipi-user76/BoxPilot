@@ -22,25 +22,13 @@ PRESET_DIMENSIONS = ("适用场景", "优缺点", "性能", "限制", "版本")
 MAX_SOURCES = 10
 MAX_CHARS_PER_PAGE = 4000
 
-COMPARE_SYSTEM = """你是严谨的技术调研助手。基于给定资料写一份简短对比报告，不要套表格，也不要输出 JSON。
+COMPARE_SYSTEM = """你是严谨的对比分析助手，只依据已提供的来源证据比较。
+第一行必须是：标题：<简洁的对比主题>
+然后按 ## 结论、## 横向对比表、## 关键差异与分歧、## 场景建议、## 风险与限制 输出。
+横向表格的行是维度，列是来源，每个重要单元格附 [n] 引用。
+明确区分来源未提及、不可访问和明确不支持，不因缺失资料断言对象不支持。
+资料版本、时间或单位不一致时说明不可比，不强行排名。不编造事实或引用，不以固定字数牺牲论据。"""
 
-第一行必须是：标题：<不超过 18 个字的对比主题>
-标题要让人一眼知道在对比什么，例如“Python Web 框架文档对比”“两本爬虫练习站点对比”；不要出现网址、域名、http 或“plus”。
-
-第二行空行，紧接着先写 `## 结论`：用两句话给出选择建议。这一节必须优先写完，后面的内容可以更短。
-然后依次写：
-## 来源速览
-每个来源一行：[n] 一句话说明是什么、是否可用；打不开或 404 的来源直接标“不可用”并排除比较。
-## 关键差异
-2 到 3 条，每条一句话。
-## 适用场景
-一两句话说明各自适合谁。
-## 风险与限制
-
-要求：
-1. 全文控制在 400 字以内，不要展开例子，不要抄原文。
-2. 引用资料时用 [n] 标注来源序号。
-3. 资料没覆盖就写“资料未覆盖”，不要编造。"""
 
 
 class WebCompareTemplate:
@@ -173,7 +161,7 @@ class WebCompareTemplate:
                     "index": index,
                     "title": title,
                     "text": body[:MAX_CHARS_PER_PAGE],
-                    "markdown": markdown[:MAX_CHARS_PER_PAGE],
+                    "markdown": markdown,
                     "words": _count_words(markdown),
                     "items": items,
                     "selector": selector,
@@ -221,11 +209,33 @@ class WebCompareTemplate:
             except Exception:  # noqa: BLE001
                 pass
 
-        # 单次请求只带每页压缩后的摘要，避免长上下文导致网关直接断连。
+        # 按维度选取有界片段，同时保留完整来源快照；不再只读取导语。
         blocks = []
+        matrix = []
         for page in pages:
-            digest = re.sub(r"\n{3,}", "\n\n", page["markdown"]).strip()[:900]
-            blocks.append(f"[{page['index']}] {page['title']}（{page['url']}）\n{digest}")
+            paragraphs = re.split(r"\n\s*\n", page['markdown'])
+            selected = [p for p in paragraphs if any(dim in p for dim in dims)]
+            excerpt = '\n\n'.join((selected + paragraphs[:2] + paragraphs[-2:]))[:7000]
+            dimensions = {}
+            if hasattr(self.llm, 'chat'):
+                try:
+                    response = self.llm.chat([
+                        {'role': 'system', 'content': '按给定维度从原文抽取事实，只输出 JSON 对象，每个维度为 {"summary":"简洁事实","quote":"原文连续摘录"}。未覆盖不填。不得推测。'},
+                        {'role': 'user', 'content': '维度：' + '、'.join(dims) + '\n原文：' + excerpt},
+                    ], max_tokens=1400, timeout=25, retries=0)
+                    raw = (response.text or '').strip().removeprefix('```json').removeprefix('```').removesuffix('```').strip()
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        for dim in dims:
+                            fact = parsed.get(dim)
+                            if isinstance(fact, dict) and isinstance(fact.get('quote'), str) and fact['quote'].strip() and fact['quote'] in excerpt and isinstance(fact.get('summary'), str):
+                                dimensions[dim] = {'summary': fact['summary'][:500], 'quote': fact['quote'], 'verification': 'quote_located'}
+                except Exception:
+                    logger.info('compare_source_card_unavailable', extra={'task_id': context.task_id, 'source': page['index']})
+            matrix.append({'source_index': page['index'], 'dimensions': dimensions})
+            evidence = json.dumps(dimensions, ensure_ascii=False) if dimensions else excerpt
+            blocks.append(f"[{page['index']}] {page['title']}（{page['url']}）\n{evidence}")
+        context.state['source_cards'] = matrix
         messages = [
             {"role": "system", "content": COMPARE_SYSTEM},
             {
@@ -296,6 +306,7 @@ class WebCompareTemplate:
             for p in pages
         ]
         payload["dimensions"] = context.state["dimensions"]
+        payload["source_cards"] = context.state.get("source_cards", [])
         cited = sorted({int(m) for m in re.findall(r"\[(\d{1,2})\]", payload.get("report") or "")})
         valid_cites = [idx for idx in cited if 1 <= idx <= len(pages)]
         invalid_cites = [idx for idx in cited if idx < 1 or idx > len(pages)]

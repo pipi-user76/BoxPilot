@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Iterable
 
+from backend.delivery import artifact_metadata, delivery_manifest
 from backend.config import settings
 from backend.db import TaskStore
 from backend.logging_config import get_logger
@@ -328,6 +329,7 @@ class TaskRunner:
                                 relative_path=spec.filename,
                                 content_type=spec.content_type,
                                 size_bytes=spec.size_bytes,
+                                **artifact_metadata(self.artifact_store.resolve(task_id, spec.filename), task.task_type.value),
                             )
                         )
                     self.store.finish_step(step.id, StepStatus.SUCCESS, outcome.output[:4000], None, None)
@@ -356,6 +358,7 @@ class TaskRunner:
                                 relative_path=spec.filename,
                                 content_type=spec.content_type,
                                 size_bytes=spec.size_bytes,
+                                **artifact_metadata(self.artifact_store.resolve(task_id, spec.filename), task.task_type.value),
                             )
                         )
                     self.store.finish_step(
@@ -408,6 +411,7 @@ class TaskRunner:
                 "message": "任务执行完成",
                 "task_type": task.task_type.value,
                 "completed_steps": completed_steps,
+                "delivery": delivery_manifest(self.store.get_task(task_id)),
                 "summary": task_result,
             },
             None,
@@ -496,6 +500,7 @@ class TaskRunner:
                 "message": "任务已取消",
                 "task_type": task_type.value,
                 "completed_steps": completed_steps,
+                "delivery": delivery_manifest(self.store.get_task(task_id)),
                 "summary": task_result,
             },
             "TASK_CANCELLED",

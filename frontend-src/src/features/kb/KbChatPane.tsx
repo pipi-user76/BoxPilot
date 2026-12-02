@@ -1,6 +1,8 @@
+import { Link } from 'react-router-dom';
 import React, { useEffect, useRef, useState } from 'react';
 import type { KnowledgeBaseRecord } from '../../types';
-import { renderMarkdownHtml, type ChatTurn } from './kbUtils';
+import { MarkdownContent, safeLink } from '../../components/MarkdownContent';
+import { type ChatTurn } from './kbUtils';
 
 export interface KbChatPaneProps {
   currentKb: KnowledgeBaseRecord | null;
@@ -103,6 +105,7 @@ export const KbChatPane: React.FC<KbChatPaneProps> = ({
       onDrop={handleDrop}
     >
       <div className="bp-kb-chat-bar">
+        {currentKb && <Link className="bp-btn small" to={`/agent?knowledge=${encodeURIComponent(currentKb.id)}`}>基于此知识库开展工作</Link>}
         <button
           type="button"
           className="bp-btn small bp-kb-mobile-back"
@@ -183,7 +186,7 @@ export const KbChatPane: React.FC<KbChatPaneProps> = ({
                 {turn.role === 'user' ? (
                   turn.text
                 ) : turn.text ? (
-                  <div dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(turn.text) }} />
+                  <MarkdownContent content={turn.text} />
                 ) : (
                   <span className="bp-kb-status-line">{turn.statusText || '正在连接知识库…'}</span>
                 )}
@@ -199,8 +202,8 @@ export const KbChatPane: React.FC<KbChatPaneProps> = ({
                         className={cite.used === false ? 'is-unused' : ''}
                       >
                         <div>
-                          {cite.url ? (
-                            <a href={cite.url} target="_blank" rel="noreferrer">
+                          {safeLink(cite.url || '') ? (
+                            <a href={safeLink(cite.url || '')} target="_blank" rel="noreferrer">
                               {cite.title || '文档'}
                             </a>
                           ) : (

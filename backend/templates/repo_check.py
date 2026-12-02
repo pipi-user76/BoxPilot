@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from backend.reporting import parse_test_output, table
+
 import json
 import re
 import shlex
@@ -942,6 +944,7 @@ class RepoCheckTemplate:
             "dependency_source": knowledge.dependency_source,
             "install_state": install_state,
         }
+        report["log_summary"] = parse_test_output(test_output)
         report_text = json.dumps(report, ensure_ascii=False, indent=2)
 
         guidance = {
@@ -1012,6 +1015,17 @@ class RepoCheckTemplate:
             ]
         )
 
+        parsed = report['log_summary']
+        counts = parsed['counts']
+        diagnostics = ['## 测试与环境诊断', guidance]
+        if counts:
+            diagnostics.append(table(['日志项目', '数量'], [[key, value] for key, value in counts.items()]))
+        else:
+            diagnostics.append('未识别到可靠的测试终结摘要，不能确认用例数量；请查看 test.log。')
+        if parsed['failure_samples']:
+            diagnostics.append(table(['失败线索（最多 10 项）'], [[line] for line in parsed['failure_samples']]))
+        diagnostics.append('日志解析仅用于排查，测试结论以执行状态与退出码为准。')
+        markdown = markdown.replace('# 代码仓库体检报告', '# 代码仓库体检报告\n\n## 核心结论\n\n' + message + '\n\n' + '\n\n'.join(diagnostics), 1)
         artifacts = [
             context.artifact_store.write_text(context.task_id, "check-report.md", markdown),
             context.artifact_store.write_text(context.task_id, "check-report.json", report_text),

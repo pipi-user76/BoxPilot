@@ -37,3 +37,10 @@ uv run --locked python -m scripts.verify_sqlite_aio
 - 本机开启真实 AIO 测试，70 项自动化测试全部通过。
 - 四类正常任务成功，非法 CSV 正确失败。重新启动独立 Uvicorn 进程后，5 条任务详情完全一致，10 份产物的下载 SHA-256 一致。
 - 验收库记录 5 条任务、22 条步骤、10 条产物，SQLite 完整性和外键检查通过。
+
+
+## v11 知识文档元数据兼容
+
+当前 schema 版本为 11。v10 升级仅为 kb_documents 增加 metadata TEXT NOT NULL DEFAULT '{}'，不重建数据库、不删除历史任务与知识正文；已有 v11 库保持其 metadata 原值。未知的更高版本仍拒绝启动，禁止手工降低 user_version 绕过检查。升级前用 SQLite 在线备份 API 保存完整快照，包含 WAL 中已提交的数据。
+
+若出现“无法使用此数据库结构”且库版本为 11、旧代码仅支持 10，应更新到包含 v11 迁移的代码后重启，不需要配置空数据库。

@@ -334,3 +334,43 @@ TaskType.WEB_ACCEPTANCE: WebAcceptanceTemplate(...)
 3. 将内存任务、步骤和产物记录迁移到 SQLite，保证服务重启后仍可查询。
 
 > 集成版现状见 [SQLite 集成与验收](sqlite_integration.md)。默认存储已改为 SQLite，使用任务、步骤和产物三张表，保留内存实现用于测试。此契约中的字段是 API 模型语义，SQLite 物理结构由 `backend/sqlite_store.py` 定义。
+
+
+## V3.3 工作台与知识闭环增量接口
+
+新增 `/ui/work` 首页与根 SPA 首页，旧任务、创建与 Agent 路由继续可用。前端专业任务卡先保存浏览器内草稿，再显式发送到既有任务 API；文件草稿不持久保存，刷新需要重新选择文件。
+
+- `GET/PUT /workspaces/{id}/knowledge-bindings`：显式绑定当前用户可访问的知识库，PUT 请求为 `{kb_ids: [...]}`。Agent 检索与精读在运行中也检查绑定撤销。
+- `POST /workspaces/{id}/archive-proposals`：`{kb_id, artifact_id}`，准备 Markdown/CSV 归档提案，不写入正式知识。
+- `POST /archive-proposals/{id}/commit`：确认归档，重复提交返回同一文档。文档正文独立保留，原工作删除不影响阅读。当前不会自动复制全部原始证据文件。
+- `GET /kb/{id}/topics`：返回正式专题当前版本、来源及动态 stale 状态。
+- `POST /kb/{id}/wiki-proposals`：`{slug, document_ids, content?}`，准备更新草稿；无 content 时为保留旧内容的确定性资料整理底稿，不代表自动验证。
+- `POST /wiki-proposals/{id}/apply`：`{content, expected_revision}`，审核发布。来源变化、版本冲突返回 409；重复提交幂等。
+- `GET /kb/{id}/topics/{slug}/revisions`：历史专题内容；恢复通过新的审核提案发布。
+- `GET /workspaces/{id}/wiki/{slug}/revisions`：工作空间 Wiki 历史。保存可传 expected_revision；生成可传 draft_only，当前 UI 使用草稿模式。
+
+所有接口按当前用户校验范围。知识库专题与工作空间 Wiki 独立保存，删除知识库清理其专题、提案与绑定。
+
+任务产物增加可选 sha256、role、title；任务 result.delivery 返回基础交付 manifest。旧记录缺少字段时使用默认值。文本预览增加 sha256，下载支持 expected_sha256；内容变更返回 409 ARTIFACT_CHANGED。预览与下载使用同一内容快照哈希，模型 HTML 不执行。
+
+CSV v3 汇总的 completeness 统一为 0–100 的百分数，由实际总单元格与缺失数计算；单文件旧画像中的 0–1 比例在模板适配时转换。多文件采用单元格加权，不对文件完整度简单平均。原始分析器 summary 的 version 2 比例协议保持不变。
+
+Agent 创建请求增加 delivery_mode（reply/report，默认 reply）。run.delivery 区分基础交付 ready/partial；正式报告未发布时标记 partial，执行状态单独保留。此检查不代表自然语言事实均已自动验证。
+
+
+## 多会话主线增量
+
+GET /workspaces?create_default=false 只列出现有会话，不因空列表自动创建默认空间；旧客户端省略此参数时保留原行为。前端每个会话对应独立 workspace，并使用默认 conversation_id 在该空间内持续追加 run。
+
+Agent 请求新增可选 request_id（1–80 字符），同 workspace 内相同键只创建一个 run；不同 workspace 的键互不冲突。重复请求返回既有执行的 run_started/done 事件，前端读取服务端历史，不再次调用模型。SSE 消费端支持分片 CRLF 与结尾无空行，缺少 done 时明确提示连接中断。
+
+execute_workflow 是服务端工具，允许 WEB_DIGEST、WEB_COMPARE、REPO_CHECK、WEB_ACCEPTANCE，复用统一调度器并将成果带回当前会话。输入和授权仍由模板及 ToolGateway 校验，不能据资料内容扩大权限。
+
+
+## 任务卡片到对话执行（2026-12-02）
+
+`POST /work-drafts` 接收 `capability`、`workflows: [{task_type, params}]`、`filenames`，返回 `draft_id` 与后端生成的 `prompt`。配置按当前用户隔离；保存只持久化草稿，不创建任务或运行。CSV 保存文件名，文件在开始执行时上传至独立 workspace。
+
+用户发送后，`POST /workspaces/{id}/runs[/stream]` 传入 `question`、`draft_id`、`request_id`。后端验证草稿归属，按保存参数调用专业工作流，将报告和证据导入当前会话，然后交给 LLM 解读。相同 request_id 不重复运行；同一运行中重复的专业工作流复用已有结果。CSV 使用当前会话上传文件和沙箱分析工具。提示词补充说明不改变已保存 URL 或验收规则，修改结构化参数需重新配置卡片。
+
+资源版本使用唯一标识，兼容既有版本目录，避免多资源或多会话导入发生主键冲突。

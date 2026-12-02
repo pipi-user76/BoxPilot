@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import uuid
 import shutil
 import stat
 from dataclasses import dataclass
@@ -51,7 +53,12 @@ class ArtifactStore:
         task_dir = self.ensure_task_dir(task_id)
         target = task_dir / filename
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
+        temporary = target.with_name('.' + target.name + '.' + uuid.uuid4().hex + '.tmp')
+        try:
+            temporary.write_bytes(content)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
         return ArtifactSpec(filename=filename, content_type=content_type, size_bytes=target.stat().st_size)
 
     def resolve(self, task_id: str, relative_path: str) -> Path:

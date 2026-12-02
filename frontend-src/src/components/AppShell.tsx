@@ -1,4 +1,5 @@
 import React from 'react';
+import { ConversationHistory } from './ConversationHistory';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { NotificationsBell } from './NotificationsBell';
@@ -14,7 +15,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   {
     to: '/task_list.html',
-    label: '任务工作台',
+    label: '任务历史',
     matchPrefixes: ['/task_list.html', '/tasks', '/create_task.html', '/create', '/workspace.html'],
     icon: (
       <svg
@@ -34,9 +35,9 @@ const NAV_ITEMS: NavItem[] = [
     ),
   },
   {
-    to: '/agent.html',
-    label: '云端工作空间',
-    matchPrefixes: ['/agent.html', '/agent'],
+    to: '/work',
+    label: '云端工作台',
+    matchPrefixes: ['/work', '/agent'],
     icon: (
       <svg
         viewBox="0 0 24 24"
@@ -123,7 +124,7 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 function resolveTitle(pathname: string): string {
-  if (pathname.startsWith('/agent')) return '云端工作空间';
+  if (pathname.startsWith('/agent') || pathname === '/work' || pathname === '/') return '工作台';
   if (pathname.startsWith('/kb')) return '知识库';
   if (pathname.startsWith('/schedules')) return '定时任务';
   if (pathname.startsWith('/users')) return '账号管理';
@@ -147,12 +148,12 @@ export const AppShell: React.FC = () => {
     navigate('/login.html', { replace: true });
   };
 
-  const visibleItems = NAV_ITEMS.filter((item) => !item.adminOnly || user?.is_admin);
+  const visibleItems = NAV_ITEMS.filter((item) => item.to !== '/task_list.html' && (!item.adminOnly || user?.is_admin)).sort((a, b) => Number(b.to === '/work') - Number(a.to === '/work'));
 
   return (
     <div className="bp-shell">
       <aside className="bp-rail" aria-label="主导航">
-        <NavLink to="/task_list.html" className="bp-rail-brand" title="Boxpilot">
+        <NavLink to="/work" className="bp-rail-brand" title="Boxpilot">
           <span className="bp-rail-emblem" aria-hidden="true">
             <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
               <path
@@ -195,6 +196,7 @@ export const AppShell: React.FC = () => {
             );
           })}
         </nav>
+        {user && <ConversationHistory />}
       </aside>
 
       <div className="bp-main-col">

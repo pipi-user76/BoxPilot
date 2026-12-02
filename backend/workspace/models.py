@@ -72,6 +72,8 @@ class WorkspaceMemoryUpdate(BaseModel):
 
 
 class WorkspaceWikiPageRecord(BaseModel):
+    revision: str = ""
+    is_draft: bool = False
     workspace_id: str
     slug: str
     title: str
@@ -81,17 +83,22 @@ class WorkspaceWikiPageRecord(BaseModel):
 
 
 class WorkspaceWikiUpdate(BaseModel):
+    expected_revision: str | None = None
     title: str | None = None
     content: str = ""
 
 
 class WorkspaceWikiGenerateRequest(BaseModel):
+    draft_only: bool = False
     slug: str = Field(default="overview", min_length=1, max_length=60)
     topic: str = Field(default="", max_length=200)
     resource_ids: list[str] | None = None
 
 
 class AgentRunCreate(BaseModel):
+    draft_id: str | None = Field(default=None, min_length=1, max_length=80)
+    request_id: str | None = Field(default=None, min_length=1, max_length=80)
+    delivery_mode: str = Field(default="reply", pattern="^(reply|report)$")
     question: str = Field(min_length=1, max_length=4000)
     conversation_id: str = Field(default="default", min_length=1, max_length=80)
     resource_ids: list[str] | None = None
@@ -123,6 +130,8 @@ class AgentArtifactRecord(BaseModel):
 
 
 class AgentRunRecord(BaseModel):
+    deduplicated: bool = False
+    delivery: dict[str, Any] = Field(default_factory=dict)
     id: str
     workspace_id: str
     owner_id: str

@@ -31,6 +31,9 @@ export interface TaskStep {
 }
 
 export interface Artifact {
+  sha256?: string;
+  role?: string;
+  title?: string;
   id: string;
   task_id: string;
   filename: string;
@@ -120,6 +123,7 @@ export interface CleanupRequest {
 }
 
 export interface ArtifactPreviewResponse {
+  sha256?: string;
   id: string;
   filename: string;
   content_type: string;

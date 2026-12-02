@@ -55,7 +55,7 @@ describe('ArtifactPreviewModal', () => {
 
     render(<ArtifactPreviewModal artifact={makeArtifact()} onClose={onClose} />);
 
-    expect(await screen.findByText(/# Report Heading/)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Report Heading' })).toBeInTheDocument();
     expect(screen.getByText(/内容已截断/)).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: 'Escape' });

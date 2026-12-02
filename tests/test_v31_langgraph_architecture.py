@@ -105,6 +105,8 @@ class V31LangGraphArchitectureTest(unittest.TestCase):
                 kind="upload",
             )
 
+            self.assertEqual(client.put(f"/workspaces/{ws_id}/knowledge-bindings", json={"kb_ids": [kb["id"]]}).status_code, 200)
+
             # 3) 验证 L2 专题 Wiki 生成、读取、编辑保存
             client.post(
                 f"/workspaces/{ws_id}/resources/upload",

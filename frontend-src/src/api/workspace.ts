@@ -17,7 +17,7 @@ export interface WorkspaceStreamEvent {
 }
 
 export const workspaceApi = {
-  list: () => apiRequest<WorkspaceRecord[]>('/workspaces'),
+  list: () => apiRequest<WorkspaceRecord[]>('/workspaces', { query: { create_default: false } }),
 
   create: (name: string, description = '') =>
     apiRequest<WorkspaceRecord>('/workspaces', {
@@ -70,10 +70,10 @@ export const workspaceApi = {
   listWiki: (workspaceId: string) =>
     apiRequest<WorkspaceWikiPageRecord[]>(`/workspaces/${workspaceId}/wiki`),
 
-  saveWiki: (workspaceId: string, slug: string, content: string, title?: string) =>
+  saveWiki: (workspaceId: string, slug: string, content: string, title?: string, expectedRevision?: string) =>
     apiRequest<WorkspaceWikiPageRecord>(`/workspaces/${workspaceId}/wiki/${encodeURIComponent(slug)}`, {
       method: 'PUT',
-      body: { content, title },
+      body: { content, title, expected_revision: expectedRevision },
     }),
 
   deleteWiki: (workspaceId: string, slug: string) =>
@@ -84,11 +84,11 @@ export const workspaceApi = {
 
   generateWiki: (
     workspaceId: string,
-    payload: { slug?: string; topic?: string; resource_ids?: string[] | null } = {},
+    payload: { slug?: string; topic?: string; resource_ids?: string[] | null; draft_only?: boolean } = {},
   ) =>
     apiRequest<WorkspaceWikiPageRecord>(`/workspaces/${workspaceId}/wiki/generate`, {
       method: 'POST',
-      body: { slug: payload.slug || 'overview', topic: payload.topic || '', resource_ids: payload.resource_ids ?? null },
+      body: { draft_only: payload.draft_only ?? false, slug: payload.slug || 'overview', topic: payload.topic || '', resource_ids: payload.resource_ids ?? null },
     }),
 
   getRunCheckpoint: (workspaceId: string, runId: string) =>
@@ -146,33 +146,32 @@ export const workspaceApi = {
     const reader = res.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
-    let currentEvent = 'message';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const blocks = buffer.split('\n\n');
-      buffer = blocks.pop() || '';
-      for (const block of blocks) {
-        let evName = currentEvent;
-        const dataLines: string[] = [];
-        for (const rawLine of block.split('\n')) {
-          const line = rawLine.trim();
-          if (line.startsWith('event:')) {
-            evName = line.slice(6).trim();
-          } else if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5).trim());
-          }
-        }
-        if (dataLines.length > 0) {
-          try {
-            const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
-            onEvent({ event: evName, data: parsed });
-          } catch {
-            onEvent({ event: evName, data: { raw: dataLines.join('\n') } });
-          }
-        }
+    let completed = false;
+    const accept = (block: string) => {
+      let name = 'message';
+      const lines: string[] = [];
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) name = line.slice(6).trim();
+        if (line.startsWith('data:')) lines.push(line.slice(5).trimStart());
       }
-    }
+      if (!lines.length) return;
+      let data: Record<string, unknown>;
+      try { data = JSON.parse(lines.join('\n')) as Record<string, unknown>; }
+      catch { throw new Error('执行进度数据不完整，请重新打开会话读取已保存记录。'); }
+      if (name === 'done') completed = true;
+      if (name !== 'reasoning') onEvent({ event: name, data });
+    };
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, '\n');
+        const blocks = buffer.split('\n\n');
+        buffer = blocks.pop() || '';
+        for (const block of blocks) accept(block);
+        if (done) { if (buffer.trim()) accept(buffer); break; }
+      }
+      if (!completed) throw new Error('执行连接中断，已保存记录不会丢失，请在当前会话检查进度或重试。');
+    } finally { reader.releaseLock(); }
   },
 };

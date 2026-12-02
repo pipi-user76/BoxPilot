@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import hashlib
 import csv
 import io
 import logging
@@ -364,7 +365,10 @@ class KnowledgeBaseService:
             artifact_name=artifact_name, kind=kind,
         )
         if self.index is not None:
-            self._embed_into_index(doc)
+            try:
+                self._embed_into_index(doc)
+            except Exception as exc:  # Content is already persisted; lexical retrieval remains available.
+                logger.warning('kb_index_pending', extra={'document_id': doc.id, 'error_type': type(exc).__name__})
         return self.store.get_kb_document(doc.id) or doc
 
     def _embed_into_index(self, doc: KbDocumentRecord) -> None:
@@ -751,5 +755,16 @@ class KnowledgeBaseService:
                                 "snippet": snippet,
                             }
                         )
+        verified = []
+        for hit in results:
+            doc = self.store.get_kb_document(hit['document_id'])
+            if doc is None or doc.kb_id != hit['kb_id']:
+                continue
+            digest = hashlib.sha256(doc.content.encode('utf-8')).hexdigest()
+            snippet = hit.get('snippet') or ''
+            offset = doc.content.find(snippet)
+            hit.update(revision_id=digest, content_hash=digest, locator=f"chars:{offset}:{offset + len(snippet)}" if offset >= 0 else 'document', verification_status='located' if offset >= 0 else 'document_only')
+            verified.append(hit)
+        results = verified
         results.sort(key=lambda x: x["score"], reverse=True)
         return results[:limit]

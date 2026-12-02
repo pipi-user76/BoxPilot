@@ -163,6 +163,7 @@ def create_app(
             skill_reg,
             sandbox_adapter=selected_adapter,
             kb_service=app.state.kb_service,
+            workflow_runner=selected_runner,
         )
         if agent_llm is not None:
             strong_client = agent_llm
@@ -186,6 +187,8 @@ def create_app(
             fast_client = strong_client
         app.state.workspace_store = ws_store
         app.state.workspace_service = ws_service
+        from backend.knowledge_bridge import KnowledgeBridge
+        app.state.knowledge_bridge = KnowledgeBridge(ws_service, app.state.kb_service)
         app.state.skill_registry = skill_reg
         lg_checkpointer = SharedSqliteCheckpointer(ws_db_path)
         app.state.langgraph_checkpointer = lg_checkpointer
@@ -240,7 +243,7 @@ def create_app(
 
     @app.get("/ui")
     def read_ui_root() -> RedirectResponse:
-        return RedirectResponse("/ui/task_list.html")
+        return RedirectResponse("/ui/work")
 
     @app.get("/ui/{full_path:path}", include_in_schema=False)
     def serve_ui(full_path: str) -> FileResponse:
@@ -348,7 +351,7 @@ def create_app(
 
     @app.get("/")
     def read_root() -> RedirectResponse:
-        return RedirectResponse("/ui/task_list.html")
+        return RedirectResponse("/ui/work")
 
     @app.get("/health", response_model=HealthResponse)
     def health(request: Request) -> HealthResponse:

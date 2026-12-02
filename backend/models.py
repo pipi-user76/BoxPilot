@@ -70,6 +70,9 @@ class TaskStep(BaseModel):
 
 
 class Artifact(BaseModel):
+    sha256: str = ""
+    role: str = ""
+    title: str = ""
     """已登记产物；relative_path 不允许暴露宿主绝对路径。"""
     id: str = Field(default_factory=lambda: str(uuid4()))
     task_id: str
@@ -201,6 +204,7 @@ class ArtifactPreviewResponse(BaseModel):
     kind: str
     text: str | None = None
     truncated: bool = False
+    sha256: str = ""
     url: str
 
 

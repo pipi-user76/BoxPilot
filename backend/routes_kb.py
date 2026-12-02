@@ -7,6 +7,8 @@ import json
 
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from backend.workspace.store import WorkspaceError
 
 from backend.config import settings
 from backend.kb import KnowledgeBaseError, KnowledgeBaseService
@@ -27,6 +29,49 @@ from backend.models import (
 )
 
 router = APIRouter(tags=["knowledge-base"])
+
+
+class WikiProposalCreate(BaseModel):
+    slug: str = Field(min_length=1, max_length=60)
+    document_ids: list[str] = Field(min_length=1, max_length=50)
+    content: str | None = Field(default=None, max_length=40_000)
+
+
+class WikiProposalApply(BaseModel):
+    content: str = Field(min_length=1, max_length=40_000)
+    expected_revision: str = Field(max_length=80)
+
+
+@router.get('/kb/{kb_id}/topics')
+def list_topics(kb_id: str, request: Request):
+    try:
+        return request.app.state.knowledge_bridge.topics(kb_id, _user_id(request))
+    except (KnowledgeBaseError, WorkspaceError) as exc:
+        return _error(exc)
+
+
+@router.post('/kb/{kb_id}/wiki-proposals', status_code=201)
+def propose_wiki(kb_id: str, payload: WikiProposalCreate, request: Request):
+    try:
+        return request.app.state.knowledge_bridge.propose_topic(kb_id, _user_id(request), payload.slug, payload.document_ids, payload.content)
+    except (KnowledgeBaseError, WorkspaceError) as exc:
+        return _error(exc)
+
+
+@router.post('/wiki-proposals/{proposal_id}/apply')
+def apply_wiki(proposal_id: str, payload: WikiProposalApply, request: Request):
+    try:
+        return request.app.state.knowledge_bridge.apply_topic(proposal_id, _user_id(request), payload.content, payload.expected_revision)
+    except (KnowledgeBaseError, WorkspaceError) as exc:
+        return _error(exc)
+
+
+@router.get('/kb/{kb_id}/topics/{slug}/revisions')
+def wiki_revisions(kb_id: str, slug: str, request: Request):
+    try:
+        return request.app.state.knowledge_bridge.topic_history(kb_id, _user_id(request), slug)
+    except (KnowledgeBaseError, WorkspaceError) as exc:
+        return _error(exc)
 
 SUPPORTED_UPLOADS = (".txt", ".md", ".pdf")
 
@@ -87,6 +132,9 @@ def list_kb(request: Request):
 def delete_kb(kb_id: str, request: Request):
     try:
         _service(request).delete(kb_id, _user_id(request))
+        with request.app.state.workspace_service.store._connection(write=True) as db:
+            for table in ('knowledge_topics', 'knowledge_topic_revisions', 'knowledge_wiki_proposals', 'workspace_knowledge_bindings', 'knowledge_archive_proposals'):
+                db.execute(f'DELETE FROM {table} WHERE kb_id=?', (kb_id,))
     except KnowledgeBaseError as exc:
         return _error(exc)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

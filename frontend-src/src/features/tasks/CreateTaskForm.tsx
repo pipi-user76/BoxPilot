@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { tagsApi, tasksApi } from '../../api';
-import type { TaskType } from '../../types';
+import type { TaskType, CreateTaskRequest, BatchCreateRequest } from '../../types';
 import {
   FEATURE_META,
   FEATURE_TYPES,
@@ -18,11 +18,21 @@ export interface CreateTaskSuccessResult {
   batchId?: string;
 }
 
+export type TaskDraft = { schema_version: 1; task_type: TaskType; tags: string[] } & (
+  { mode: 'single'; payload: CreateTaskRequest } |
+  { mode: 'batch'; payload: BatchCreateRequest } |
+  { mode: 'csv'; files: File[] }
+);
+class DraftSaved extends Error {}
+
 export interface CreateTaskFormProps {
   defaultType?: TaskType;
   lockType?: boolean;
   onSuccess: (result: CreateTaskSuccessResult) => void;
   onCancel?: () => void;
+  onDraft?: (draft: TaskDraft) => void;
+  draftSubmitLabel?: string;
+  defaultDigestMode?: 'single' | 'compare' | 'deep_research';
 }
 
 interface FieldRow {
@@ -100,9 +110,12 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
   lockType = false,
   onSuccess,
   onCancel,
+  onDraft,
+  draftSubmitLabel = '保存任务草稿',
+  defaultDigestMode = 'single',
 }) => {
   const [taskType, setTaskType] = useState<TaskType>(defaultType);
-  const [digestMode, setDigestMode] = useState<'single' | 'compare' | 'deep_research'>('single');
+  const [digestMode, setDigestMode] = useState<'single' | 'compare' | 'deep_research'>(defaultDigestMode);
 
   // Shared URL / batch / tags state
   const [url, setUrl] = useState('');
@@ -133,7 +146,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
 
   // REPO_CHECK specific
   const [repoUrl, setRepoUrl] = useState('');
-  const [repoInstallDeps, setRepoInstallDeps] = useState(true);
+  const [repoInstallDeps, setRepoInstallDeps] = useState(!onDraft);
   const [repoAllowVersionMismatch, setRepoAllowVersionMismatch] = useState(true);
   const [repoGenerateWiki, setRepoGenerateWiki] = useState(true);
 
@@ -325,7 +338,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
         if (csvFiles.some((f) => f.size > 5 * 1024 * 1024)) throw new Error('单个 CSV 不能超过 5 MB。');
         if (totalSize > 20 * 1024 * 1024) throw new Error('CSV 总大小不能超过 20 MB。');
 
-        const created = await tasksApi.createCsv(csvFiles);
+        const created = await createCsv(csvFiles);
         if (tags.length) {
           await tagsApi.putTaskTags(created.id, tags).catch(() => {});
         }
@@ -347,7 +360,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
           .filter(Boolean);
         const dimensions = [...compareDimensions, ...extra].slice(0, 8);
 
-        const created = await tasksApi.create({
+        const created = await createSingle({
           task_type: 'WEB_COMPARE',
           params: { urls, dimensions },
         });
@@ -371,7 +384,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
           .map((line) => line.trim())
           .filter(Boolean)
           .slice(0, 8);
-        const created = await tasksApi.create({
+        const created = await createSingle({
           task_type: 'WEB_DIGEST',
           params: {
             mode: 'deep_research',
@@ -402,7 +415,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
 
       if (targets.length > 0) {
         const mergedTargets = primary && !targets.includes(primary) ? [primary, ...targets] : targets;
-        const batch = await tasksApi.createBatch({
+        const batch = await createBatch({
           task_type: taskType,
           targets: mergedTargets,
           batch_name: batchName.trim(),
@@ -449,17 +462,31 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
         }
       }
 
-      const created = await tasksApi.create({ task_type: taskType, params });
+      const created = await createSingle({ task_type: taskType, params });
       if (tags.length) {
         await tagsApi.putTaskTags(created.id, tags).catch(() => {});
       }
       onSuccess({ kind: 'single', taskType, taskId: created.id });
     } catch (err: unknown) {
+      if (err instanceof DraftSaved) return;
       setError(err instanceof Error ? err.message : '提交任务失败');
     } finally {
       setSubmitting(false);
     }
   };
+
+  async function createSingle(payload: CreateTaskRequest) {
+    if (onDraft) { onDraft({ schema_version: 1, task_type: payload.task_type, tags, mode: 'single', payload }); throw new DraftSaved(); }
+    return tasksApi.create(payload);
+  }
+  async function createBatch(payload: BatchCreateRequest) {
+    if (onDraft) { onDraft({ schema_version: 1, task_type: payload.task_type, tags, mode: 'batch', payload }); throw new DraftSaved(); }
+    return tasksApi.createBatch(payload);
+  }
+  async function createCsv(files: File[]) {
+    if (onDraft) { onDraft({ schema_version: 1, task_type: 'CSV_ANALYSIS', tags, mode: 'csv', files }); throw new DraftSaved(); }
+    return tasksApi.createCsv(files);
+  }
 
   const renderTagEditor = () => (
     <div className="tp-field">
@@ -1393,7 +1420,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
         <button type="submit" className="tp-btn primary" disabled={submitting}>
           {submitting
             ? '正在提交…'
-            : taskType === 'WEB_ACCEPTANCE'
+            : onDraft ? draftSubmitLabel : taskType === 'WEB_ACCEPTANCE'
               ? '开始检查'
               : '提交任务'}
         </button>

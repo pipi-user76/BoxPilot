@@ -589,3 +589,22 @@
     border-left: 0;
   }
 }
+
+/* 会话属于全局导航，在首页及工作台持续可见。 */
+.bp-rail { min-height: 0; }
+.bp-rail-nav { flex: none; }
+.bp-chat-history { flex: 1; min-height: 0; display: flex; flex-direction: column; margin-top: 12px; }
+.bp-chat-history-content { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.bp-chat-new { padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; color: var(--primary); font-size: 13px; }
+.bp-chat-history h2 { color: var(--muted); font-size: 12px; font-weight: 500; margin: 20px 10px 10px; }
+.bp-chat-history-list { overflow-y: auto; min-height: 0; }
+.bp-chat-history-list a { display: block; padding: 10px; margin-bottom: 3px; border-radius: 8px; color: var(--ink-secondary); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bp-chat-history-list a:hover,.bp-chat-history-list a[aria-current=page] { background: var(--surface); color: var(--primary-strong); }
+.bp-chat-history-list p { font-size: 12px; color: var(--muted); padding: 10px; }
+.bp-chat-toggle { display: none; }
+@media(max-width:860px) {
+ .bp-chat-history { flex: none; margin: 0; }
+ .bp-chat-toggle { display: block; border: 0; background: transparent; color: var(--ink-secondary); font: inherit; font-size: 12px; padding: 12px; }
+ .bp-chat-history-content { display: none; }
+ .bp-chat-history.is-open .bp-chat-history-content { display: flex; position: fixed; bottom: 66px; left: 10px; width: min(300px,calc(100vw - 20px)); max-height: 65dvh; padding: 14px; background: var(--rail-bg); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 30px #0002; }
+}

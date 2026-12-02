@@ -46,6 +46,8 @@ export interface WorkspaceMemoryRecord {
 }
 
 export interface WorkspaceWikiPageRecord {
+  revision?: string;
+  is_draft?: boolean;
   workspace_id: string;
   slug: string;
   title: string;
@@ -111,6 +113,7 @@ export interface AgentEvidenceRecord {
 }
 
 export interface AgentRunRecord {
+  delivery?: { status: string; missing?: string[] };
   id: string;
   workspace_id: string;
   owner_id: string;
@@ -133,6 +136,9 @@ export interface AgentRunRecord {
 }
 
 export interface AgentRunCreatePayload {
+  draft_id?: string;
+  request_id?: string;
+  delivery_mode?: 'reply' | 'report';
   question: string;
   conversation_id?: string;
   resource_ids?: string[] | null;

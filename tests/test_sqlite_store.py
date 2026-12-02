@@ -5,7 +5,7 @@ import sqlite3
 import unittest
 
 from backend.models import Artifact, StepStatus, TaskStatus, TaskType, utc_now
-from backend.sqlite_store import SQLiteTaskStore
+from backend.sqlite_store import SQLiteTaskStore, SCHEMA_VERSION
 from tests.support import workspace_temp_dir
 
 
@@ -96,8 +96,35 @@ class SQLiteStoreTests(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-        self.assertEqual(version, 10)
+        self.assertEqual(version, SCHEMA_VERSION)
         self.assertIn("schedules", tables)
         self.assertIn("notifications", tables)
         self.assertIn("knowledge_bases", tables)
         self.assertEqual(upgraded.get_task(task.id).params["tag"], "legacy")
+
+    def test_upgrades_v10_without_losing_documents(self):
+        kb = self.store.create_knowledge_base('legacy', '', 'owner')
+        doc = self.store.add_kb_document(kb.id, title='document', url='', content='keep content')
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute('ALTER TABLE kb_documents DROP COLUMN metadata')
+            db.execute('PRAGMA user_version = 10')
+            db.commit()
+        self.store.init_db()
+        self.assertEqual(self.store.get_kb_document(doc.id).content, 'keep content')
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 11)
+            self.assertEqual(db.execute('SELECT metadata FROM kb_documents WHERE id=?', (doc.id,)).fetchone()[0], '{}')
+
+    def test_reopens_v11_without_changing_metadata_and_rejects_future_version(self):
+        kb = self.store.create_knowledge_base('existing', '', 'owner')
+        doc = self.store.add_kb_document(kb.id, title='document', url='', content='keep content')
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute('UPDATE kb_documents SET metadata=? WHERE id=?', ('{"source":"preserved"}', doc.id))
+            db.commit()
+        self.store.init_db()
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('SELECT metadata FROM kb_documents WHERE id=?', (doc.id,)).fetchone()[0], '{"source":"preserved"}')
+            db.execute('PRAGMA user_version = 12')
+            db.commit()
+        with self.assertRaises(RuntimeError):
+            self.store.init_db()

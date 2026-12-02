@@ -624,3 +624,5 @@
     min-width: 160px;
   }
 }
+
+.bp-kb-topic-panel { flex: none; max-height: 45vh; overflow: auto; }

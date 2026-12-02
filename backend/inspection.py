@@ -7,6 +7,8 @@ import io
 import json
 from urllib.parse import urlsplit
 
+from backend.reporting import inspection_details, table
+
 GOALS = {
     "navigation": "页面状态与最终地址",
     "content": "主体内容展示",
@@ -466,12 +468,13 @@ def write_reports(context, report):
     md = [
         "# 网页检查与验收报告",
         f"目标：{report['url']}",
-        f"总体结论：{LABELS[report['overall']]}",
+        f"总体结论：{LABELS[report['overall']]}（{report['overall']}）",
+        " / ".join(f"{LABELS[k]} {v} 项" for k, v in report["counts"].items()),
         f"检查时间：{report['checked_at']}",
         "## 检查范围",
         report["coverage"],
         "## 环境",
-        json.dumps(report["environment"], ensure_ascii=False),
+        table(["环境项目", "记录"], [[k, v] for k, v in report["environment"].items() if not isinstance(v, (dict, list))]),
         "## 检查项",
     ]
     for r in report["checks"]:
@@ -481,7 +484,7 @@ def write_reports(context, report):
                 f"### {r['label']}：{LABELS[r['status']]}",
                 r["reason"],
                 f"证据：{r['evidence']}",
-                json.dumps(r["data"], ensure_ascii=False)[:5000],
+                inspection_details(r),
             ]
         )
     md.append("## 问题清单")

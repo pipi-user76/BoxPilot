@@ -1,3 +1,4 @@
+import { KnowledgeTopics } from '../features/kb/KnowledgeTopics';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { ApiError, extractErrorMessage, kbApi, triggerUnauthorized } from '../api';
@@ -812,6 +813,7 @@ export const KbPage: React.FC = () => {
         </div>
       </header>
 
+      {currentKbId && <KnowledgeTopics key={currentKbId} kbId={currentKbId} documentIds={Array.from(savedSelection)} />}
       <div className="bp-kb-body">
         <SplitPane
           id="kb-sessions"

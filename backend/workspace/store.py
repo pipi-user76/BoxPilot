@@ -13,6 +13,8 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import threading
+import os
 from typing import Any
 import uuid
 
@@ -28,6 +30,8 @@ from backend.workspace.models import (
     WorkspaceResourceRecord,
     WorkspaceWikiPageRecord,
 )
+
+_wiki_lock = threading.RLock()
 
 WORKSPACE_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS workspaces (
@@ -311,8 +315,12 @@ class SQLiteWorkspaceStore:
         finally:
             db.close()
         with self._connection(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS agent_deliveries (run_id TEXT PRIMARY KEY REFERENCES agent_runs(id) ON DELETE CASCADE, payload_json TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS agent_run_requests (workspace_id TEXT NOT NULL, request_id TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE, PRIMARY KEY(workspace_id,request_id))")
+            db.execute("CREATE TABLE IF NOT EXISTS work_drafts (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, payload_json TEXT NOT NULL)")
             for stmt in WORKSPACE_SCHEMA:
                 db.execute(stmt)
+            db.execute("CREATE TABLE IF NOT EXISTS workspace_wiki_revisions (workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, slug TEXT NOT NULL, revision TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(workspace_id,slug,revision))")
 
     # ---------- Workspaces ----------
 
@@ -488,17 +496,25 @@ class SQLiteWorkspaceStore:
     # ---------- Agent Runs & Events & Artifacts ----------
 
     def create_run(
-        self, workspace_id: str, owner_id: str, question: str, *, conversation_id: str = "default"
+        self, workspace_id: str, owner_id: str, question: str, *, conversation_id: str = "default", request_id: str | None = None
     ) -> AgentRunRecord:
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         now = _now_iso()
         with self._connection(write=True) as db:
+            existing = db.execute('SELECT run_id FROM agent_run_requests WHERE workspace_id=? AND request_id=?', (workspace_id, request_id)).fetchone() if request_id else None
+            if existing:
+                row = db.execute('SELECT * FROM agent_runs WHERE id=? AND owner_id=?', (existing[0], owner_id)).fetchone()
+                if row is None:
+                    raise WorkspaceError('RUN_NOT_FOUND', '执行记录不存在', 404)
+                return self._row_to_run(row, events=[], artifacts=[]).model_copy(update={'deduplicated': True})
             db.execute(
                 """INSERT INTO agent_runs
                    (id, workspace_id, owner_id, conversation_id, question, status, created_at)
                    VALUES (?, ?, ?, ?, ?, 'running', ?)""",
                 (run_id, workspace_id, owner_id, conversation_id, question, now),
             )
+            if request_id:
+                db.execute('INSERT INTO agent_run_requests VALUES (?,?,?)', (workspace_id, request_id, run_id))
         return AgentRunRecord(
             id=run_id,
             workspace_id=workspace_id,
@@ -703,8 +719,12 @@ class SQLiteWorkspaceStore:
         events: list[AgentEventRecord],
         artifacts: list[AgentArtifactRecord],
     ) -> AgentRunRecord:
+        with self._connection() as db:
+            delivery_row = db.execute('SELECT payload_json FROM agent_deliveries WHERE run_id=?', (row['id'],)).fetchone()
+        delivery = json.loads(delivery_row[0]) if delivery_row else {}
         return AgentRunRecord(
             id=row["id"],
+            delivery=delivery,
             workspace_id=row["workspace_id"],
             owner_id=row["owner_id"],
             conversation_id=row["conversation_id"] or "default",
@@ -917,7 +937,7 @@ class WorkspaceService:
             return existing
 
         resource_id = f"res_{uuid.uuid4().hex[:10]}"
-        revision_id = "rev_001"
+        revision_id = f"rev_{uuid.uuid4().hex[:16]}"
         ws_dir = self.workspace_dir(workspace_id)
         stage_dir = ws_dir / "resources" / f".stage_{uuid.uuid4().hex[:8]}"
         files_dir = stage_dir / "files"
@@ -1238,6 +1258,12 @@ class WorkspaceService:
             raise WorkspaceError("ARTIFACT_TOO_LARGE", "产物超过大小限制", 413)
 
         safe_name = _sanitize_filename(filename or resolved.name, fallback="output.txt")
+        if safe_name.endswith('.echarts.json'):
+            from backend.chart_safety import validate_chart
+            try:
+                validate_chart(data)
+            except (ValueError, UnicodeError) as exc:
+                raise WorkspaceError('INVALID_CHART', str(exc), 422) from exc
         art_id = f"art_{uuid.uuid4().hex[:10]}"
         exports_dir = ws_dir / "exports" / run_id
         exports_dir.mkdir(parents=True, exist_ok=True)
@@ -1279,6 +1305,8 @@ class WorkspaceService:
         path = (ws_dir / art.relative_path).resolve()
         if not path.is_relative_to(ws_dir) or not path.is_file():
             raise WorkspaceError("ARTIFACT_MISSING", "产物文件缺失", 404)
+        if _sha256_bytes(path.read_bytes()) != art.sha256:
+            raise WorkspaceError("ARTIFACT_CHANGED", "产物内容与已发布版本不一致", 409)
         return art, path
 
     # ---------- L2 专题 Wiki（wiki/*.md，纯文件、人机共编、零图数据库） ----------
@@ -1311,7 +1339,8 @@ class WorkspaceService:
             if not p.is_file() or p.is_symlink():
                 continue
             slug = p.stem
-            content = p.read_text(encoding="utf-8", errors="replace")
+            snapshot = p.read_bytes()
+            content = snapshot.decode("utf-8", errors="replace")
             stat = p.stat()
             pages.append(
                 WorkspaceWikiPageRecord(
@@ -1319,6 +1348,7 @@ class WorkspaceService:
                     slug=slug,
                     title=self._extract_wiki_title(content, slug),
                     content=content,
+                    revision=_sha256_bytes(snapshot),
                     char_count=len(content),
                     updated_at=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc),
                 )
@@ -1333,19 +1363,21 @@ class WorkspaceService:
         target = (wdir / f"{safe}.md").resolve()
         if not target.is_relative_to(wdir) or not target.is_file():
             raise WorkspaceError("WIKI_NOT_FOUND", f"专题 Wiki 页面 {safe} 不存在", 404)
-        content = target.read_text(encoding="utf-8", errors="replace")
+        snapshot = target.read_bytes()
+        content = snapshot.decode("utf-8", errors="replace")
         stat = target.stat()
         return WorkspaceWikiPageRecord(
             workspace_id=workspace_id,
             slug=safe,
             title=self._extract_wiki_title(content, safe),
             content=content,
+            revision=_sha256_bytes(snapshot),
             char_count=len(content),
             updated_at=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc),
         )
 
     def save_wiki_page(
-        self, workspace_id: str, owner_id: str, slug: str, content: str, *, title: str | None = None
+        self, workspace_id: str, owner_id: str, slug: str, content: str, *, title: str | None = None, expected_revision: str | None = None
     ) -> WorkspaceWikiPageRecord:
         self.require_workspace(workspace_id, owner_id)
         safe = self._sanitize_slug(slug)
@@ -1357,14 +1389,27 @@ class WorkspaceService:
         if title and not body.startswith("#"):
             body = f"# {title.strip()}\n\n{body}"
         if len(body) > 40_000:
-            body = body[:40_000]
-        target.write_text(body + "\n", encoding="utf-8")
+            raise WorkspaceError('WIKI_TOO_LARGE', 'Wiki 超过 40000 字符，未截断保存', 422)
+        with _wiki_lock:
+            previous = target.read_bytes() if target.is_file() else b''
+            current_revision = _sha256_bytes(previous) if previous else ''
+            if expected_revision is not None and expected_revision != current_revision:
+                raise WorkspaceError('WIKI_REVISION_CONFLICT', 'Wiki 已被更新，请重新读取并审核差异', 409)
+            with self.store._connection(write=True) as db:
+                if previous:
+                    db.execute('INSERT OR IGNORE INTO workspace_wiki_revisions VALUES (?,?,?,?,?)', (workspace_id, safe, current_revision, previous.decode('utf-8'), _now_iso()))
+                revision = _sha256_bytes((body + '\n').encode('utf-8'))
+                db.execute('INSERT OR IGNORE INTO workspace_wiki_revisions VALUES (?,?,?,?,?)', (workspace_id, safe, revision, body + '\n', _now_iso()))
+                temporary = target.with_suffix('.' + uuid.uuid4().hex + '.tmp')
+                temporary.write_bytes((body + '\n').encode('utf-8'))
+                os.replace(temporary, target)
         stat = target.stat()
         return WorkspaceWikiPageRecord(
             workspace_id=workspace_id,
             slug=safe,
             title=self._extract_wiki_title(body, title or safe),
             content=body,
+            revision=revision,
             char_count=len(body),
             updated_at=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc),
         )
@@ -1412,8 +1457,15 @@ class WorkspaceService:
         topic: str = "",
         resource_ids: list[str] | None = None,
         llm=None,
+        draft_only: bool = False,
     ) -> WorkspaceWikiPageRecord:
         """用户手动触发：基于 L1 catalog.jsonl 与 L3 资料摘要生成或增量更新 L2 专题 Wiki。"""
+        base_revision = ''
+        def publish(workspace_id, owner_id, slug, content, *, title=None):
+            if not draft_only:
+                return self.save_wiki_page(workspace_id, owner_id, slug, content, title=title, expected_revision=base_revision)
+            return WorkspaceWikiPageRecord(workspace_id=workspace_id, slug=slug, title=title or slug, content=content, char_count=len(content), revision=base_revision, is_draft=True)
+
         ws = self.require_workspace(workspace_id, owner_id)
         safe = self._sanitize_slug(slug)
         resources = self.store.list_resources(workspace_id)
@@ -1436,6 +1488,7 @@ class WorkspaceService:
         existing = ""
         existing_path = self._wiki_dir(workspace_id) / f"{safe}.md"
         if existing_path.is_file():
+            base_revision = _sha256_bytes(existing_path.read_bytes())
             existing = existing_path.read_text(encoding="utf-8", errors="replace")[:2500]
 
         llm_ready = llm is not None and getattr(llm, "available", lambda: False)()
@@ -1472,7 +1525,7 @@ class WorkspaceService:
                         max_tokens=1800,
                     )
                 if (res_llm.text or "").strip():
-                    return self.save_wiki_page(workspace_id, owner_id, safe, res_llm.text.strip())
+                    return publish(workspace_id, owner_id, safe, res_llm.text.strip())
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1502,4 +1555,4 @@ class WorkspaceService:
                 lines.append(f"### {first_line}")
                 lines.append(rest[:400].strip())
                 lines.append("")
-        return self.save_wiki_page(workspace_id, owner_id, safe, "\n".join(lines), title=title)
+        return publish(workspace_id, owner_id, safe, "\n".join(lines), title=title)

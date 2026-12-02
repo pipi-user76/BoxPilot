@@ -149,7 +149,7 @@ class ApiTests(unittest.TestCase):
         """确认根路径跳转和前台静态文件都来自新 backend/frontend 框架。"""
         root = self.client.get("/", follow_redirects=False)
         self.assertEqual(root.status_code, 307)
-        self.assertEqual(root.headers["location"], "/ui/task_list.html")
+        self.assertEqual(root.headers["location"], "/ui/work")
 
         page = self.client.get("/ui/task_list.html")
         self.assertEqual(page.status_code, 200)
