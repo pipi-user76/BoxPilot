@@ -1,0 +1,109 @@
+.bp-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(34, 48, 60, 0.38);
+  backdrop-filter: blur(2px);
+  display: grid;
+  place-items: center;
+  z-index: 200;
+  padding: 16px;
+}
+
+.bp-confirm-modal {
+  width: min(420px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  box-shadow: 0 22px 54px rgba(34, 48, 60, 0.22);
+  padding: 20px 22px;
+  display: grid;
+  gap: 14px;
+}
+
+.bp-confirm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bp-confirm-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.bp-confirm-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  font-size: 16px;
+  color: var(--muted);
+}
+
+.bp-confirm-close:hover:not(:disabled) {
+  background: var(--surface-soft);
+  color: var(--ink);
+}
+
+.bp-confirm-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink-secondary);
+  word-break: break-word;
+}
+
+.bp-confirm-error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+  font-size: 12.5px;
+}
+
+.bp-confirm-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.bp-confirm-btn {
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.bp-confirm-btn:hover:not(:disabled) {
+  background: var(--surface-soft);
+}
+
+.bp-confirm-btn.danger {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #fff;
+}
+
+.bp-confirm-btn.danger:hover:not(:disabled) {
+  filter: brightness(0.93);
+}
+
+.bp-confirm-btn:disabled,
+.bp-confirm-close:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}

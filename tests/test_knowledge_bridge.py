@@ -114,6 +114,59 @@ class KnowledgeBridgeTests(unittest.TestCase):
         self.kb.delete_document(self.base.id, 'u1', doc.id)
         self.assertTrue(self.bridge.topics(self.base.id, 'u1')[0]['stale'])
 
+    def test_defaults_recommend_auto_archive_on_pin_and_topic_wiki_injection(self):
+        # 1. 默认常驻知识库自动绑定到新建会话
+        self.assertEqual(self.bridge.default_kbs('u1'), [])
+        self.bridge.set_default_kbs('u1', [self.base.id])
+        self.assertEqual(self.bridge.default_kbs('u1'), [self.base.id])
+        new_ws = self.ws.create_workspace('u1', '自动绑定测试')
+        self.bridge.apply_defaults_to_workspace(new_ws.id, 'u1')
+        self.assertEqual(self.bridge.bindings(new_ws.id, 'u1'), [self.base.id])
+
+        # 2. 专题 Wiki 新增未纳入资料检测 & 注入工作台 Agent 上下文
+        doc1 = self.kb.add_text(self.base.id, 'u1', title='华东区 Q3 销售报告', url='', content='华东区客单价提升 15%。')
+        prop = self.bridge.propose_topic(self.base.id, 'u1', 'sales_east', [doc1.id], '# 华东销售总纲\n核心结论：Q3 增长 15%。')
+        self.bridge.apply_topic(prop['id'], 'u1', prop['content'], '')
+        topics_before = self.bridge.topics(self.base.id, 'u1')
+        self.assertFalse(topics_before[0]['needs_update'])
+        self.assertEqual(topics_before[0]['new_sources'], [])
+
+        # 新增一篇未纳入专题的新文档 -> needs_update=True, new_sources 包含新文档
+        doc2 = self.kb.add_text(self.base.id, 'u1', title='华东区 Q4 预测', url='', content='预计 Q4 增长 20%。')
+        topics_after = self.bridge.topics(self.base.id, 'u1')
+        self.assertTrue(topics_after[0]['needs_update'])
+        self.assertEqual([s['document_id'] for s in topics_after[0]['new_sources']], [doc2.id])
+
+        # 专题 Wiki 注入 Agent 初始系统消息
+        skills = SkillRegistry(Path(self.tmp.name) / 'skills')
+        tools = ToolGateway(self.ws, skills, kb_service=self.kb)
+        service = AgentService(self.ws, skills, tools)
+        msgs = service._build_initial_messages(new_ws.id, 'u1', 'default', '汇总华东销售趋势', None, None)
+        sys_text = '\n'.join(m['content'] for m in msgs if m['role'] == 'system')
+        self.assertIn('已绑定知识库专题 Wiki 总纲', sys_text)
+        self.assertIn('华东销售总纲', sys_text)
+
+        # 3. 提问意图零模型推荐知识库
+        recs = self.bridge.recommend_kbs('u1', '帮我分析华东区 Q3 销售报告的数据趋势')
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]['id'], self.base.id)
+
+        # 4. 置顶定稿自动归档至知识库
+        cfg = self.bridge.update_binding_settings(
+            new_ws.id, 'u1', auto_archive_pinned=True, auto_archive_kb_id=self.base.id
+        )
+        self.assertTrue(cfg['auto_archive_pinned'])
+        run = self.ws.store.create_run(new_ws.id, 'u1', '生成汇总')
+        md_path = self.ws.run_work_dir(new_ws.id, run.id) / 'final.md'
+        md_path.write_text('# 最终定稿\n自动归档内容。', encoding='utf-8')
+        art = self.ws.publish_artifact(workspace_id=new_ws.id, owner_id='u1', run_id=run.id, source_path=md_path)
+        res1 = self.bridge.auto_archive_if_enabled(new_ws.id, 'u1', art.id)
+        self.assertTrue(res1 and res1['archived'])
+        self.assertFalse(res1['already'])
+        res2 = self.bridge.auto_archive_if_enabled(new_ws.id, 'u1', art.id)
+        self.assertTrue(res2 and res2['archived'] and res2['already'])
+        self.assertEqual(len(self.kb.list_documents(self.base.id, 'u1')), 3)
+
 
 if __name__ == '__main__':
     unittest.main()

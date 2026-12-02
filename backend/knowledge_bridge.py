@@ -26,20 +26,38 @@ class KnowledgeBridge:
             db.execute('CREATE TABLE IF NOT EXISTS knowledge_wiki_proposals (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, kb_id TEXT NOT NULL, slug TEXT NOT NULL, base_revision TEXT NOT NULL, payload_json TEXT NOT NULL, applied_revision TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS workspace_knowledge_bindings (workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, kb_id TEXT NOT NULL, PRIMARY KEY(workspace_id,kb_id))')
             db.execute('CREATE TABLE IF NOT EXISTS knowledge_archive_proposals (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, workspace_id TEXT NOT NULL, kb_id TEXT NOT NULL, artifact_id TEXT NOT NULL, sha256 TEXT NOT NULL, status TEXT NOT NULL, document_id TEXT, UNIQUE(workspace_id,kb_id,artifact_id))')
+            db.execute('CREATE TABLE IF NOT EXISTS user_default_kbs (owner_id TEXT NOT NULL, kb_id TEXT NOT NULL, PRIMARY KEY(owner_id,kb_id))')
+            db.execute("CREATE TABLE IF NOT EXISTS workspace_kb_settings (workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE, auto_archive_pinned INTEGER NOT NULL DEFAULT 0, auto_archive_kb_id TEXT NOT NULL DEFAULT '')")
 
     def topics(self, kb_id: str, owner_id: str) -> list[dict[str, Any]]:
         self.kb.require(kb_id, owner_id)
         with self.store._connection() as db:
             rows = db.execute('SELECT r.payload_json FROM knowledge_topics t JOIN knowledge_topic_revisions r ON r.kb_id=t.kb_id AND r.slug=t.slug AND r.revision=t.revision WHERE t.kb_id=?', (kb_id,)).fetchall()
+        kb_docs = self.kb.list_documents(kb_id, owner_id)
+        doc_map = {d.id: d for d in kb_docs}
         result = []
         for row in rows:
             topic = json.loads(row[0])
             stale = []
+            source_ids: set[str] = set()
             for source in topic['sources']:
-                doc = self.kb.store.get_kb_document(source['document_id'])
+                sid = source['document_id']
+                source_ids.add(sid)
+                doc = doc_map.get(sid) or self.kb.store.get_kb_document(sid)
                 if doc is None or doc.kb_id != kb_id or hashlib.sha256(doc.content.encode('utf-8')).hexdigest() != source['revision']:
-                    stale.append(source['document_id'])
-            result.append({**topic, 'stale': bool(stale), 'changed_sources': stale})
+                    stale.append(sid)
+            new_sources = [
+                {'document_id': d.id, 'title': d.title}
+                for d in kb_docs
+                if d.id not in source_ids
+            ]
+            result.append({
+                **topic,
+                'stale': bool(stale),
+                'changed_sources': stale,
+                'new_sources': new_sources,
+                'needs_update': bool(stale or new_sources),
+            })
         return result
 
     def propose_topic(self, kb_id: str, owner_id: str, slug: str, document_ids: list[str], content: str | None = None) -> dict[str, Any]:
@@ -107,12 +125,207 @@ class KnowledgeBridge:
 
     def bind(self, workspace_id: str, owner_id: str, ids: list[str]) -> list[str]:
         self.workspace.require_workspace(workspace_id, owner_id)
-        for kb_id in ids:
+        deduped = list(dict.fromkeys(ids))
+        for kb_id in deduped:
             self.kb.require(kb_id, owner_id)
         with self.store._connection(write=True) as db:
             db.execute('DELETE FROM workspace_knowledge_bindings WHERE workspace_id=?', (workspace_id,))
-            db.executemany('INSERT INTO workspace_knowledge_bindings VALUES (?,?)', [(workspace_id, k) for k in dict.fromkeys(ids)])
-        return ids
+            db.executemany('INSERT INTO workspace_knowledge_bindings VALUES (?,?)', [(workspace_id, k) for k in deduped])
+        return deduped
+
+    def default_kbs(self, owner_id: str) -> list[str]:
+        with self.store._connection() as db:
+            ids = {r[0] for r in db.execute('SELECT kb_id FROM user_default_kbs WHERE owner_id=?', (owner_id,)).fetchall()}
+        return [k.id for k in self.kb.list(owner_id) if k.id in ids]
+
+    def set_default_kbs(self, owner_id: str, ids: list[str]) -> list[str]:
+        deduped = list(dict.fromkeys(ids))
+        for kb_id in deduped:
+            self.kb.require(kb_id, owner_id)
+        with self.store._connection(write=True) as db:
+            db.execute('DELETE FROM user_default_kbs WHERE owner_id=?', (owner_id,))
+            db.executemany('INSERT INTO user_default_kbs VALUES (?,?)', [(owner_id, k) for k in deduped])
+        return deduped
+
+    def apply_defaults_to_workspace(self, workspace_id: str, owner_id: str) -> list[str]:
+        defaults = self.default_kbs(owner_id)
+        if not defaults:
+            return []
+        return self.bind(workspace_id, owner_id, defaults)
+
+    def binding_settings(self, workspace_id: str, owner_id: str) -> dict[str, Any]:
+        kb_ids = self.bindings(workspace_id, owner_id)
+        with self.store._connection() as db:
+            row = db.execute(
+                'SELECT auto_archive_pinned, auto_archive_kb_id FROM workspace_kb_settings WHERE workspace_id=?',
+                (workspace_id,),
+            ).fetchone()
+        auto_enabled = bool(row['auto_archive_pinned']) if row else False
+        target_kb_id = str(row['auto_archive_kb_id'] or '') if row else ''
+        owned_ids = {k.id for k in self.kb.list(owner_id)}
+        if target_kb_id and target_kb_id not in owned_ids:
+            target_kb_id = ''
+        if not target_kb_id and kb_ids:
+            target_kb_id = kb_ids[0]
+        return {
+            'kb_ids': kb_ids,
+            'auto_archive_pinned': auto_enabled,
+            'auto_archive_kb_id': target_kb_id,
+        }
+
+    def update_binding_settings(
+        self,
+        workspace_id: str,
+        owner_id: str,
+        *,
+        kb_ids: list[str] | None = None,
+        auto_archive_pinned: bool | None = None,
+        auto_archive_kb_id: str | None = None,
+    ) -> dict[str, Any]:
+        self.workspace.require_workspace(workspace_id, owner_id)
+        if kb_ids is not None:
+            self.bind(workspace_id, owner_id, kb_ids)
+        if auto_archive_pinned is not None or auto_archive_kb_id is not None:
+            current = self.binding_settings(workspace_id, owner_id)
+            next_enabled = current['auto_archive_pinned'] if auto_archive_pinned is None else bool(auto_archive_pinned)
+            next_kb = current['auto_archive_kb_id'] if auto_archive_kb_id is None else (auto_archive_kb_id or '').strip()
+            if next_kb:
+                self.kb.require(next_kb, owner_id)
+            with self.store._connection(write=True) as db:
+                db.execute(
+                    'INSERT OR REPLACE INTO workspace_kb_settings (workspace_id, auto_archive_pinned, auto_archive_kb_id) VALUES (?,?,?)',
+                    (workspace_id, 1 if next_enabled else 0, next_kb),
+                )
+        return self.binding_settings(workspace_id, owner_id)
+
+    def auto_archive_if_enabled(self, workspace_id: str, owner_id: str, artifact_id: str) -> dict[str, Any] | None:
+        """若当前工作空间开启了“置顶定稿自动归档”，则幂等归档到目标知识库。"""
+        cfg = self.binding_settings(workspace_id, owner_id)
+        if not cfg['auto_archive_pinned']:
+            return None
+        target_kb_id = cfg['auto_archive_kb_id'] or (cfg['kb_ids'][0] if cfg['kb_ids'] else '')
+        if not target_kb_id:
+            return {'archived': False, 'message': '已开启置顶自动归档，但尚未绑定目标知识库。'}
+        try:
+            kb = self.kb.require(target_kb_id, owner_id)
+            proposal = self.propose(workspace_id, owner_id, target_kb_id, artifact_id)
+            if proposal.get('status') == 'committed':
+                return {'archived': True, 'already': True, 'kb_id': kb.id, 'kb_name': kb.name, 'document_id': proposal.get('document_id')}
+            committed = self.commit(proposal['id'], owner_id)
+            return {'archived': True, 'already': False, 'kb_id': kb.id, 'kb_name': kb.name, 'document_id': committed.get('document_id')}
+        except WorkspaceError as exc:
+            return {'archived': False, 'message': exc.message}
+
+    @staticmethod
+    def _extract_query_terms(query: str) -> list[str]:
+        cleaned = (query or '').strip().lower()
+        if len(cleaned) < 2:
+            return []
+        terms: list[str] = []
+        # 英文/数字词元
+        for tok in re.findall(r'[a-z0-9_.-]{2,}', cleaned):
+            if tok not in terms:
+                terms.append(tok)
+        # 中文片段与 2-gram
+        for seg in re.findall(r'[\u4e00-\u9fff]{2,}', cleaned):
+            if seg not in terms:
+                terms.append(seg)
+            if len(seg) > 2:
+                for i in range(0, min(len(seg) - 1, 14)):
+                    bg = seg[i:i + 2]
+                    if bg not in terms:
+                        terms.append(bg)
+        return terms[:24]
+
+    def recommend_kbs(self, owner_id: str, query: str, *, limit: int = 3) -> list[dict[str, Any]]:
+        """零模型开销的知识库意图推荐：基于知识库名、备注、专题 Wiki 与文档标题/正文匹配。"""
+        terms = self._extract_query_terms(query)
+        if not terms:
+            return []
+        kbs = self.kb.list(owner_id)
+        if not kbs:
+            return []
+        scored: list[dict[str, Any]] = []
+        for kb in kbs:
+            score = 0
+            reason = ''
+            name_low = (kb.name or '').lower()
+            note_low = (kb.note or '').lower()
+            name_hits = sum(1 for t in terms if t in name_low)
+            if name_hits:
+                score += name_hits * 6
+                reason = f'命中知识库名称「{kb.name}」'
+            note_hits = sum(1 for t in terms if t in note_low)
+            if note_hits:
+                score += note_hits * 3
+                reason = reason or '命中知识库说明'
+            try:
+                topics = self.topics(kb.id, owner_id)
+            except Exception:  # noqa: BLE001
+                topics = []
+            for topic in topics:
+                slug_low = str(topic.get('slug') or '').lower()
+                content_low = str(topic.get('content') or '')[:1200].lower()
+                th = sum(1 for t in terms if t in slug_low or t in content_low)
+                if th:
+                    score += th * 4
+                    if not reason:
+                        reason = f"命中专题 Wiki「{topic.get('slug')}」"
+            docs = self.kb.list_documents(kb.id, owner_id)
+            best_doc_title = ''
+            best_doc_hits = 0
+            for doc in docs[:40]:
+                title_low = (doc.title or '').lower()
+                snippet_low = (doc.content or '')[:1500].lower()
+                dh = sum(2 for t in terms if t in title_low) + sum(1 for t in terms if t in snippet_low)
+                if dh > 0:
+                    score += min(dh, 8)
+                    if dh > best_doc_hits:
+                        best_doc_hits = dh
+                        best_doc_title = doc.title
+            if best_doc_title and not reason:
+                reason = f'命中文档《{best_doc_title[:24]}》'
+            if score > 0:
+                scored.append({
+                    'id': kb.id,
+                    'name': kb.name,
+                    'note': kb.note,
+                    'score': score,
+                    'reason': reason or '内容相关',
+                })
+        scored.sort(key=lambda item: (-item['score'], item['name']))
+        return scored[:max(1, min(limit, 10))]
+
+    def render_bound_topics_prompt(self, workspace_id: str, owner_id: str, *, max_chars: int = 2400) -> str:
+        """渲染当前工作空间已绑定知识库的专题 Wiki 总纲，供 Agent 作为先导地图优先参考。"""
+        bound_ids = self.bindings(workspace_id, owner_id)
+        if not bound_ids:
+            return ''
+        kb_map = {k.id: k for k in self.kb.list(owner_id)}
+        parts: list[str] = []
+        used = 0
+        for kb_id in bound_ids:
+            kb = kb_map.get(kb_id)
+            if kb is None:
+                continue
+            try:
+                topics = self.topics(kb_id, owner_id)
+            except Exception:  # noqa: BLE001
+                continue
+            for topic in topics[:4]:
+                content = str(topic.get('content') or '').strip()
+                if not content:
+                    continue
+                budget = min(900, max_chars - used)
+                if budget <= 120:
+                    break
+                status_tag = '待复核更新' if topic.get('needs_update') else '已审核'
+                chunk = content[:budget] + ('...' if len(content) > budget else '')
+                parts.append(f"### 知识库「{kb.name}」/ 专题 `{topic.get('slug')}`（{status_tag}）\n{chunk}")
+                used += len(chunk)
+            if max_chars - used <= 120:
+                break
+        return '\n\n'.join(parts)
 
     def propose(self, workspace_id: str, owner_id: str, kb_id: str, artifact_id: str) -> dict[str, Any]:
         self.kb.require(kb_id, owner_id)

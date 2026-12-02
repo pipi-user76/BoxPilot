@@ -115,6 +115,7 @@ def build_workspace_graph(
                 "name": tc.name,
                 "arguments": tc.arguments,
                 "raw_arguments": tc.raw_arguments or json.dumps(tc.arguments, ensure_ascii=False),
+                "parse_error": tc.parse_error,
             }
             for tc in res.tool_calls
         ]
@@ -160,27 +161,39 @@ def build_workspace_graph(
             tname = str(tc["name"])
             targs = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
             tid = str(tc["id"])
-            sig = _args_signature(tname, targs)
-            seen[sig] = seen.get(sig, 0) + 1
+            parse_error = tc.get("parse_error")
 
             emit_fn(
                 "tool_call",
                 {"step": steps_used, "tool_call_id": tid, "name": tname, "arguments": targs},
             )
 
-            # 防线 4：重复调用哈希拦截
-            if seen[sig] >= 2:
+            if parse_error:
                 tool_output: dict[str, Any] = {
                     "ok": False,
-                    "duplicate_blocked": True,
-                    "error": f"工具 {tname} 使用相同参数已执行过，已自动拦截以避免重复消耗 Token；请更换检索策略或直接基于已有结果作答。",
+                    "args_truncated": True,
+                    "error": (
+                        f"[TOOL_ARGS_TRUNCATED] {parse_error}"
+                        "请将单次脚本/参数大幅精简（如 <=60 行）或拆分为多步执行，不要一次性输出过长内容。"
+                    ),
                     "duration_ms": 0,
                 }
             else:
-                # 防线 1 在 ToolGateway 内部硬编码强制执行（截断 + 大文件大纲防护）
-                tool_output = tool_gateway.execute(tname, targs, ctx)
-                if tname == "read_skill" and tool_output.get("ok"):
-                    emit_fn("skill_activated", {"skill": targs.get("skill_name"), "via": "tool"})
+                sig = _args_signature(tname, targs)
+                seen[sig] = seen.get(sig, 0) + 1
+                # 防线 4：重复调用哈希拦截
+                if seen[sig] >= 2:
+                    tool_output = {
+                        "ok": False,
+                        "duplicate_blocked": True,
+                        "error": f"工具 {tname} 使用相同参数已执行过，已自动拦截以避免重复消耗 Token；请更换检索策略或直接基于已有结果作答。",
+                        "duration_ms": 0,
+                    }
+                else:
+                    # 防线 1 在 ToolGateway 内部硬编码强制执行（截断 + 大文件大纲防护）
+                    tool_output = tool_gateway.execute(tname, targs, ctx)
+                    if tname == "read_skill" and tool_output.get("ok"):
+                        emit_fn("skill_activated", {"skill": targs.get("skill_name"), "via": "tool"})
 
             serialized = json.dumps(tool_output, ensure_ascii=False)
             preview = serialized[:600] + ("..." if len(serialized) > 600 else "")

@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     MAX_CSV_TOTAL_BYTES: int = 20 * 1024 * 1024
     TRUSTED_GIT_HOSTS: str = "github.com,gitee.com,gitlab.com"
     REPO_CLONE_ATTEMPTS: int = 2
-    REPO_CLONE_TIMEOUT_SECONDS: int = 60
+    REPO_CLONE_TIMEOUT_SECONDS: int = 120
     REPO_TEST_TIMEOUT_SECONDS: int = 180
     REPO_INSTALL_TIMEOUT_SECONDS: int = 240
     REPO_PYTHON_INSTALL_TIMEOUT_SECONDS: int = 180
@@ -90,8 +90,9 @@ class Settings(BaseSettings):
     # Agent Harness 6 项防线默认预算：软预算强制优雅收尾，硬预算物理兜底。
     AGENT_SOFT_STEPS: int = 6
     AGENT_HARD_STEPS: int = 8
+    AGENT_MAX_OUTPUT_TOKENS: int = 8192
     AGENT_MAX_TOKEN_BUDGET: int = 80_000
-    AGENT_RUN_TIMEOUT_SECONDS: int = 180
+    AGENT_RUN_TIMEOUT_SECONDS: int = 240
     AGENT_TOOL_TIMEOUT_SECONDS: int = 30
     AGENT_MAX_READ_LINES: int = 150
     AGENT_MAX_READ_CHARS: int = 5000

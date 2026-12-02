@@ -194,6 +194,7 @@ def _column_stats(name: str, values: list[str]) -> dict[str, Any]:
         item.update(
             {
                 "type": "integer" if is_integer else "number",
+                "sum": _round(sum(numbers)),
                 "min": _round(min(numbers)),
                 "max": _round(max(numbers)),
                 "mean": _round(sum(numbers) / len(numbers)),

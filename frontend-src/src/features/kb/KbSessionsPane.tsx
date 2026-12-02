@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { ConfirmDialog } from '../../components/ConfirmDialog';
 import type { NormalizedConversation } from './kbUtils';
 
 export interface KbSessionsPaneProps {
@@ -23,6 +24,8 @@ export const KbSessionsPane: React.FC<KbSessionsPaneProps> = ({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<NormalizedConversation | null>(null);
+  const [deleteError, setDeleteError] = useState('');
   const cancellingRef = useRef(false);
 
   const startRename = (conv: NormalizedConversation) => {
@@ -53,10 +56,16 @@ export const KbSessionsPane: React.FC<KbSessionsPaneProps> = ({
     }
   };
 
-  const handleDelete = async (id: string) => {
-    setBusyId(id);
+  const confirmDelete = async () => {
+    if (!pendingDelete || busyId) return;
+    const target = pendingDelete;
+    setBusyId(target.id);
+    setDeleteError('');
     try {
-      await onDelete(id);
+      await onDelete(target.id);
+      setPendingDelete(null);
+    } catch (e) {
+      setDeleteError(e instanceof Error ? e.message : '删除会话失败，请重试');
     } finally {
       setBusyId(null);
     }
@@ -157,7 +166,10 @@ export const KbSessionsPane: React.FC<KbSessionsPaneProps> = ({
                         title="删除会话"
                         aria-label={`删除会话 ${conv.title}`}
                         disabled={busyId === conv.id}
-                        onClick={() => void handleDelete(conv.id)}
+                        onClick={() => {
+                          setDeleteError('');
+                          setPendingDelete(conv);
+                        }}
                       >
                         ×
                       </button>
@@ -169,6 +181,23 @@ export const KbSessionsPane: React.FC<KbSessionsPaneProps> = ({
           })
         )}
       </div>
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="确认删除历史会话"
+        description={`确定要删除历史会话「${pendingDelete?.title || ''}」吗？删除后该会话内的问答记录将无法恢复。`}
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        danger
+        busy={Boolean(pendingDelete && busyId === pendingDelete.id)}
+        error={deleteError}
+        onCancel={() => {
+          if (!busyId) {
+            setPendingDelete(null);
+            setDeleteError('');
+          }
+        }}
+        onConfirm={() => void confirmDelete()}
+      />
     </aside>
   );
 };

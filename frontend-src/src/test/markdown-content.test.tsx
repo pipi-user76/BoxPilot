@@ -1,5 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import { MarkdownContent, safeLink } from '../components/MarkdownContent';
+import { isMindmapSource, parseMermaidMindmap } from '../components/MindmapChart';
 import { parseSafeChart } from '../features/workspace/chartSafety';
 
 describe('shared content rendering', () => {
@@ -23,5 +24,33 @@ describe('shared content rendering', () => {
     expect(safeLink('https://example.com/')).toBe('https://example.com/');
     expect(() => parseSafeChart('{"series":[{"type":"bar","data":[1,2]}]}')).not.toThrow();
     for (const option of [{ series: [{ type: 'custom' }] }, { series: [{ type: 'bar' }], tooltip: { formatter: '<img>' } }, { series: [{ type: 'bar', symbol: 'image://https://evil.test' }] }]) expect(() => parseSafeChart(JSON.stringify(option))).toThrow();
+  });
+
+  it('parses Mermaid mindmap syntax and renders it via the interactive ECharts mindmap card', () => {
+    const mm = [
+      'mindmap',
+      '  root((BoxPilot))',
+      '    技术栈与规模',
+      '      Python 70 文件',
+      '    核心模块',
+      '      应用入口 · main.py',
+    ].join('\n');
+    expect(isMindmapSource(mm)).toBe(true);
+    expect(isMindmapSource('flowchart TD\n  A --> B')).toBe(false);
+    const tree = parseMermaidMindmap(mm);
+    expect(tree).toEqual({
+      name: 'BoxPilot',
+      children: [
+        { name: '技术栈与规模', children: [{ name: 'Python 70 文件' }] },
+        { name: '核心模块', children: [{ name: '应用入口 · main.py' }] },
+      ],
+    });
+
+    const { container } = render(<MarkdownContent content={`\`\`\`mermaid\n${mm}\n\`\`\``} />);
+    const card = container.querySelector('[data-diagram-kind="echarts-mindmap"]');
+    expect(card).toBeInTheDocument();
+    expect(card).toHaveAttribute('data-mindmap-root', 'BoxPilot');
+    expect(screen.getByRole('button', { name: '重置视图' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '放大查看' })).toBeInTheDocument();
   });
 });

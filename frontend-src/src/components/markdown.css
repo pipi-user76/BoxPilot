@@ -10,5 +10,19 @@
 .bp-markdown pre { white-space: pre; overflow-x: auto; padding: 14px; background: #122c3510; border-radius: 8px; }
 .bp-markdown code { font-family: Consolas,monospace; font-size: .9em; }
 .bp-code-block { position: relative; }.bp-code-block > button { float: right; margin: 6px; font-size: 12px; cursor: pointer; }
-.bp-mermaid { overflow-x: auto; }.bp-mermaid svg { max-width: 100%; height: auto; }
+.bp-mermaid { overflow-x: auto; padding: 14px 12px; display: flex; justify-content: center; }
+.bp-mermaid svg { max-width: 100%; height: auto; }
+.bp-mermaid-zoomed { padding: 20px; max-height: 78vh; overflow: auto; }
+.bp-mermaid-zoomed svg { min-width: min(760px, 85vw); max-width: none; height: auto; }
+.bp-diagram-card { margin: 12px 0; border: 1px solid var(--line-strong, #d5cebe); border-radius: 11px; background: var(--surface, #fdfbf6); overflow: hidden; }
+.bp-diagram-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 12px; background: var(--surface-soft, #f2eee4); border-bottom: 1px solid var(--line, #e5dfd2); }
+.bp-diagram-title { font-size: 12px; font-weight: 500; color: var(--ink-secondary, #4b5b68); }
+.bp-diagram-actions { display: flex; align-items: center; gap: 6px; }
+.bp-diagram-actions button { padding: 3px 9px; border-radius: 6px; border: 1px solid var(--line-strong, #d5cebe); background: var(--surface, #fdfbf6); color: var(--ink, #22303c); font-size: 11.5px; cursor: pointer; }
+.bp-diagram-actions button:hover { border-color: var(--primary, #2b7d8c); color: var(--primary-strong, #226673); }
+.bp-mindmap-canvas { width: 100%; min-height: 300px; }
+.bp-mindmap-fallback { padding: 12px 16px; font-size: 13px; color: var(--ink, #22303c); }
+.bp-mindmap-fallback ul { margin: 6px 0 0; padding-left: 18px; }
+.bp-diagram-lightbox { position: fixed; inset: 0; z-index: 220; background: rgba(34, 48, 60, 0.45); backdrop-filter: blur(3px); display: grid; place-items: center; padding: 20px; }
+.bp-diagram-lightbox-panel { width: min(1160px, 95vw); max-height: 90vh; display: flex; flex-direction: column; border-radius: 14px; border: 1px solid var(--line-strong, #d5cebe); background: var(--surface, #fdfbf6); box-shadow: 0 24px 64px rgba(18, 36, 46, 0.28); overflow: hidden; }
 .bp-image-placeholder { color: #687d80; font-size: .9em; }

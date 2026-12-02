@@ -5,9 +5,9 @@
 ## 项目概述与核心原则
 
 BoxPilot 是基于 **AIO Sandbox** 的轻量任务执行与云端 Agent 协作工作台，采用「确定性工作流 + 受控智能探索」双模式架构，包含以下核心模块：
-- 确定性任务类型：`WEB_DIGEST`（网页资料整理，支持单页导读/字段提取/有界深度研究三档）、`WEB_COMPARE`（多网页对比，含维度自动补全与来源引用核验）、`CSV_ANALYSIS`（CSV 数据分析）、`REPO_CHECK`（代码仓库体检，支持可选 6 步轻量 DeepWiki 架构导读与路径引用校验）、`WEB_ACCEPTANCE`（网页检查与验收）
-- 云端 Agent 工作空间（V3.1）：基于 **LangGraph StateGraph + SqliteSaver（复用 `boxpilot.db`）× V2.1 六项 Harness 防线**，提供 L0(`memory.md`) / L1(`catalog.jsonl`) / L2(`wiki/*.md`) / L3(`sources/` & `artifacts/`) 四层统一知识空间、6 个按需渐进披露平台 Skill 及 `ToolGateway`（含 `kb_search`、`repo_scan`、`web_fetch_guarded`、`web_search_optional`）
-- 平台能力：既有知识库（Chroma + SQLite FTS5 混合检索 RAG，通过 `kb_search` 与云端工作空间双轨互通）、定时任务与站内通知、用户账号与鉴权、产物持久化与打包下载
+- 统一对话工作台与云端 Agent 工作空间（V3.3，路由 `/ui/work`、`/ui/agent`）：基于 **LangGraph StateGraph + SqliteSaver（复用 `boxpilot.db`）× V2.1 六项 Harness 防线**，提供自然语言与 6 类能力卡片入口、Skill 确定性快路径（标准 CSV/网页/仓库/验收直连执行器，消除 ReAct 空转与 Token 超额）、实时命令行与工具轨迹、原子立即停止与继续执行、原地重新生成（`replace_run_id`）、L0(`memory.md`) / L1(`catalog.jsonl`) / L2(`wiki/*.md`) / L3(`sources/` & `artifacts/`) 四层知识空间、单会话成果编排（按轮次/类型双视图、主交付物/过程产物分层、版本叠放与持久化置顶）、AI 智能会话标题与会话文件夹分组管理，以及 `ToolGateway`（含 `kb_search`、`repo_scan`、`web_fetch_guarded`、`web_search_optional`）。
+- 确定性任务类型：`WEB_DIGEST`（网页资料整理，支持单页导读/字段提取/有界深度研究三档；有界深研串行安全抓取并过滤空壳正文）、`WEB_COMPARE`（多网页对比，含维度自动补全与来源引用核验）、`CSV_ANALYSIS`（CSV 数据分析，含核心分析结论置顶与交互式 ECharts 看板）、`REPO_CHECK`（代码仓库体检，支持沙箱 `UV_CACHE_DIR` 持久化缓存与可选 6 步轻量 DeepWiki 架构导读，含源码职责摘要提取、ECharts SVG 交互式思维导图、分层架构图与路径引用校验）、`WEB_ACCEPTANCE`（网页检查与验收）。
+- 平台与知识闭环能力：既有知识库（Chroma + SQLite FTS5 混合检索 RAG），与工作台通过 `knowledge_bridge.py` 实现双向自动联动（默认常驻知识库 `/kb/defaults`、首页零模型意图推荐 `/kb/recommend`、置顶定稿一键沉淀入库、知识库专题 Wiki 概览自动注入 Agent 提示词、新增文档自动标记专题待更新与增量 Diff 提案）；另含定时任务与站内通知、用户账号与鉴权、产物持久化与打包下载。
 
 核心设计红线：
 - **执行与 AI 解读解耦**：检查结论与观测数据必须由确定性规则和实际采集结果生成；AI 仅用于解读、导读与追问，**不得**在问答中重新访问外部网页或篡改检查结论。
@@ -22,11 +22,14 @@ BoxPilot 是基于 **AIO Sandbox** 的轻量任务执行与云端 Agent 协作�
 - **沙箱**：Docker AIO Sandbox 1.11.0；新版网页检查使用容器内独立 Playwright 1.56.0 虚拟环境（`/home/gem/boxpilot-inspection-venv`）
 
 关键目录：
-- `backend/`：FastAPI 应用入口（`main.py`）、路由（`routes_*.py`）、存储（`sqlite_store.py` / `storage.py` / `auth_store.py`）、调度（`scheduler.py` / `schedules.py`）、知识库（`kb.py` / `rag.py`）、网页检查（`inspection.py` / `inspection_worker.py`）
+- `backend/`：FastAPI 应用入口（`main.py`）、路由（`routes_*.py`）、存储（`sqlite_store.py` / `storage.py` / `auth_store.py`）、调度（`scheduler.py` / `schedules.py`）、知识库与桥接（`kb.py` / `rag.py` / `knowledge_bridge.py`）、报告与交付（`reporting.py` / `delivery.py` / `task_drafts.py` / `chart_safety.py`）、仓库映射（`repo_mapper.py`）、网页检查（`inspection.py` / `inspection_worker.py`）
+  - `backend/agent/`：LangGraph 状态图（`graphs/`：`workspace_graph.py`、`repo_wiki_graph.py`、`deep_research_graph.py`、`checkpointer.py`）、编排服务与快路径（`service.py`、`csv_workflow.py`、`progress.py`）、`ToolGateway`（`tools.py`）
+  - `backend/workspace/`：工作空间/文件夹/产物持久化（`store.py`、`models.py`）、中文化产物命名（`naming.py`）
+  - `backend/skills/` 与 `skills/platform/`：内置平台 Skill 注册表与版本锁定 `SKILL.md`
   - `backend/templates/`：各任务类型执行模板及 URL 安全校验（`url_guard.py`）
   - `backend/chat/`：任务对话画像、契约与服务
-- `frontend-src/`：React + TypeScript 前端源码（`src/api/`、`src/types/`、`src/components/`、`src/pages/`、`src/features/{tasks,kb,schedules,users}/`、`src/test/`）
-- `frontend/dist/`：Vite 生产构建产物及 `version.json` 资源哈希清单（由 FastAPI `/ui/` 直接托管，兼容 `/ui/task_list.html` 等旧路径与 `/ui/tasks` 等 SPA 路径）
+- `frontend-src/`：React + TypeScript 前端源码（`src/api/`、`src/types/`、`src/components/` 含 `AppShell`/`SplitPane`/`ConversationHistory`/`MarkdownContent`/`MindmapChart`/`ConfirmDialog`/`FloatingPanel`、`src/pages/`、`src/features/{workspace,tasks,kb,schedules,users}/`、`src/test/`）
+- `frontend/dist/`：Vite 生产构建产物及 `version.json` 资源哈希清单（由 FastAPI `/ui/` 直接托管，兼容 `/ui/task_list.html`、`/ui/agent.html` 等旧路径与 `/ui/work`、`/ui/tasks` 等 SPA 路径）
 - `scripts/`：前端版本生成、部署校验、沙箱环境安装、数据库初始化与产物审计脚本
 - `tests/`：基于 `unittest` 的单元与接口测试（默认使用 `FakeSandbox` 与临时目录，不依赖真实 Docker）
 - `deploy/`：systemd 服务配置、初始化脚本与反向代理示例
@@ -45,7 +48,7 @@ BoxPilot 是基于 **AIO Sandbox** 的轻量任务执行与云端 Agent 协作�
 3. **安全与数据隔离**
    - 外部 URL 请求必须经过 `backend/templates/url_guard.py` 的安全校验，防止 SSRF 与内网探测。
    - 产物预览、下载与任务/知识库接口必须严格校验用户权限与路径边界。
-   - 严禁将 `.env`、`data/boxpilot.db*`、`artifacts/*`、`logs/`、`runtime/` 提交到仓库或打入发布包；涉及 SQLite 备份时使用在线备份 API（避免遗漏 WAL 数据）。
+   - 严禁将 `.env`、`data/boxpilot.db*`、`data/chroma/`、`data/workspaces/`、`artifacts/*`、`logs/`、`runtime/` 提交到仓库或打入发布包；涉及 SQLite 备份时使用在线备份 API（避免遗漏 WAL 数据）。
 
 ## 常用命令（Windows PowerShell）
 

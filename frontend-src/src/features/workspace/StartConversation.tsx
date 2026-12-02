@@ -1,60 +1,316 @@
-import { useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { notifySessionsChanged } from '../../components/ConversationHistory';
+import { kbApi, workspaceApi } from '../../api';
+import type { KbRecommendation, KnowledgeBaseRecord } from '../../types';
 import { TaskCards, type SavedTaskCard } from './TaskCards';
-import { workspaceApi } from '../../api';
 
 export const pendingKey = (id: string) => `boxpilot.pending.${id}`;
 
+export const TEXT_DOC_ACCEPT = '.pdf,.txt,.md,.markdown,.csv,.json,.log';
+const TEXT_DOC_EXTS = new Set(['.pdf', '.txt', '.md', '.markdown', '.csv', '.json', '.log']);
+
+export function filterTextFiles(files: File[]): { accepted: File[]; rejected: string[] } {
+  const accepted: File[] = [];
+  const rejected: string[] = [];
+  for (const file of files) {
+    const dot = file.name.lastIndexOf('.');
+    const ext = dot >= 0 ? file.name.slice(dot).toLowerCase() : '';
+    if (TEXT_DOC_EXTS.has(ext)) {
+      accepted.push(file);
+    } else {
+      rejected.push(file.name);
+    }
+  }
+  return { accepted, rejected };
+}
+
 export function StartConversation() {
   const navigate = useNavigate();
-  const promptInput = useRef<HTMLInputElement>(null);
+  const [searchParams] = useSearchParams();
+  const initialKbParam = searchParams.get('knowledge') || '';
+  const initialTopicParam = searchParams.get('topic') || '';
   const fileInput = useRef<HTMLInputElement>(null);
-  const [prompt, setPrompt] = useState('');
+  const [prompt, setPrompt] = useState(() =>
+    initialTopicParam ? `基于知识库专题「${initialTopicParam}」，请进一步分析：` : '',
+  );
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [createdId, setCreatedId] = useState('');
   const [card, setCard] = useState<SavedTaskCard | null>(null);
-  const [confirmEdited, setConfirmEdited] = useState(false);
   const [uploaded, setUploaded] = useState<Set<number>>(new Set());
+  const [allKbs, setAllKbs] = useState<KnowledgeBaseRecord[]>([]);
+  const [selectedKbIds, setSelectedKbIds] = useState<string[]>(() =>
+    initialKbParam ? [initialKbParam] : [],
+  );
+  const [recommendations, setRecommendations] = useState<KbRecommendation[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.all([
+      kbApi.list().catch(() => [] as KnowledgeBaseRecord[]),
+      kbApi.getDefaults().catch(() => ({ kb_ids: [] as string[] })),
+    ]).then(([list, defaults]) => {
+      if (!active) return;
+      const validList = Array.isArray(list) ? list : [];
+      const validDefaults = Array.isArray(defaults?.kb_ids) ? defaults.kb_ids : [];
+      setAllKbs(validList);
+      const ownedSet = new Set(validList.map((k) => k.id));
+      setSelectedKbIds((prev) => {
+        const merged = new Set<string>(prev.filter((id) => ownedSet.has(id)));
+        for (const id of validDefaults) {
+          if (ownedSet.has(id)) merged.add(id);
+        }
+        if (initialKbParam && ownedSet.has(initialKbParam)) {
+          merged.add(initialKbParam);
+        }
+        return Array.from(merged);
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [initialKbParam]);
+
+  useEffect(() => {
+    const q = prompt.trim();
+    if (q.length < 2 || allKbs.length === 0) {
+      setRecommendations([]);
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void kbApi
+        .recommend(q, 3)
+        .then((recs) => {
+          if (!active) return;
+          setRecommendations(Array.isArray(recs) ? recs : []);
+        })
+        .catch(() => {
+          if (active) setRecommendations([]);
+        });
+    }, 280);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [prompt, allKbs.length]);
+
+  const kbNameMap = useMemo(
+    () => new Map(allKbs.map((kb) => [kb.id, kb.name])),
+    [allKbs],
+  );
+  const unselectedRecs = useMemo(
+    () => recommendations.filter((r) => !selectedKbIds.includes(r.id)),
+    [recommendations, selectedKbIds],
+  );
+
+  function appendFiles(incoming: File[]) {
+    if (!incoming.length) return;
+    const { accepted, rejected } = filterTextFiles(incoming);
+    if (accepted.length) {
+      setFiles((prev) => [...prev, ...accepted]);
+    }
+    if (rejected.length) {
+      setError(`仅支持 PDF / TXT / MD / CSV / JSON 等文本资料，已忽略：${rejected.join('、')}`);
+    } else {
+      setError('');
+    }
+  }
+
   async function start() {
-    if (busy || !prompt.trim() || (card && card.prompt !== prompt && !confirmEdited)) return;
-    setBusy(true); setError('');
+    if (busy || !prompt.trim()) return;
+    setBusy(true);
+    setError('');
     try {
       const text = prompt.trim();
-      if (text.length > 4000) throw new Error('当前单条任务提示词最多 4000 字，请将长篇要求作为资料上传。');
-      const workspace = createdId || (await workspaceApi.create(text.split('\n')[0].slice(0, 45))).id;
-      setCreatedId(workspace);
+      if (text.length > 4000) throw new Error('单条提示词上限 4000 字，长文本请作为资料上传。');
+      let workspaceId = createdId;
+      if (!workspaceId) {
+        const created = await workspaceApi.create(text.split('\n')[0].slice(0, 45), '', text);
+        workspaceId = created.id;
+        setCreatedId(workspaceId);
+        notifySessionsChanged(created);
+        // 异步调用 AI 智能命名，不阻塞任务启动；生成完成后自动刷新侧边栏与页头标题
+        void workspaceApi
+          .autoTitle?.(workspaceId, text)
+          ?.then((titled) => {
+            if (titled?.id && titled?.name) notifySessionsChanged(titled);
+          })
+          .catch(() => {});
+      }
+      if (selectedKbIds.length > 0) {
+        await workspaceApi
+          .updateKnowledgeBindings(workspaceId, { kb_ids: selectedKbIds })
+          .catch(() => {});
+      }
       const completed = new Set(uploaded);
       for (const [index, file] of files.entries()) {
         if (completed.has(index)) continue;
-        await workspaceApi.uploadResource(workspace, file);
-        completed.add(index); setUploaded(new Set(completed));
+        await workspaceApi.uploadResource(workspaceId, file);
+        completed.add(index);
+        setUploaded(new Set(completed));
       }
-      sessionStorage.setItem(pendingKey(workspace), JSON.stringify({ prompt: text, requestId: crypto.randomUUID(), draftId: card?.draft_id }));
-      navigate(`/agent?workspace=${encodeURIComponent(workspace)}`);
-    } catch (e) { setError(e instanceof Error ? e.message : '创建会话失败，输入与上传进度已保留'); }
-    finally { setBusy(false); }
+      sessionStorage.setItem(
+        pendingKey(workspaceId),
+        JSON.stringify({ prompt: text, requestId: crypto.randomUUID(), draftId: card?.draft_id }),
+      );
+      navigate(`/agent?workspace=${encodeURIComponent(workspaceId)}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '创建会话失败');
+    } finally {
+      setBusy(false);
+    }
   }
-  return <section className="conversation-start">
-    <span className="conversation-eyebrow">BOXPILOT · CLOUD AGENT</span>
-    <h1>描述目标，让工作开始。</h1><p>上传提示词与资料，在独立会话中分析、执行、追问与交付。</p>
-    <form onSubmit={e => { e.preventDefault(); void start(); }}>
-      <textarea aria-label="任务提示词" placeholder="例如：分析这两份 CSV 的变化，给出结论、图表和完整报告。" value={prompt} disabled={busy} onChange={e => { setPrompt(e.target.value); setConfirmEdited(false); }} onKeyDown={e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void start(); } }} />
-      {card && <div className="conversation-bound-card"><strong>任务卡片已保存并同步后端</strong><span>发送后按已保存参数执行，在云端会话展示进度和成果。</span><button type="button" disabled={busy || !!createdId} onClick={() => setCard(null)}>移除卡片配置</button></div>}
-      {card && card.prompt !== prompt && <label className="conversation-confirm"><input type="checkbox" checked={confirmEdited} onChange={e => setConfirmEdited(e.target.checked)} />提示词已修改，确认仍使用已保存的卡片参数；修改地址或规则请重新配置卡片。</label>}
-      <div className="conversation-start-files">{files.map((file, index) => <span key={index}>{file.name}{uploaded.has(index) ? ' · 已上传' : ''}{!createdId && <button type="button" aria-label={`移除 ${file.name}`} onClick={() => setFiles(files.filter((_, i) => i !== index))}>×</button>}</span>)}</div>
-      <div className="conversation-start-actions"><button type="button" disabled={busy || !!createdId} onClick={() => promptInput.current?.click()}>上传提示词</button><button type="button" disabled={busy || !!createdId} onClick={() => fileInput.current?.click()}>添加资料</button><small>Ctrl / ⌘ + Enter 开始</small><button type="submit" className="conversation-primary" disabled={busy || !prompt.trim() || (!!card && card.prompt !== prompt && !confirmEdited)}>{busy ? '正在准备会话…' : '开始执行 →'}</button></div>
-      <input ref={promptInput} type="file" hidden accept=".txt,.md" aria-label="上传提示词文件" onChange={e => {
-        const file = e.target.files?.[0];
-        if (file) void file.text().then(text => { setPrompt(text); setError(''); }).catch(() => setError('提示词读取失败，请选择 UTF-8 的 TXT 或 Markdown 文件。'));
-        e.target.value = '';
-      }} />
-      <input ref={fileInput} type="file" hidden multiple aria-label="添加会话资料" onChange={e => { setFiles(prev => [...prev, ...Array.from(e.target.files || [])]); e.target.value = ''; }} />
-      {error && <p className="conversation-error" role="alert">{error}</p>}
-    </form>
-    <TaskCards disabled={busy || !!createdId} onConfigured={(next, selectedFiles) => { setCard(next); setPrompt(next.prompt); setConfirmEdited(false); setFiles(prev => [...new Set([...prev, ...selectedFiles])]); setError(''); }} />
-    <div className="conversation-capabilities"><span>数据分析与图表</span><span>网页研究与对比</span><span>仓库检查与架构导读</span><span>文档理解</span><span>知识检索</span></div>
-    <p className="conversation-start-note">按目标自动调用能力，过程和成果在同一会话中展示。不同会话的资料与上下文独立。</p>
-  </section>;
+
+  return (
+    <section className="conversation-start">
+      <h1>新建会话</h1>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void start();
+        }}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault();
+          appendFiles(Array.from(e.dataTransfer.files || []));
+        }}
+      >
+        <textarea
+          aria-label="任务提示词"
+          placeholder="输入任务目标、问题，或点 + 上传文本资料…"
+          value={prompt}
+          disabled={busy}
+          onChange={(e) => setPrompt(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+              e.preventDefault();
+              void start();
+            }
+          }}
+        />
+        {card && (
+          <div className="conversation-bound-card">
+            <strong>任务卡片已保存并同步后端</strong>
+            <button type="button" disabled={busy || !!createdId} onClick={() => setCard(null)}>
+              移除
+            </button>
+          </div>
+        )}
+        {files.length > 0 && (
+          <div className="conversation-start-files">
+            {files.map((file, index) => (
+              <span key={`${file.name}-${index}`}>
+                {file.name}
+                {uploaded.has(index) ? ' ✓' : ''}
+                {!uploaded.has(index) && (
+                  <button
+                    type="button"
+                    aria-label={`移除 ${file.name}`}
+                    onClick={() => setFiles(files.filter((_, i) => i !== index))}
+                  >
+                    ×
+                  </button>
+                )}
+              </span>
+            ))}
+          </div>
+        )}
+        {(selectedKbIds.length > 0 || unselectedRecs.length > 0) && (
+          <div className="conversation-kb-suggest" aria-label="知识库关联">
+            {selectedKbIds.length > 0 && (
+              <div className="conversation-kb-chips">
+                <span className="conversation-kb-label">已关联知识库：</span>
+                {selectedKbIds.map((kbId) => (
+                  <span key={kbId} className="conversation-kb-chip is-selected">
+                    {kbNameMap.get(kbId) || kbId}
+                    <button
+                      type="button"
+                      aria-label={`取消关联知识库 ${kbNameMap.get(kbId) || kbId}`}
+                      disabled={busy}
+                      onClick={() =>
+                        setSelectedKbIds((prev) => prev.filter((id) => id !== kbId))
+                      }
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            {unselectedRecs.length > 0 && (
+              <div className="conversation-kb-chips">
+                <span className="conversation-kb-label">检测到相关知识库：</span>
+                {unselectedRecs.map((rec) => (
+                  <button
+                    key={rec.id}
+                    type="button"
+                    className="conversation-kb-rec-btn"
+                    title={rec.reason}
+                    disabled={busy}
+                    onClick={() =>
+                      setSelectedKbIds((prev) =>
+                        prev.includes(rec.id) ? prev : [...prev, rec.id],
+                      )
+                    }
+                  >
+                    + {rec.name}
+                    <small>{rec.reason}</small>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        <div className="conversation-start-actions">
+          <button
+            type="button"
+            className="conversation-plus-btn"
+            aria-label="上传文本资料"
+            title="上传文本资料（PDF / TXT / MD / CSV / JSON）"
+            disabled={busy}
+            onClick={() => fileInput.current?.click()}
+          >
+            +
+          </button>
+          <small>Ctrl / ⌘ + Enter</small>
+          <button
+            type="submit"
+            className="conversation-primary"
+            disabled={busy || !prompt.trim()}
+          >
+            {busy ? '准备中…' : '开始执行 →'}
+          </button>
+        </div>
+        <input
+          ref={fileInput}
+          type="file"
+          hidden
+          multiple
+          accept={TEXT_DOC_ACCEPT}
+          aria-label="添加会话资料"
+          onChange={(e) => {
+            appendFiles(Array.from(e.target.files || []));
+            e.target.value = '';
+          }}
+        />
+        {error && (
+          <p className="conversation-error" role="alert">
+            {error}
+          </p>
+        )}
+      </form>
+      <TaskCards
+        disabled={busy || !!createdId}
+        onConfigured={(next, selectedFiles) => {
+          setCard(next);
+          setPrompt((prev) => (prev.trim() ? prev : next.prompt));
+          setFiles((prev) => [...new Set([...prev, ...selectedFiles])]);
+          setError('');
+        }}
+      />
+    </section>
+  );
 }

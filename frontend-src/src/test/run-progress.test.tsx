@@ -17,4 +17,16 @@ describe('public execution progress', () => {
     expect(screen.queryByText('执行专业流程')).not.toBeInTheDocument();
     expect(screen.getByText('已用 0 秒')).toBeInTheDocument();
   });
+
+  it('displays tool names and safe command previews during execution', () => {
+    render(<RunProgress running startedAt={Date.now()} events={[
+      { event: 'tool_call', data: { step: 1, name: 'exec_python', arguments: { code: 'import pandas as pd\ndf = pd.read_csv("sales.csv")' } } },
+      { event: 'tool_call', data: { step: 2, name: 'read_file', arguments: { filename: 'report.md', start_line: 1, end_line: 40 } } },
+    ]} />);
+    expect(screen.getByText('exec_python')).toBeInTheDocument();
+    expect(screen.getByText(/python -c "import pandas as pd/)).toBeInTheDocument();
+    expect(screen.getByText('read_file')).toBeInTheDocument();
+    expect(screen.getByText('read_file report.md:1-40')).toBeInTheDocument();
+    expect(screen.getAllByLabelText('步骤运行中').length).toBeGreaterThanOrEqual(2);
+  });
 });

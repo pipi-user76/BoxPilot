@@ -29,8 +29,8 @@ from backend.workspace.store import WorkspaceError, WorkspaceService
 AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {'type': 'function', 'function': {
         'name': 'execute_workflow',
-        'description': '按用户当前任务执行确定性专业流程并将成果带回本会话。网页整理需 url；网页对比需 urls 和 dimensions；仓库检查需 repo_url，可选 generate_wiki；网页验收需 url 和 checks。不会改写历史结论。CSV 和文档分析使用现有 exec_python 与资料读取工具。',
-        'parameters': {'type': 'object', 'properties': {'task_type': {'type': 'string', 'enum': ['WEB_DIGEST', 'WEB_COMPARE', 'REPO_CHECK', 'WEB_ACCEPTANCE']}, 'params': {'type': 'object'}}, 'required': ['task_type', 'params']},
+        'description': '按用户当前任务直接执行确定性专业流程并将完整原版成果（报告、图表、截图与结构化数据）带回本会话。CSV_ANALYSIS 可选 filenames 和 goal（秒级产出 report.md、summary.json 与全量图表）；WEB_DIGEST 需 url；WEB_COMPARE 需 urls 和 dimensions；REPO_CHECK 需 repo_url，可选 generate_wiki；WEB_ACCEPTANCE 需 url 和 checks。不会改写历史结论。',
+        'parameters': {'type': 'object', 'properties': {'task_type': {'type': 'string', 'enum': ['CSV_ANALYSIS', 'WEB_DIGEST', 'WEB_COMPARE', 'REPO_CHECK', 'WEB_ACCEPTANCE']}, 'params': {'type': 'object'}}, 'required': ['task_type', 'params']},
     }},
     {
         'type': 'function',
@@ -123,11 +123,11 @@ AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_work_file",
-            "description": "在当前运行的可写工作区（work/）写入文本文件（如 Markdown 分析报告、.echarts.json 图表配置或导出 CSV），不可修改只读原始资料。",
+            "description": "在当前运行的可写工作区（work/）写入文本文件（如 Markdown 分析报告、.echarts.json 图表配置或导出 CSV），不可修改只读原始资料。文件名必须使用清晰、语义化的中文命名（如 门店品类销售汇总.csv、异常订单分析报告.md、门店营收对比.echarts.json）。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": {"type": "string", "description": "工作区相对文件名，如 report.md 或 trend.echarts.json"},
+                    "filename": {"type": "string", "description": "清晰语义化的中文工作区文件名，如 门店品类销售汇总.csv 或 营收趋势分析.md"},
                     "content": {"type": "string", "description": "文件完整文本内容"},
                 },
                 "required": ["filename", "content"],
@@ -138,12 +138,12 @@ AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "publish_artifact",
-            "description": "将 work/ 目录中生成的文件校验后发布为前端可预览下载的不可变产物（支持 .md / .csv / .echarts.json / .png / .svg）。",
+            "description": "将 work/ 目录中生成的文件校验后发布为前端可预览下载的不可变产物（支持 .md / .csv / .echarts.json / .png / .svg）。请务必通过 display_name 提供清晰可读的中文产物名（如 门店品类销售汇总.csv）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "work_filename": {"type": "string", "description": "work/ 目录中的文件名"},
-                    "display_name": {"type": "string", "description": "可选，对外展示文件名"},
+                    "display_name": {"type": "string", "description": "清晰语义化的中文对外展示文件名，如 门店品类销售汇总.csv"},
                 },
                 "required": ["work_filename"],
             },
@@ -639,7 +639,11 @@ class ToolGateway:
                     dst.mkdir(parents=True, exist_ok=True)
                     for item in src_files.iterdir():
                         if item.is_file() and not item.is_symlink():
-                            (dst / item.name).write_bytes(item.read_bytes())
+                            raw_bytes = item.read_bytes()
+                            (dst / item.name).write_bytes(raw_bytes)
+                            flat_target = sources_stage / item.name
+                            if not flat_target.exists():
+                                flat_target.write_bytes(raw_bytes)
 
         # 优先使用真实 AIO Sandbox 容器（AGENT_USE_SANDBOX=true 或适配器显式开启）；否则使用去密钥隔离 Python 子进程
         sandbox_opted = bool(
@@ -658,14 +662,16 @@ class ToolGateway:
                 use_sandbox = False
         if use_sandbox:
             sandbox_task_id = f"agent-{ctx.run_id}"
-            for res_dir in sources_stage.iterdir():
-                if res_dir.is_dir():
-                    for item in res_dir.iterdir():
+            for entry in sources_stage.iterdir():
+                if entry.is_dir():
+                    for item in entry.iterdir():
                         if item.is_file():
-                            self.sandbox.upload_file(sandbox_task_id, item, f"sources/{res_dir.name}/{item.name}")
+                            self.sandbox.upload_file(sandbox_task_id, item, f"sources/{entry.name}/{item.name}")
+                elif entry.is_file():
+                    self.sandbox.upload_file(sandbox_task_id, entry, f"sources/{entry.name}")
             self.sandbox.write_text_file(sandbox_task_id, f"work/{script_name}", code)
             res_exec = self.sandbox.exec_shell(
-                f"WORKSPACE_SOURCES=./sources WORKSPACE_WORK=./work python3 work/{script_name}",
+                f"PYTHONUTF8=1 WORKSPACE_SOURCES=./sources WORKSPACE_WORK=./work python3 -X utf8 work/{script_name}",
                 sandbox_task_id,
                 timeout_s=settings.AGENT_TOOL_TIMEOUT_SECONDS,
                 check_exit=False,
@@ -681,13 +687,14 @@ class ToolGateway:
             clean_env = {
                 "PATH": os.environ.get("PATH", ""),
                 "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+                "PYTHONUTF8": "1",
                 "PYTHONIOENCODING": "utf-8",
                 "WORKSPACE_SOURCES": str(sources_stage),
                 "WORKSPACE_WORK": str(work_dir),
             }
             try:
                 proc = subprocess.run(
-                    [sys.executable, "-I", str(script_path)],
+                    [sys.executable, "-I", "-X", "utf8", str(script_path)],
                     cwd=str(work_dir),
                     env=clean_env,
                     capture_output=True,
@@ -780,12 +787,52 @@ class ToolGateway:
             "instructions": body,
         }
 
+    @staticmethod
+    def _should_publish_workflow_artifact(artifact: Any) -> bool:
+        """保留确定性模板封装前约定的全部正式成果（报告、图表、截图、结构化摘要、表格与关键日志）。"""
+        name = str(getattr(artifact, 'filename', '') or '')
+        lower = name.lower()
+        role = str(getattr(artifact, 'role', '') or '')
+        ctype = str(getattr(artifact, 'content_type', '') or '').lower()
+        if role in {'primary_report', 'chart', 'screenshot'}:
+            return True
+        if ctype.startswith('image/') or lower.endswith(('.png', '.jpg', '.jpeg', '.webp', '.svg', '.echarts.json', '.csv')):
+            return True
+        return name in {
+            'repo-wiki.md',
+            'reading.md',
+            'digest.md',
+            'research-report.md',
+            'compare.md',
+            'check-report.md',
+            'inspection-report.md',
+            'report.md',
+            'acceptance.json',
+            'summary.json',
+            'compare.json',
+            'fields.json',
+            'check-report.json',
+            'repo-map.json',
+            'test.log',
+            'install.log',
+        }
+
     def _execute_workflow(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
         from backend.models import CreateTaskRequest
+        kind = str(args.get('task_type') or '')
+        if kind == 'CSV_ANALYSIS':
+            from backend.agent.csv_workflow import run_deterministic_csv_workflow
+            params = args.get('params') if isinstance(args.get('params'), dict) else {}
+            self.workspace.require_workspace(ctx.workspace_id, ctx.owner_id)
+            filenames = params.get('filenames') if isinstance(params.get('filenames'), list) else None
+            goal = str(params.get('goal') or params.get('description') or '')
+            outcome = run_deterministic_csv_workflow(self.workspace, ctx, filenames=filenames, goal=goal)
+            if not outcome.get('ok'):
+                raise WorkspaceError('CSV_WORKFLOW_FAILED', str(outcome.get('error') or 'CSV 分析失败'), 422)
+            return outcome['data']
         runner = self.workflow_runner
         if runner is None:
             raise WorkspaceError('WORKFLOW_UNAVAILABLE', '当前未挂载专业执行器', 503)
-        kind = str(args.get('task_type') or '')
         if kind not in {'WEB_DIGEST', 'WEB_COMPARE', 'REPO_CHECK', 'WEB_ACCEPTANCE'}:
             raise WorkspaceError('INVALID_WORKFLOW', '不支持的专业流程', 422)
         payload = CreateTaskRequest(task_type=kind, params=args.get('params') or {})
@@ -796,7 +843,8 @@ class ToolGateway:
             payload.params.setdefault('checks', ['navigation', 'content', 'images'])
             validate_config(payload.params)
         if kind == 'REPO_CHECK':
-            payload.params.setdefault('install_deps', False)
+            payload.params.setdefault('install_deps', True)
+            payload.params.setdefault('allow_version_mismatch', True)
         self.workspace.require_workspace(ctx.workspace_id, ctx.owner_id)
         signature = json.dumps(payload.model_dump(mode='json'), ensure_ascii=False, sort_keys=True)
         if signature in ctx.workflow_results:
@@ -838,18 +886,46 @@ class ToolGateway:
         if ctx.allowed_resource_ids is not None:
             ctx.allowed_resource_ids.add(resource.id)
         work = self.workspace.run_work_dir(ctx.workspace_id, ctx.run_id)
+        work.mkdir(parents=True, exist_ok=True)
         published = []
+        published_names = []
         for artifact in task.artifacts:
-            if artifact.role not in {'primary_report', 'chart'} and artifact.filename not in {'repo-wiki.md'}:
+            if not self._should_publish_workflow_artifact(artifact):
                 continue
-            path = runner.artifact_store.resolve(task.id, artifact.relative_path)
-            target = work / (task.id[:8] + '-' + artifact.filename)
+            try:
+                path = runner.artifact_store.resolve(task.id, artifact.relative_path)
+            except (FileNotFoundError, ValueError):
+                continue
+            if not path.is_file():
+                continue
+            display_name = artifact.filename
+            target = work / display_name
+            if target.exists():
+                display_name = task.id[:8] + '-' + artifact.filename
+                target = work / display_name
             target.write_bytes(path.read_bytes())
-            record = self.workspace.publish_artifact(workspace_id=ctx.workspace_id, run_id=ctx.run_id, owner_id=ctx.owner_id, source_path=target)
+            record = self.workspace.publish_artifact(
+                workspace_id=ctx.workspace_id,
+                run_id=ctx.run_id,
+                owner_id=ctx.owner_id,
+                source_path=target,
+                filename=display_name,
+            )
             ctx.artifacts.append(record)
             published.append(record.id)
+            published_names.append(record.filename)
         evidence = self._register_evidence(ctx, resource_id=resource.id, revision_id=resource.current_revision, title=resource.title, filename='task-result', sha256=hashlib.sha256(json.dumps(task.result, ensure_ascii=False, sort_keys=True).encode()).hexdigest(), locator='task:' + task.id)
-        result = {'task_id': task.id, 'execution_status': task.status.value, 'summary': task.result, 'error': task.error_message, 'resource_id': resource.id, 'artifact_ids': published, 'evidence_id': evidence, 'notice': '执行完成不等于验收通过；保留此处确定性结论。'}
+        result = {
+            'task_id': task.id,
+            'execution_status': task.status.value,
+            'summary': task.result,
+            'error': task.error_message,
+            'resource_id': resource.id,
+            'artifact_ids': published,
+            'artifact_names': published_names,
+            'evidence_id': evidence,
+            'notice': '执行完成不等于验收通过；保留此处确定性结论。',
+        }
         ctx.workflow_results[signature] = result
         return result
 

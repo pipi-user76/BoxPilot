@@ -3,6 +3,8 @@ import type {
   AgentRunCreatePayload,
   AgentRunRecord,
   SkillMetaRecord,
+  WorkspaceFolderRecord,
+  WorkspaceKnowledgeSettings,
   WorkspaceMemoryRecord,
   WorkspaceRecord,
   WorkspaceResourceRecord,
@@ -19,11 +21,45 @@ export interface WorkspaceStreamEvent {
 export const workspaceApi = {
   list: () => apiRequest<WorkspaceRecord[]>('/workspaces', { query: { create_default: false } }),
 
-  create: (name: string, description = '') =>
+  create: (name: string, description = '', initialPrompt = '') =>
     apiRequest<WorkspaceRecord>('/workspaces', {
       method: 'POST',
-      body: { name, description },
+      body: initialPrompt
+        ? { name, description, initial_prompt: initialPrompt }
+        : { name, description },
     }),
+
+  update: (workspaceId: string, payload: { name?: string; folder_id?: string | null }) =>
+    apiRequest<WorkspaceRecord>(`/workspaces/${workspaceId}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+
+  autoTitle: (workspaceId: string, prompt: string) =>
+    apiRequest<WorkspaceRecord>(`/workspaces/${workspaceId}/auto-title`, {
+      method: 'POST',
+      body: { prompt },
+    }),
+
+  delete: (workspaceId: string) =>
+    apiRequest<void>(`/workspaces/${workspaceId}`, { method: 'DELETE' }),
+
+  listFolders: () => apiRequest<WorkspaceFolderRecord[]>('/workspace-folders'),
+
+  createFolder: (name: string, workspaceIds: string[] = []) =>
+    apiRequest<WorkspaceFolderRecord>('/workspace-folders', {
+      method: 'POST',
+      body: { name, workspace_ids: workspaceIds },
+    }),
+
+  renameFolder: (folderId: string, name: string) =>
+    apiRequest<WorkspaceFolderRecord>(`/workspace-folders/${folderId}`, {
+      method: 'PATCH',
+      body: { name },
+    }),
+
+  deleteFolder: (folderId: string) =>
+    apiRequest<void>(`/workspace-folders/${folderId}`, { method: 'DELETE' }),
 
   listResources: (workspaceId: string) =>
     apiRequest<WorkspaceResourceRecord[]>(`/workspaces/${workspaceId}/resources`),
@@ -111,8 +147,33 @@ export const workspaceApi = {
   listArtifacts: (workspaceId: string) =>
     apiRequest<AgentArtifactRecord[]>(`/workspaces/${workspaceId}/artifacts`),
 
-  artifactDownloadUrl: (workspaceId: string, artifactId: string) =>
-    `/workspaces/${workspaceId}/artifacts/${artifactId}/download`,
+  setArtifactPinned: (workspaceId: string, artifactId: string, pinned: boolean) =>
+    apiRequest<AgentArtifactRecord>(`/workspaces/${workspaceId}/artifacts/${artifactId}/pin`, {
+      method: 'PATCH',
+      body: { pinned },
+    }),
+
+  getKnowledgeBindings: (workspaceId: string) =>
+    apiRequest<WorkspaceKnowledgeSettings>(`/workspaces/${workspaceId}/knowledge-bindings`),
+
+  updateKnowledgeBindings: (
+    workspaceId: string,
+    payload: Partial<WorkspaceKnowledgeSettings>,
+  ) =>
+    apiRequest<WorkspaceKnowledgeSettings>(`/workspaces/${workspaceId}/knowledge-bindings`, {
+      method: 'PUT',
+      body: payload,
+    }),
+
+  artifactDownloadUrl: (workspaceId: string, artifactId: string, sha256?: string) =>
+    sha256
+      ? `/workspaces/${workspaceId}/artifacts/${artifactId}/download?expected_sha256=${encodeURIComponent(sha256)}`
+      : `/workspaces/${workspaceId}/artifacts/${artifactId}/download`,
+
+  artifactInlineUrl: (workspaceId: string, artifactId: string, sha256?: string) =>
+    sha256
+      ? `/workspaces/${workspaceId}/artifacts/${artifactId}/download?inline=1&expected_sha256=${encodeURIComponent(sha256)}`
+      : `/workspaces/${workspaceId}/artifacts/${artifactId}/download?inline=1`,
 
   artifactContent: (workspaceId: string, artifactId: string) =>
     apiRequest<{

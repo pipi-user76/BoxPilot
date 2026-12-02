@@ -166,20 +166,48 @@ if ! command -v uv >/dev/null 2>&1; then
     fail 15 "uv is not available in the sandbox"
 fi
 
-if ! uv venv -q --python "$python_spec" .venv >>"$log_file" 2>&1; then
-    fail 11 "unable to create a virtual environment with Python $python_spec"
-fi
-
 if ! python read_repo.py "$repo_dir" --lines > deps.txt 2>>"$log_file"; then
     fail 12 "unable to read dependency declarations"
 fi
 
-if [ ! -s deps.txt ]; then
+if ! grep -q '[^[:space:]]' deps.txt 2>/dev/null; then
+    if ! uv venv -q --python "$python_spec" .venv >>"$log_file" 2>&1; then
+        fail 11 "unable to create a virtual environment with Python $python_spec"
+    fi
     printf '%s\n' '{"status":"no_deps"}' > "$result_file"
     exit 10
 fi
 
-if ! uv pip install -q --python .venv/bin/python -r deps.txt >>"$log_file" 2>&1; then
+# 复用沙箱持久化依赖环境缓存：相同 Python 版本与依赖清单直接秒级复用 .venv，避免重复下载安装
+cache_root="${BOXPILOT_ENV_CACHE:-/home/gem/boxpilot-env-cache}"
+use_cache=0
+cache_venv=""
+if mkdir -p "$cache_root" 2>/dev/null && [ -w "$cache_root" ]; then
+    env_key=$( (printf '%s\n' "$python_spec"; LC_ALL=C sort deps.txt) | sha256sum | awk '{print substr($1,1,20)}' )
+    cache_venv="$cache_root/py-${python_spec}-${env_key}"
+    if [ -f "$cache_venv/.ready" ] && [ -x "$cache_venv/bin/python" ]; then
+        rm -rf .venv
+        ln -sfn "$cache_venv" .venv
+        version=$(.venv/bin/python -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])' 2>/dev/null || echo unknown)
+        printf '{"status":"ok","python":"%s","cached":true}\n' "$version" > "$result_file"
+        exit 0
+    fi
+    use_cache=1
+fi
+
+target_venv=".venv"
+if [ "$use_cache" -eq 1 ]; then
+    target_venv="${cache_venv}.tmp.$$"
+    rm -rf "$target_venv"
+fi
+
+if ! uv venv -q --python "$python_spec" "$target_venv" >>"$log_file" 2>&1; then
+    rm -rf "$target_venv"
+    fail 11 "unable to create a virtual environment with Python $python_spec"
+fi
+
+if ! uv pip install -q --python "$target_venv/bin/python" -r deps.txt >>"$log_file" 2>&1; then
+    rm -rf "$target_venv"
     if grep -Eqi 'could not find a version|no matching distribution' "$log_file"; then
         fail 11 "no compatible distribution for the selected Python version"
     fi
@@ -189,8 +217,19 @@ if ! uv pip install -q --python .venv/bin/python -r deps.txt >>"$log_file" 2>&1;
     fail 15 "dependency installation failed"
 fi
 
+if [ "$use_cache" -eq 1 ]; then
+    touch "$target_venv/.ready"
+    if [ ! -d "$cache_venv" ] && mv "$target_venv" "$cache_venv" 2>/dev/null; then
+        rm -rf .venv
+        ln -sfn "$cache_venv" .venv
+    else
+        rm -rf .venv
+        mv "$target_venv" .venv
+    fi
+fi
+
 version=$(.venv/bin/python -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])' 2>/dev/null || echo unknown)
-printf '{"status":"ok","python":"%s"}\n' "$version" > "$result_file"
+printf '{"status":"ok","python":"%s","cached":false}\n' "$version" > "$result_file"
 exit 0
 """
 
@@ -319,7 +358,7 @@ class RepoCheckTemplate:
             command = (
                 "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false "
                 f"git clone --depth 1 --single-branch --no-tags -- {shlex.quote(repo_url)} {target} "
-                f"&& mv {target} repo"
+                f"&& mv {target} repo && test -d repo"
             )
             result = self.sandbox.exec_shell(command, task_id=context.task_id, timeout_s=attempt_timeout)
             if result["success"]:
@@ -626,11 +665,16 @@ class RepoCheckTemplate:
 
         status = payload.get("status")
         if status == "ok":
-            context.state.update(install_state="installed", python_used=payload.get("python", ""))
+            cached = bool(payload.get("cached"))
+            context.state.update(
+                install_state="cached" if cached else "installed",
+                python_used=payload.get("python", ""),
+            )
             tooling = self._install_test_tooling(context)
+            prefix = "命中沙箱预存依赖环境缓存" if cached else "依赖已安装并缓存到沙箱环境"
             return StepOutcome(
                 output=(
-                    f"依赖已安装到任务虚拟环境（Python {payload.get('python') or context.state['python_spec']}）"
+                    f"{prefix}（Python {payload.get('python') or context.state['python_spec']}）"
                     + (f"；{tooling}" if tooling else "")
                 )
             )
@@ -658,8 +702,8 @@ class RepoCheckTemplate:
         return self._mark_install_failed(context, note, str(payload.get("message") or ""))
 
     def _uv_env(self) -> str:
-        """uv 命令的源配置前缀；包源和解释器源必须分别注入。"""
-        parts: list[str] = []
+        """uv 命令的源与持久化缓存配置前缀；包源和解释器源必须分别注入。"""
+        parts: list[str] = ["UV_CACHE_DIR=/home/gem/.cache/uv"]
         if settings.UV_INDEX_URL:
             parts.append(f"UV_INDEX_URL={shlex.quote(settings.UV_INDEX_URL)}")
         if settings.UV_PYTHON_INSTALL_MIRROR:
@@ -766,7 +810,7 @@ class RepoCheckTemplate:
             if install_failure is not None:
                 return install_failure
 
-        venv_ready = context.state.get("install_state") in {"installed", "no_deps"}
+        venv_ready = context.state.get("install_state") in {"installed", "cached", "no_deps"}
         if toolchain == "python":
             if venv_ready:
                 test_command = "cd repo && ../.venv/bin/python -m pytest -q"
@@ -966,66 +1010,56 @@ class RepoCheckTemplate:
             raw_sources.append("- 依赖安装输出：`install.log`")
         install_labels = {
             "not_requested": "未安装（本次未开启依赖安装）",
-            "installed": "已用 uv 安装到任务虚拟环境",
+            "installed": "已用 uv 安装并写入沙箱复用缓存",
+            "cached": "已命中沙箱预存依赖环境缓存（秒级复用）",
             "no_deps": "仓库未声明依赖（已跳过）",
             "version_mismatch": "沙箱没有满足要求的 Python 解释器",
             "failed": "安装失败（详见 install.log）",
             "skipped": "仓库未声明可安装的依赖（已跳过）",
         }
         requires_python = context.state.get("requires_python") or "未声明"
-        markdown = "\n".join(
-            [
-                "# 代码仓库体检报告",
-                "",
-                f"- 仓库：{context.state['repo_url']}",
-                f"- 项目名称：{knowledge.name or '未识别'}",
-                f"- 项目说明：{knowledge.description or '未声明'}",
-                f"- 项目类型：{toolchain_labels.get(context.state['toolchain'], context.state['toolchain'])}",
-                f"- 结论：{message}",
-                f"- 测试命令：{context.state['test_command'] or '未执行'}",
-                f"- 退出码：{context.state['test_exit_code'] if context.state['test_exit_code'] is not None else '无'}",
-                f"- 克隆尝试：{'内置示例，无需克隆' if not clone_attempts else str(clone_attempts) + ' 次'}",
-                f"- 仓库要求 Python：{requires_python}",
-                f"- 实际使用 Python：{python_version or '未知'}",
-                *(
-                    ["- 解释器准备：按仓库要求现场安装"]
-                    if context.state.get("python_installed")
-                    else []
-                ),
-                *(
-                    ["- 版本说明：沙箱缺少满足要求的解释器，本次降级试跑，结果仅供参考"]
-                    if context.state.get("version_relaxed")
-                    else []
-                ),
-                f"- 依赖准备：{install_labels.get(install_state, install_state)}",
-                "",
-                "## 说明",
-                "",
-                guidance,
-                "",
-                "## 依赖资料",
-                "",
-                f"- 依赖来源：{knowledge.dependency_source or '未识别'}",
-                "- 声明依赖：" + ("、".join(knowledge.dependencies[:12]) or "未读取到"),
-                "",
-                "## 原始输出",
-                "",
-                *raw_sources,
-                "",
-            ]
-        )
+        parsed = report["log_summary"]
+        counts = parsed["counts"]
+        meta_rows = [
+            ["仓库地址", context.state["repo_url"]],
+            ["项目名称 / 类型", f"{knowledge.name or '未识别'} · {toolchain_labels.get(context.state['toolchain'], context.state['toolchain'])}"],
+            ["Python 要求 / 实际", f"{requires_python} / {python_version or '未知'}"],
+            ["依赖准备", install_labels.get(install_state, install_state)],
+            ["测试命令 / 退出码", f"`{context.state['test_command'] or '未执行'}` / {context.state['test_exit_code'] if context.state['test_exit_code'] is not None else '无'}"],
+        ]
+        if context.state.get("python_installed"):
+            meta_rows.append(["解释器准备", "解释器准备：按仓库要求现场安装"])
+        if context.state.get("version_relaxed"):
+            meta_rows.append(["版本说明", "沙箱缺少满足要求的解释器，本次降级试跑，结果仅供参考"])
+        if knowledge.description:
+            meta_rows.insert(2, ["项目说明", knowledge.description])
 
-        parsed = report['log_summary']
-        counts = parsed['counts']
-        diagnostics = ['## 测试与环境诊断', guidance]
-        if counts:
-            diagnostics.append(table(['日志项目', '数量'], [[key, value] for key, value in counts.items()]))
-        else:
-            diagnostics.append('未识别到可靠的测试终结摘要，不能确认用例数量；请查看 test.log。')
-        if parsed['failure_samples']:
-            diagnostics.append(table(['失败线索（最多 10 项）'], [[line] for line in parsed['failure_samples']]))
-        diagnostics.append('日志解析仅用于排查，测试结论以执行状态与退出码为准。')
-        markdown = markdown.replace('# 代码仓库体检报告', '# 代码仓库体检报告\n\n## 核心结论\n\n' + message + '\n\n' + '\n\n'.join(diagnostics), 1)
+        sections = [
+            "# 代码仓库体检报告",
+            "",
+            "## 一、核心结论",
+            "",
+            f"**结论：{message}** — {guidance}",
+            "",
+            table(["检查项", "结果"], meta_rows),
+        ]
+        if counts or parsed["failure_samples"]:
+            sections += ["", "## 二、测试统计与失败线索", ""]
+            if counts:
+                sections.append(table(["日志项目", "数量"], [[key, value] for key, value in counts.items()]))
+            if parsed["failure_samples"]:
+                sections += ["", table(["失败线索（最多 10 项）"], [[line] for line in parsed["failure_samples"]])]
+            sections += ["", "> 日志解析仅用于排查，最终结论以执行状态与退出码为准。"]
+        sections += [
+            "",
+            "## 三、依赖声明与原始日志",
+            "",
+            f"- 依赖来源：{knowledge.dependency_source or '未识别'}",
+            "- 声明依赖：" + ("、".join(knowledge.dependencies[:12]) or "未读取到"),
+            *raw_sources,
+            "",
+        ]
+        markdown = "\n".join(sections)
         artifacts = [
             context.artifact_store.write_text(context.task_id, "check-report.md", markdown),
             context.artifact_store.write_text(context.task_id, "check-report.json", report_text),
@@ -1060,20 +1094,27 @@ class RepoCheckTemplate:
         )
 
     def _scan_sandbox_repo_map(self, context: TaskContext) -> dict:
-        """阶段 2.1：在沙箱内执行确定性 0-Token 静态骨架扫描（repo-map.json）。"""
+        """阶段 2.1：在沙箱内执行确定性 0-Token 静态骨架扫描并写文件读取（避免 stdout 截断导致 0 文件）。"""
         script_path = "_boxpilot_repo_mapper.py"
+        out_path = "repo-map.json"
         try:
             self.sandbox.write_text_file(context.task_id, script_path, SANDBOX_REPO_MAPPER_SCRIPT)
             res = self.sandbox.exec_shell(
-                f"python3 {script_path} repo",
+                f"python3 {script_path} repo {out_path}",
                 task_id=context.task_id,
-                timeout_s=30,
+                timeout_s=45,
                 check_exit=False,
             )
+            file_res = self.sandbox.read_text_file(context.task_id, out_path)
+            if file_res.get("success"):
+                content = str((file_res.get("data") or {}).get("content") or "").strip()
+                if content:
+                    parsed = json.loads(content)
+                    if isinstance(parsed, dict) and parsed.get("exists"):
+                        return parsed
             if res.get("success"):
                 raw = str((res.get("data") or {}).get("output") or "").strip()
                 if raw:
-                    # 兼容前置日志行，取最后一段 JSON 对象
                     idx = raw.find("{")
                     if idx >= 0:
                         parsed = json.loads(raw[idx:])

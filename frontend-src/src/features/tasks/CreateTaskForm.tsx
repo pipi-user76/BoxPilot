@@ -33,6 +33,7 @@ export interface CreateTaskFormProps {
   onDraft?: (draft: TaskDraft) => void;
   draftSubmitLabel?: string;
   defaultDigestMode?: 'single' | 'compare' | 'deep_research';
+  lockDigestMode?: boolean;
 }
 
 interface FieldRow {
@@ -113,6 +114,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
   onDraft,
   draftSubmitLabel = '保存任务草稿',
   defaultDigestMode = 'single',
+  lockDigestMode = false,
 }) => {
   const [taskType, setTaskType] = useState<TaskType>(defaultType);
   const [digestMode, setDigestMode] = useState<'single' | 'compare' | 'deep_research'>(defaultDigestMode);
@@ -146,7 +148,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
 
   // REPO_CHECK specific
   const [repoUrl, setRepoUrl] = useState('');
-  const [repoInstallDeps, setRepoInstallDeps] = useState(!onDraft);
+  const [repoInstallDeps, setRepoInstallDeps] = useState(true);
   const [repoAllowVersionMismatch, setRepoAllowVersionMismatch] = useState(true);
   const [repoGenerateWiki, setRepoGenerateWiki] = useState(true);
 
@@ -488,7 +490,9 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
     return tasksApi.createCsv(files);
   }
 
-  const renderTagEditor = () => (
+  const renderTagEditor = () => {
+    if (onDraft) return null;
+    return (
     <div className="tp-field">
       <span className="tp-field-label">标签</span>
       <div className="tp-tag-editor">
@@ -537,7 +541,8 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
       </div>
       <small className="tp-field-hint">生活 / 学习 / 工作 可一键选择，也可回车添加，最多 8 个。</small>
     </div>
-  );
+    );
+  };
 
   const renderCompareSection = () => (
     <>
@@ -703,7 +708,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
           )}
         </section>
       )}
-      {taskType === 'CSV_ANALYSIS' && <section className="tp-form-group">{renderTagEditor()}</section>}
+      {taskType === 'CSV_ANALYSIS' && !onDraft && <section className="tp-form-group">{renderTagEditor()}</section>}
 
       {/* REPO_CHECK */}
       {taskType === 'REPO_CHECK' && (
@@ -787,7 +792,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
             </label>
           </section>
 
-          <section className="tp-form-group">{renderTagEditor()}</section>
+          {!onDraft && <section className="tp-form-group">{renderTagEditor()}</section>}
         </>
       )}
 
@@ -795,39 +800,41 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
       {taskType === 'WEB_COMPARE' && (
         <>
           {renderCompareSection()}
-          <section className="tp-form-group">{renderTagEditor()}</section>
+          {!onDraft && <section className="tp-form-group">{renderTagEditor()}</section>}
         </>
       )}
 
       {/* WEB_DIGEST */}
       {taskType === 'WEB_DIGEST' && (
         <>
-          <div className="tp-mode-tabs">
-            <button
-              type="button"
-              className={`tp-mode-tab ${digestMode === 'single' ? 'is-active' : ''}`}
-              onClick={() => setDigestMode('single')}
-            >
-              <strong>单页整理</strong>
-              <small>确定性抓正文与截图，低成本单页任务</small>
-            </button>
-            <button
-              type="button"
-              className={`tp-mode-tab ${digestMode === 'compare' ? 'is-active' : ''}`}
-              onClick={() => setDigestMode('compare')}
-            >
-              <strong>多页对比</strong>
-              <small>2–10 源按维度横向对比与冲突标记</small>
-            </button>
-            <button
-              type="button"
-              className={`tp-mode-tab ${digestMode === 'deep_research' ? 'is-active' : ''}`}
-              onClick={() => setDigestMode('deep_research')}
-            >
-              <strong>有界深度研究</strong>
-              <small>子问题拆解 + ≤2跳/≤8源交叉验证报告</small>
-            </button>
-          </div>
+          {!lockDigestMode && (
+            <div className="tp-mode-tabs">
+              <button
+                type="button"
+                className={`tp-mode-tab ${digestMode === 'single' ? 'is-active' : ''}`}
+                onClick={() => setDigestMode('single')}
+              >
+                <strong>单页整理</strong>
+                <small>确定性抓正文与截图，低成本单页任务</small>
+              </button>
+              <button
+                type="button"
+                className={`tp-mode-tab ${digestMode === 'compare' ? 'is-active' : ''}`}
+                onClick={() => setDigestMode('compare')}
+              >
+                <strong>多页对比</strong>
+                <small>2–10 源按维度横向对比与冲突标记</small>
+              </button>
+              <button
+                type="button"
+                className={`tp-mode-tab ${digestMode === 'deep_research' ? 'is-active' : ''}`}
+                onClick={() => setDigestMode('deep_research')}
+              >
+                <strong>有界深度研究</strong>
+                <small>子问题拆解 + ≤2跳/≤8源交叉验证报告</small>
+              </button>
+            </div>
+          )}
 
           {digestMode === 'compare' ? (
             renderCompareSection()
@@ -1011,7 +1018,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
             </>
           )}
 
-          <section className="tp-form-group">{renderTagEditor()}</section>
+          {!onDraft && <section className="tp-form-group">{renderTagEditor()}</section>}
         </>
       )}
 

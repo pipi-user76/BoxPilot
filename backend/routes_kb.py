@@ -42,6 +42,34 @@ class WikiProposalApply(BaseModel):
     expected_revision: str = Field(max_length=80)
 
 
+class DefaultKbsUpdate(BaseModel):
+    kb_ids: list[str] = Field(default_factory=list, max_length=20)
+
+
+@router.get('/kb/defaults')
+def get_default_kbs(request: Request):
+    try:
+        return {'kb_ids': request.app.state.knowledge_bridge.default_kbs(_user_id(request))}
+    except (KnowledgeBaseError, WorkspaceError) as exc:
+        return _error(exc)
+
+
+@router.put('/kb/defaults')
+def update_default_kbs(payload: DefaultKbsUpdate, request: Request):
+    try:
+        return {'kb_ids': request.app.state.knowledge_bridge.set_default_kbs(_user_id(request), payload.kb_ids)}
+    except (KnowledgeBaseError, WorkspaceError) as exc:
+        return _error(exc)
+
+
+@router.get('/kb/recommend')
+def recommend_kbs(request: Request, q: str = '', limit: int = 3):
+    try:
+        return request.app.state.knowledge_bridge.recommend_kbs(_user_id(request), q, limit=limit)
+    except (KnowledgeBaseError, WorkspaceError) as exc:
+        return _error(exc)
+
+
 @router.get('/kb/{kb_id}/topics')
 def list_topics(kb_id: str, request: Request):
     try:

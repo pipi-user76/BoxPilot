@@ -12,6 +12,7 @@ import io
 import json
 import re
 from datetime import datetime, timezone
+import threading
 from urllib.parse import urljoin
 
 from backend.agent.graphs.deep_research_graph import run_deep_research_graph
@@ -427,43 +428,61 @@ class WebDigestTemplate:
         )
 
     def _run_deep_research(self, context: TaskContext) -> StepOutcome:
-        """有界 Deep Research：安全并发采集 ≤8 源、≤2 跳、证据抽取与观点级引用核验。"""
+        """有界 Deep Research：安全采集 ≤8 源、≤2 跳、证据抽取与观点级引用核验。"""
+        # 沙箱浏览器共享单标签页，LangGraph Send 并发分支必须串行化页面导航与提取，防止多页互相覆盖抓出空壳。
+        browser_lock = threading.Lock()
+
+        def _clean_stub_markdown(raw: str) -> str:
+            cleaned = _tidy_markdown(raw or "")
+            # 过滤 Readability / Markdown 转换器在反爬或未加载完成时产出的 "Title: Content:" 空壳
+            stripped = re.sub(r"(?im)^\s*(?:title|content|url\s*source)\s*[:：]\s*$", "", cleaned)
+            stripped = re.sub(r"(?i)\btitle\s*[:：]\s*content\s*[:：]", "", stripped).strip()
+            return cleaned if len(re.sub(r"\s+", "", stripped)) >= 40 else ""
+
         def _fetch_one(target_url: str) -> dict:
-            nav = self.sandbox.navigate(target_url, timeout_s=min(45, self.timeout_s))
-            if not nav.get("success"):
-                err = (nav.get("error") or {}).get("message") or "页面打开失败"
-                return {"title": target_url, "markdown": "", "links": [], "error": err}
-            nav_data = nav.get("data") or {}
-            title = str(nav_data.get("title") or target_url).strip()
-            html = ""
-            if hasattr(self.sandbox, "get_page_html"):
-                hr = self.sandbox.get_page_html(settings.EXTRACT_MAX_HTML)
-                if hr.get("success"):
-                    html = str((hr.get("data") or {}).get("html") or "")
-            markdown = ""
-            links: list[str] = []
-            if html:
-                ext = extract_article(html, target_url)
-                markdown = str(ext.get("markdown") or "")
-                for m in re.finditer(r'href=["\'](https?://[^"\']+)["\']', html, re.I):
-                    cand = m.group(1).strip()
-                    if cand not in links:
+            with browser_lock:
+                nav = self.sandbox.navigate(target_url, timeout_s=min(45, self.timeout_s))
+                if not nav.get("success"):
+                    err = (nav.get("error") or {}).get("message") or "页面打开失败"
+                    return {"title": target_url, "markdown": "", "links": [], "error": err}
+                nav_data = nav.get("data") or {}
+                title = str(nav_data.get("title") or target_url).strip()
+                html = ""
+                if hasattr(self.sandbox, "get_page_html"):
+                    hr = self.sandbox.get_page_html(settings.EXTRACT_MAX_HTML)
+                    if hr.get("success"):
+                        html = str((hr.get("data") or {}).get("html") or "")
+                markdown = ""
+                links: list[str] = []
+                if html:
+                    ext = extract_article(html, target_url)
+                    markdown = _clean_stub_markdown(str(ext.get("markdown") or ""))
+                    for m in re.finditer(r'href=["\'](https?://[^"\']+)["\']', html, re.I):
+                        cand = m.group(1).strip()
+                        if cand not in links:
+                            links.append(cand)
+                        if len(links) >= 12:
+                            break
+                if not markdown:
+                    mr = self.sandbox.get_page_markdown()
+                    if mr.get("success"):
+                        markdown = _clean_stub_markdown(str((mr.get("data") or {}).get("markdown") or ""))
+                if not markdown:
+                    tr = self.sandbox.get_page_text()
+                    if tr.get("success"):
+                        markdown = _clean_stub_markdown(str((tr.get("data") or {}).get("text") or ""))
+                for m in _MD_LINK.finditer(markdown):
+                    cand = m.group(2).strip()
+                    if cand.startswith(("http://", "https://")) and cand not in links:
                         links.append(cand)
-                    if len(links) >= 12:
-                        break
-            if not markdown:
-                mr = self.sandbox.get_page_markdown()
-                if mr.get("success"):
-                    markdown = str((mr.get("data") or {}).get("markdown") or "").strip()
-            if not markdown:
-                tr = self.sandbox.get_page_text()
-                if tr.get("success"):
-                    markdown = str((tr.get("data") or {}).get("text") or "").strip()
-            for m in _MD_LINK.finditer(markdown):
-                cand = m.group(2).strip()
-                if cand.startswith(("http://", "https://")) and cand not in links:
-                    links.append(cand)
-            return {"title": title, "markdown": _tidy_markdown(markdown), "links": links[:12], "error": ""}
+                if not markdown:
+                    return {
+                        "title": title,
+                        "markdown": "",
+                        "links": links[:12],
+                        "error": "页面正文为空或触发站点登录/反爬拦截，未提取到有效内容",
+                    }
+                return {"title": title, "markdown": markdown, "links": links[:12], "error": ""}
 
         res = run_deep_research_graph(
             research_goal=context.state["research_goal"],

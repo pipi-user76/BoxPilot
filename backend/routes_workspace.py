@@ -9,21 +9,28 @@ from fastapi import APIRouter, File, Query, Request, Response, UploadFile, statu
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from backend.agent.service import AgentService
+from backend.config import settings
 from backend.skills.registry import SkillRegistry
 from backend.workspace.models import (
     AgentArtifactRecord,
     AgentRunCreate,
     AgentRunRecord,
+    WorkspaceAutoTitleRequest,
     WorkspaceCreate,
+    WorkspaceFolderCreate,
+    WorkspaceFolderRecord,
+    WorkspaceFolderUpdate,
     WorkspaceMemoryRecord,
     WorkspaceMemoryUpdate,
     WorkspaceRecord,
     WorkspaceResourceRecord,
     WorkspaceTaskImportRequest,
+    WorkspaceUpdate,
     WorkspaceWikiGenerateRequest,
     WorkspaceWikiPageRecord,
     WorkspaceWikiUpdate,
 )
+from backend.workspace.naming import derive_smart_title, generate_ai_session_title
 from backend.workspace.store import WorkspaceError, WorkspaceService
 from backend.kb import KnowledgeBaseError
 from pydantic import BaseModel, Field
@@ -46,7 +53,9 @@ def save_task_card_draft(payload: TaskCardDraftCreate, request: Request):
 
 
 class KnowledgeBindingsUpdate(BaseModel):
-    kb_ids: list[str] = Field(default_factory=list, max_length=20)
+    kb_ids: list[str] | None = Field(default=None, max_length=20)
+    auto_archive_pinned: bool | None = None
+    auto_archive_kb_id: str | None = Field(default=None, max_length=80)
 
 
 class ArchiveProposalCreate(BaseModel):
@@ -54,10 +63,14 @@ class ArchiveProposalCreate(BaseModel):
     artifact_id: str = Field(min_length=1, max_length=80)
 
 
+class ArtifactPinUpdate(BaseModel):
+    pinned: bool
+
+
 @router.get('/workspaces/{workspace_id}/knowledge-bindings')
 def knowledge_bindings(workspace_id: str, request: Request):
     try:
-        return {'kb_ids': request.app.state.knowledge_bridge.bindings(workspace_id, _uid(request))}
+        return request.app.state.knowledge_bridge.binding_settings(workspace_id, _uid(request))
     except (WorkspaceError, KnowledgeBaseError) as exc:
         return _err(exc)
 
@@ -65,7 +78,13 @@ def knowledge_bindings(workspace_id: str, request: Request):
 @router.put('/workspaces/{workspace_id}/knowledge-bindings')
 def update_knowledge_bindings(workspace_id: str, payload: KnowledgeBindingsUpdate, request: Request):
     try:
-        return {'kb_ids': request.app.state.knowledge_bridge.bind(workspace_id, _uid(request), payload.kb_ids)}
+        return request.app.state.knowledge_bridge.update_binding_settings(
+            workspace_id,
+            _uid(request),
+            kb_ids=payload.kb_ids,
+            auto_archive_pinned=payload.auto_archive_pinned,
+            auto_archive_kb_id=payload.auto_archive_kb_id,
+        )
     except (WorkspaceError, KnowledgeBaseError) as exc:
         return _err(exc)
 
@@ -123,7 +142,92 @@ def list_workspaces(request: Request, create_default: bool = True):
 
 @router.post("/workspaces", response_model=WorkspaceRecord, status_code=status.HTTP_201_CREATED)
 def create_workspace(payload: WorkspaceCreate, request: Request):
-    return _ws(request).create_workspace(_uid(request), payload.name, payload.description)
+    uid = _uid(request)
+    try:
+        effective_name = (
+            derive_smart_title(payload.initial_prompt)
+            if payload.initial_prompt.strip()
+            else payload.name.strip()
+        )
+        created = _ws(request).create_workspace(
+            uid, effective_name, payload.description, folder_id=payload.folder_id
+        )
+        bridge = getattr(request.app.state, "knowledge_bridge", None)
+        if bridge is not None:
+            bridge.apply_defaults_to_workspace(created.id, uid)
+        return created
+    except WorkspaceError as exc:
+        return _err(exc)
+
+
+@router.patch("/workspaces/{workspace_id}", response_model=WorkspaceRecord)
+def update_workspace(workspace_id: str, payload: WorkspaceUpdate, request: Request):
+    ws = _ws(request)
+    uid = _uid(request)
+    try:
+        current = ws.require_workspace(workspace_id, uid)
+        updated = current
+        if "name" in payload.model_fields_set and payload.name is not None:
+            res = ws.store.rename_workspace(workspace_id, uid, payload.name)
+            if res is None:
+                raise WorkspaceError("WORKSPACE_NOT_FOUND", "工作空间不存在或无权访问", 404)
+            updated = res
+        if "folder_id" in payload.model_fields_set:
+            res = ws.store.set_workspace_folder(workspace_id, uid, payload.folder_id)
+            if res is None:
+                raise WorkspaceError("WORKSPACE_NOT_FOUND", "工作空间不存在或无权访问", 404)
+            updated = res
+        return updated
+    except WorkspaceError as exc:
+        return _err(exc)
+
+
+@router.post("/workspaces/{workspace_id}/auto-title", response_model=WorkspaceRecord)
+def auto_title_workspace(workspace_id: str, payload: WorkspaceAutoTitleRequest, request: Request):
+    ws = _ws(request)
+    uid = _uid(request)
+    try:
+        ws.require_workspace(workspace_id, uid)
+        agent = _agent(request)
+        title = generate_ai_session_title(payload.prompt, fast_llm=agent.fast_llm or agent.strong_llm)
+        updated = ws.store.rename_workspace(workspace_id, uid, title)
+        if updated is None:
+            raise WorkspaceError("WORKSPACE_NOT_FOUND", "工作空间不存在或无权访问", 404)
+        return updated
+    except WorkspaceError as exc:
+        return _err(exc)
+
+
+@router.get("/workspace-folders", response_model=list[WorkspaceFolderRecord])
+def list_workspace_folders(request: Request):
+    return _ws(request).store.list_folders(_uid(request))
+
+
+@router.post("/workspace-folders", response_model=WorkspaceFolderRecord, status_code=status.HTTP_201_CREATED)
+def create_workspace_folder(payload: WorkspaceFolderCreate, request: Request):
+    try:
+        return _ws(request).store.create_folder(_uid(request), payload.name, payload.workspace_ids)
+    except WorkspaceError as exc:
+        return _err(exc)
+
+
+@router.patch("/workspace-folders/{folder_id}", response_model=WorkspaceFolderRecord)
+def rename_workspace_folder(folder_id: str, payload: WorkspaceFolderUpdate, request: Request):
+    try:
+        updated = _ws(request).store.rename_folder(folder_id, _uid(request), payload.name)
+        if updated is None:
+            raise WorkspaceError("FOLDER_NOT_FOUND", "会话文件夹不存在或无权访问", 404)
+        return updated
+    except WorkspaceError as exc:
+        return _err(exc)
+
+
+@router.delete("/workspace-folders/{folder_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_workspace_folder(folder_id: str, request: Request):
+    deleted = _ws(request).store.delete_folder(folder_id, _uid(request))
+    if not deleted:
+        return _err(WorkspaceError("FOLDER_NOT_FOUND", "会话文件夹不存在或无权访问", 404))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.delete("/workspaces/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -297,6 +401,7 @@ def create_run_sync(workspace_id: str, payload: AgentRunCreate, request: Request
             delivery_mode=payload.delivery_mode,
             request_id=payload.request_id,
             draft_id=payload.draft_id,
+            replace_run_id=payload.replace_run_id,
         )
     except WorkspaceError as exc:
         return _err(exc)
@@ -313,6 +418,12 @@ def create_run_stream(workspace_id: str, payload: AgentRunCreate, request: Reque
                 draft = db.execute('SELECT 1 FROM work_drafts WHERE id=? AND owner_id=?', (payload.draft_id, uid)).fetchone()
             if draft is None:
                 raise WorkspaceError('DRAFT_NOT_FOUND', '任务卡片配置不存在或无权使用', 404)
+        if payload.replace_run_id:
+            existing_run = ws.store.get_run(workspace_id, payload.replace_run_id, include_events=False)
+            if existing_run is None or existing_run.owner_id != uid:
+                raise WorkspaceError('RUN_NOT_FOUND', '运行记录不存在或无权操作', 404)
+            if existing_run.status in {'queued', 'running'}:
+                raise WorkspaceError('RUN_IN_PROGRESS', '当前运行尚未结束，无法重新生成', 409)
     except WorkspaceError as exc:
         return _err(exc)
 
@@ -330,6 +441,7 @@ def create_run_stream(workspace_id: str, payload: AgentRunCreate, request: Reque
             delivery_mode=payload.delivery_mode,
             request_id=payload.request_id,
             draft_id=payload.draft_id,
+            replace_run_id=payload.replace_run_id,
         ):
             name = ev["event"]
             body = json.dumps(ev["data"], ensure_ascii=False)
@@ -367,10 +479,48 @@ def list_artifacts(workspace_id: str, request: Request, run_id: str | None = Non
         return _err(exc)
 
 
+@router.patch("/workspaces/{workspace_id}/artifacts/{artifact_id}/pin", response_model=AgentArtifactRecord)
+def set_artifact_pinned(workspace_id: str, artifact_id: str, payload: ArtifactPinUpdate, request: Request):
+    ws = _ws(request)
+    uid = _uid(request)
+    try:
+        ws.require_workspace(workspace_id, uid)
+        updated = ws.store.set_artifact_pinned(workspace_id, artifact_id, payload.pinned)
+        if updated is None:
+            raise WorkspaceError("ARTIFACT_NOT_FOUND", "产物不存在", 404)
+        if payload.pinned:
+            bridge = getattr(request.app.state, "knowledge_bridge", None)
+            if bridge is not None:
+                auto_res = bridge.auto_archive_if_enabled(workspace_id, uid, artifact_id)
+                if auto_res:
+                    if auto_res.get("archived"):
+                        notice = (
+                            f"已置顶（已归档于知识库「{auto_res['kb_name']}」）"
+                            if auto_res.get("already")
+                            else f"已置顶并自动同步至知识库「{auto_res['kb_name']}」"
+                        )
+                    else:
+                        notice = f"已置顶（自动归档跳过：{auto_res.get('message', '不支持的产物类型')}）"
+                    updated = updated.model_copy(update={"auto_archive_notice": notice})
+        return updated
+    except (WorkspaceError, KnowledgeBaseError) as exc:
+        return _err(exc)
+
+
 @router.get("/workspaces/{workspace_id}/artifacts/{artifact_id}/download")
-def download_artifact(workspace_id: str, artifact_id: str, request: Request):
+def download_artifact(
+    workspace_id: str,
+    artifact_id: str,
+    request: Request,
+    inline: bool = False,
+    expected_sha256: str | None = None,
+):
     try:
         art, path = _ws(request).resolve_artifact_path(workspace_id, _uid(request), artifact_id)
+        if expected_sha256 and art.sha256 and expected_sha256 != art.sha256:
+            raise WorkspaceError("ARTIFACT_VERSION_MISMATCH", "产物版本已更新，请刷新后重新下载", 409)
+        if inline:
+            return FileResponse(path, media_type=art.mime)
         return FileResponse(path, media_type=art.mime, filename=art.filename)
     except WorkspaceError as exc:
         return _err(exc)
@@ -383,10 +533,11 @@ def preview_artifact_content(workspace_id: str, artifact_id: str, request: Reque
         if art.kind == "image":
             return {"artifact": art.model_dump(mode="json"), "content": "", "is_binary": True}
         text = path.read_text(encoding="utf-8", errors="replace")
+        limit = max(50_000, int(getattr(settings, "PREVIEW_TEXT_LIMIT", 200_000)))
         return {
             "artifact": art.model_dump(mode="json"),
-            "content": text[:50_000],
-            "truncated": len(text) > 50_000,
+            "content": text[:limit],
+            "truncated": len(text) > limit,
             "is_binary": False,
         }
     except WorkspaceError as exc:

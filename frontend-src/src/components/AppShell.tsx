@@ -1,8 +1,31 @@
-import React from 'react';
+import React, { useRef, useState } from 'react';
 import { ConversationHistory } from './ConversationHistory';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { NotificationsBell } from './NotificationsBell';
+
+const RAIL_WIDTH_KEY = 'boxpilot.rail.width';
+const RAIL_COLLAPSED_KEY = 'boxpilot.rail.collapsed';
+const MIN_RAIL = 176;
+const MAX_RAIL = 360;
+const DEFAULT_RAIL = 216;
+
+function readRailWidth(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(RAIL_WIDTH_KEY));
+    return Number.isFinite(raw) && raw >= MIN_RAIL && raw <= MAX_RAIL ? raw : DEFAULT_RAIL;
+  } catch {
+    return DEFAULT_RAIL;
+  }
+}
+
+function readRailCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(RAIL_COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 interface NavItem {
   to: string;
@@ -142,16 +165,71 @@ export const AppShell: React.FC = () => {
   const { user, logout } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
+  const [railWidth, setRailWidth] = useState<number>(readRailWidth);
+  const [collapsed, setCollapsed] = useState<boolean>(readRailCollapsed);
+  const [resizing, setResizing] = useState(false);
+  const dragRef = useRef<{ active: boolean; startX: number; startW: number; latest: number }>({
+    active: false,
+    startX: 0,
+    startW: railWidth,
+    latest: railWidth,
+  });
 
   const handleLogout = async () => {
     await logout();
     navigate('/login.html', { replace: true });
   };
 
+  const toggleRail = () => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(RAIL_COLLAPSED_KEY, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const onRailResizeDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || collapsed) return;
+    dragRef.current = { active: true, startX: event.clientX, startW: railWidth, latest: railWidth };
+    setResizing(true);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // ignore
+    }
+    event.preventDefault();
+  };
+
+  const onRailResizeMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active) return;
+    const next = Math.max(MIN_RAIL, Math.min(MAX_RAIL, dragRef.current.startW + (event.clientX - dragRef.current.startX)));
+    dragRef.current.latest = next;
+    setRailWidth(next);
+  };
+
+  const onRailResizeEnd = () => {
+    if (!dragRef.current.active) return;
+    dragRef.current.active = false;
+    setResizing(false);
+    try {
+      window.localStorage.setItem(RAIL_WIDTH_KEY, String(Math.round(dragRef.current.latest)));
+    } catch {
+      // ignore
+    }
+  };
+
   const visibleItems = NAV_ITEMS.filter((item) => item.to !== '/task_list.html' && (!item.adminOnly || user?.is_admin)).sort((a, b) => Number(b.to === '/work') - Number(a.to === '/work'));
 
+  const shellStyle = {
+    '--rail-width': collapsed ? '0px' : `${Math.round(railWidth)}px`,
+  } as React.CSSProperties;
+
   return (
-    <div className="bp-shell">
+    <div className={`bp-shell ${collapsed ? 'is-rail-collapsed' : ''} ${resizing ? 'is-rail-resizing' : ''}`} style={shellStyle}>
       <aside className="bp-rail" aria-label="主导航">
         <NavLink to="/work" className="bp-rail-brand" title="Boxpilot">
           <span className="bp-rail-emblem" aria-hidden="true">
@@ -197,11 +275,44 @@ export const AppShell: React.FC = () => {
           })}
         </nav>
         {user && <ConversationHistory />}
+        <div
+          className="bp-rail-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整侧边栏宽度"
+          title="拖动调整侧栏宽度；双击恢复默认"
+          onPointerDown={onRailResizeDown}
+          onPointerMove={onRailResizeMove}
+          onPointerUp={onRailResizeEnd}
+          onPointerCancel={onRailResizeEnd}
+          onDoubleClick={() => {
+            setRailWidth(DEFAULT_RAIL);
+            try {
+              window.localStorage.removeItem(RAIL_WIDTH_KEY);
+            } catch {
+              // ignore
+            }
+          }}
+        />
       </aside>
 
       <div className="bp-main-col">
         <header className="bp-topbar">
-          <h1 className="bp-topbar-title">{resolveTitle(location.pathname)}</h1>
+          <div className="bp-topbar-left">
+            <button
+              type="button"
+              className="bp-rail-collapse-btn"
+              aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
+              title={collapsed ? '展开侧边栏' : '收起侧边栏'}
+              onClick={toggleRail}
+            >
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="2.5" y="3.5" width="15" height="13" rx="2" />
+                <path d="M7.5 3.5v13" />
+              </svg>
+            </button>
+            <h1 className="bp-topbar-title">{resolveTitle(location.pathname)}</h1>
+          </div>
           <div className="bp-topbar-actions">
             <NotificationsBell />
             {user && (

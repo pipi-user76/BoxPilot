@@ -363,7 +363,7 @@ class SandboxAdapter:
             output = getattr(data, "output", None) or ""
             exit_code = getattr(data, "exit_code", None)
             duration_ms = int((time.monotonic() - started) * 1000)
-            if status_value in {"hard_timeout", "no_change_timeout", "timeout"}:
+            if status_value in {"hard_timeout", "no_change_timeout", "timeout", "running"}:
                 return self._failure(
                     "TIMEOUT",
                     f"command timed out: {status_value}",
@@ -372,6 +372,14 @@ class SandboxAdapter:
                     signal="timeout",
                     duration_ms=duration_ms,
                     timed_out=True,
+                )
+            if check_exit and exit_code is None and str(status_value or "").lower() not in {"completed", "none", ""}:
+                return self._failure(
+                    "COMMAND_FAILED",
+                    f"command did not complete cleanly (status={status_value}): {output[-1000:]}",
+                    partial_output=output[-4000:],
+                    exit_code=exit_code,
+                    duration_ms=duration_ms,
                 )
             if check_exit and exit_code not in {None, 0}:
                 # 137/143 通常是被 kill 或超时终止；与普通失败区分，便于前端给不同建议。

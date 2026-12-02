@@ -44,6 +44,7 @@ class ToolCall:
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
     raw_arguments: str = ""
+    parse_error: str | None = None
 
 
 @dataclass
@@ -304,6 +305,7 @@ class LLMClient:
             raise LLMError("LLM_BAD_RESPONSE", "模型返回结构不完整") from exc
 
         content = str(message.get("content") or "").strip()
+        finish_reason = str(choice_obj.get("finish_reason") or "").strip().lower()
         raw_calls = message.get("tool_calls") or []
         parsed_calls: list[ToolCall] = []
         for idx, item in enumerate(raw_calls):
@@ -315,15 +317,30 @@ class LLMClient:
                 continue
             call_id = str(item.get("id") or f"call_{idx + 1}")
             raw_args = fn.get("arguments")
+            parse_error: str | None = None
             if isinstance(raw_args, dict):
                 args_dict = raw_args
                 raw_args_str = json.dumps(raw_args, ensure_ascii=False)
             else:
                 raw_args_str = str(raw_args or "{}")
                 loaded = _loads_json_object(raw_args_str)
-                args_dict = loaded if isinstance(loaded, dict) else {}
+                if isinstance(loaded, dict):
+                    args_dict = loaded
+                else:
+                    args_dict = {}
+                    parse_error = (
+                        "工具调用参数因模型输出长度上限被截断，JSON 不完整。"
+                        if finish_reason == "length"
+                        else "工具调用参数不是合法 JSON（可能过长被截断）。"
+                    )
             parsed_calls.append(
-                ToolCall(id=call_id, name=name, arguments=args_dict, raw_arguments=raw_args_str)
+                ToolCall(
+                    id=call_id,
+                    name=name,
+                    arguments=args_dict,
+                    raw_arguments=raw_args_str,
+                    parse_error=parse_error,
+                )
             )
 
         raw_usage = body.get("usage") or {}
@@ -504,9 +521,15 @@ class LLMClient:
             suffix = f"（{detail}）" if detail else ""
             raise LLMError(code, f"模型服务返回 {exc.code}{suffix}", status=exc.code) from exc
         except TimeoutError as exc:
-            raise LLMError("LLM_TIMEOUT", "模型调用超时") from exc
+            raise LLMError("LLM_TIMEOUT", "模型调用超时，请稍后重试或检查模型服务响应速度") from exc
         except urllib.error.URLError as exc:
-            raise LLMError("LLM_UNAVAILABLE", f"无法连接模型服务：{exc.reason}") from exc
+            reason = str(exc.reason)
+            if "UNEXPECTED_EOF" in reason or "SSL" in reason.upper():
+                raise LLMError(
+                    "LLM_UNAVAILABLE",
+                    f"无法连接模型服务（TLS 握手被中断：{reason}；若开启了系统代理或 TUN 模式，请将模型域名加入直连规则或检查代理节点）",
+                ) from exc
+            raise LLMError("LLM_UNAVAILABLE", f"无法连接模型服务：{reason}") from exc
         except json.JSONDecodeError as exc:
             raise LLMError("LLM_BAD_RESPONSE", "模型服务返回的不是 JSON") from exc
 

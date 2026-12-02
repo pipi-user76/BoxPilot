@@ -70,6 +70,9 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
 
   const [storedWidth, setStoredWidth] = useState<number | null>(() => readStoredWidth(storageKey));
   const [isResizing, setIsResizing] = useState(false);
+  const [containerWidth, setContainerWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1200,
+  );
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= MOBILE_BREAKPOINT : false,
   );
@@ -79,20 +82,31 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
   }, [storageKey]);
 
   useEffect(() => {
-    const onResize = () => {
+    const sync = () => {
       setIsMobile(window.innerWidth <= MOBILE_BREAKPOINT);
+      const nextWidth = containerRef.current?.clientWidth || window.innerWidth || 1200;
+      setContainerWidth(nextWidth);
     };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    sync();
+    window.addEventListener('resize', sync);
+    const ro =
+      typeof ResizeObserver !== 'undefined' && containerRef.current
+        ? new ResizeObserver(sync)
+        : null;
+    if (ro && containerRef.current) ro.observe(containerRef.current);
+    return () => {
+      window.removeEventListener('resize', sync);
+      ro?.disconnect();
+    };
   }, []);
 
   const getMaxWidth = useCallback((): number => {
     if (typeof maxLeftWidth === 'number') {
       return Math.max(minLeftWidth, maxLeftWidth);
     }
-    const containerWidth = containerRef.current?.clientWidth || window.innerWidth || 1200;
-    return Math.max(minLeftWidth, containerWidth - 120);
-  }, [maxLeftWidth, minLeftWidth]);
+    const width = containerRef.current?.clientWidth || containerWidth || window.innerWidth || 1200;
+    return Math.max(minLeftWidth, width - 220);
+  }, [containerWidth, maxLeftWidth, minLeftWidth]);
 
   const clamp = useCallback(
     (value: number): number => {

@@ -80,6 +80,84 @@ ENTRYPOINT_NAMES = {
 ROUTE_MARKERS = ("route", "router", "api", "endpoint", "controller", "views", "pages")
 MODEL_MARKERS = ("model", "schema", "store", "db", "sqlite", "repository", "service", "agent", "graph", "template")
 DEP_FILES = ("pyproject.toml", "requirements.txt", "package.json", "go.mod", "Cargo.toml", "pom.xml")
+NOISE_FILENAMES = {"__init__.py", "conftest.py", "setup.py"}
+
+
+def _is_noise_code_file(name: str, rel: str) -> bool:
+    ln = name.lower()
+    lr = rel.lower()
+    if ln in NOISE_FILENAMES:
+        return True
+    if ln.endswith((".d.ts", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx")):
+        return True
+    if ln.startswith("test_") or ln.endswith("_test.py"):
+        return True
+    if "/test/" in lr or lr.startswith("tests/") or "/__tests__/" in lr:
+        return True
+    return False
+
+
+def _extract_file_summary(text: str, ext: str) -> str:
+    """零模型提取单文件首行职责注释（如 Python 模块 docstring 或 TS/JS 顶部注释）。"""
+    if not text:
+        return ""
+    head = text[:1600].lstrip("\ufeff \t\r\n")
+    if ext == ".py":
+        m = re.match(r'^(?:[rRuU]{0,2})(?:"""(.*?)"""|\'\'\'(.*?)\'\'\')', head, re.S)
+        if m:
+            raw = (m.group(1) or m.group(2) or "").strip().splitlines()[0].strip()
+            raw = re.sub(r"^(?:文件职责|模块职责|职责)[：:]\s*", "", raw)
+            return " ".join(raw.split())[:72]
+        for line in head.splitlines()[:6]:
+            s = line.strip()
+            if s.startswith("#") and not s.startswith("#!"):
+                cleaned = s.lstrip("#").strip()
+                if len(cleaned) >= 4:
+                    return cleaned[:72]
+    elif ext in {".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java"}:
+        m = re.match(r"^/\*\*?(.*?)\*/", head, re.S)
+        if m:
+            for ln in m.group(1).splitlines():
+                cleaned = ln.strip().lstrip("*").strip()
+                if len(cleaned) >= 4:
+                    return cleaned[:72]
+        for line in head.splitlines()[:5]:
+            s = line.strip()
+            if s.startswith("//"):
+                cleaned = s.lstrip("/").strip()
+                if len(cleaned) >= 4 and not cleaned.startswith(("@ts-", "eslint")):
+                    return cleaned[:72]
+    elif ext == ".md":
+        for line in head.splitlines()[:10]:
+            s = line.strip()
+            if s.startswith("#"):
+                return s.lstrip("#").strip()[:72]
+    return ""
+
+
+def _extract_readme_summary(path: Path) -> str:
+    """提取 README 中第一段有效项目简介，避免目录/徽章噪音。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    buf: list[str] = []
+    in_code = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not s:
+            if buf:
+                break
+            continue
+        if s.startswith(("#", "![", "[![", "<img", "<div", "<p", "---", "===", "|", ">")):
+            continue
+        buf.append(s)
+        if len(" ".join(buf)) >= 200:
+            break
+    return " ".join(" ".join(buf).split())[:220]
 
 
 def _extract_readme_headings(path: Path) -> list[str]:
@@ -168,26 +246,34 @@ def scan_repository_directory(root: Path, *, max_files: int = 800) -> dict[str, 
             top_dirs[rel_parts[0]] += 1
         size = path.stat().st_size
         line_count = 0
+        summary = ""
         if size <= 512 * 1024 and ext not in {".png", ".jpg", ".jpeg", ".webp", ".pdf", ".zip", ".db", ".sqlite3", ".ico"}:
             try:
-                line_count = len(path.read_text(encoding="utf-8", errors="ignore").splitlines())
+                content = path.read_text(encoding="utf-8", errors="ignore")
+                line_count = len(content.splitlines())
+                summary = _extract_file_summary(content, ext)
             except OSError:
                 line_count = 0
 
-        file_index.append({"path": rel, "bytes": size, "lines": line_count, "lang": lang})
+        file_index.append({"path": rel, "bytes": size, "lines": line_count, "lang": lang, "summary": summary})
         lower_name = path.name.lower()
         lower_rel = rel.lower()
+        is_noise = _is_noise_code_file(path.name, rel)
 
-        if lower_name in ENTRYPOINT_NAMES and len(entrypoints) < 20:
+        if lower_name in ENTRYPOINT_NAMES and not is_noise and len(entrypoints) < 20:
             entrypoints.append(rel)
         if path.name in DEP_FILES:
             dep_files.append(rel)
         if lower_name.startswith("readme") and len(readme_files) < 5:
-            readme_files.append({"path": rel, "headings": _extract_readme_headings(path)})
-        if any(m in lower_rel for m in ROUTE_MARKERS) and ext in {".py", ".ts", ".tsx", ".js", ".jsx", ".go"}:
+            readme_files.append({
+                "path": rel,
+                "headings": _extract_readme_headings(path),
+                "summary": _extract_readme_summary(path),
+            })
+        if not is_noise and any(m in lower_rel for m in ROUTE_MARKERS) and ext in {".py", ".ts", ".tsx", ".js", ".jsx", ".go"}:
             if len(route_files) < 30:
                 route_files.append(rel)
-        if any(m in lower_rel for m in MODEL_MARKERS) and ext in {".py", ".ts", ".tsx", ".js", ".go"}:
+        if not is_noise and any(m in lower_rel for m in MODEL_MARKERS) and ext in {".py", ".ts", ".tsx", ".js", ".go"}:
             if len(core_files) < 40:
                 core_files.append(rel)
 
@@ -223,6 +309,47 @@ ENTRIES = {"main.py","app.py","server.py","manage.py","cli.py","__main__.py","in
 ROUTES = ("route","router","api","endpoint","controller","views","pages")
 MODELS = ("model","schema","store","db","sqlite","service","agent","graph","template")
 DEPS = ("pyproject.toml","requirements.txt","package.json","go.mod","Cargo.toml")
+NOISE = {"__init__.py","conftest.py","setup.py"}
+
+def is_noise(name, rel):
+    ln, lr = name.lower(), rel.lower()
+    return ln in NOISE or ln.endswith((".d.ts",".test.ts",".test.tsx",".spec.ts",".spec.tsx","_test.py")) or ln.startswith("test_") or "/test/" in lr or lr.startswith("tests/") or "/__tests__/" in lr
+
+def extract_summary(text, ext):
+    head = (text or "")[:1600].lstrip("\ufeff \t\r\n")
+    if ext == ".py":
+        m = re.match(r"^(?:[rRuU]{0,2})(?:\x22{3}(.*?)\x22{3}|\x27{3}(.*?)\x27{3})", head, re.S)
+        if m:
+            raw = (m.group(1) or m.group(2) or "").strip().splitlines()[0].strip()
+            return " ".join(re.sub(r"^(?:文件职责|模块职责|职责)[：:]\s*", "", raw).split())[:72]
+    elif ext in {".ts",".tsx",".js",".jsx",".go",".rs",".java"}:
+        m = re.match(r"^/\*\*?(.*?)\*/", head, re.S)
+        if m:
+            for ln in m.group(1).splitlines():
+                c = ln.strip().lstrip("*").strip()
+                if len(c) >= 4:
+                    return c[:72]
+    elif ext == ".md":
+        for ln in head.splitlines()[:10]:
+            s = ln.strip()
+            if s.startswith("#"):
+                return s.lstrip("#").strip()[:72]
+    return ""
+
+def extract_readme_summary(text):
+    buf, in_code = [], False
+    for raw in (text or "").splitlines():
+        s = raw.strip()
+        if s.startswith("```"):
+            in_code = not in_code; continue
+        if in_code or not s:
+            if buf: break
+            continue
+        if s.startswith(("#","![","[![","<img","<div","<p","---","===","|",">")):
+            continue
+        buf.append(s)
+        if len(" ".join(buf)) >= 200: break
+    return " ".join(" ".join(buf).split())[:220]
 
 lang_counts, top_dirs = Counter(), Counter()
 entrypoints, route_files, core_files, dep_files, readmes, files, tree = [], [], [], [], [], [], []
@@ -247,24 +374,27 @@ for p in sorted(root.rglob("*")):
     if len(parts) > 1:
         top_dirs[parts[0]] += 1
     sz = p.stat().st_size
-    lines = 0
+    lines, summary, txt = 0, "", ""
     if sz <= 512 * 1024 and ext not in {".png",".jpg",".jpeg",".webp",".pdf",".zip",".db",".sqlite3",".ico"}:
         try:
-            lines = len(p.read_text(encoding="utf-8", errors="ignore").splitlines())
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            lines = len(txt.splitlines())
+            summary = extract_summary(txt, ext)
         except OSError:
             pass
-    files.append({"path": rel, "bytes": sz, "lines": lines, "lang": lang})
+    files.append({"path": rel, "bytes": sz, "lines": lines, "lang": lang, "summary": summary})
     ln, lr = p.name.lower(), rel.lower()
-    if ln in ENTRIES and len(entrypoints) < 20:
+    noisy = is_noise(p.name, rel)
+    if ln in ENTRIES and not noisy and len(entrypoints) < 20:
         entrypoints.append(rel)
     if p.name in DEPS:
         dep_files.append(rel)
     if ln.startswith("readme") and len(readmes) < 5:
-        hs = [l.strip().lstrip("#").strip()[:100] for l in p.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip().startswith("#")][:20]
-        readmes.append({"path": rel, "headings": hs})
-    if any(m in lr for m in ROUTES) and ext in {".py",".ts",".tsx",".js",".jsx",".go"} and len(route_files) < 30:
+        hs = [l.strip().lstrip("#").strip()[:100] for l in txt.splitlines() if l.strip().startswith("#")][:20]
+        readmes.append({"path": rel, "headings": hs, "summary": extract_readme_summary(txt)})
+    if not noisy and any(m in lr for m in ROUTES) and ext in {".py",".ts",".tsx",".js",".jsx",".go"} and len(route_files) < 30:
         route_files.append(rel)
-    if any(m in lr for m in MODELS) and ext in {".py",".ts",".tsx",".js",".go"} and len(core_files) < 40:
+    if not noisy and any(m in lr for m in MODELS) and ext in {".py",".ts",".tsx",".js",".go"} and len(core_files) < 40:
         core_files.append(rel)
 
 dep_src, deps = "", []
@@ -287,12 +417,17 @@ elif (root / "package.json").is_file():
     except Exception:
         pass
 
-print(json.dumps({
+payload = {
     "schema_version": 1, "exists": True, "total_files": len(files), "truncated": visited > 800,
     "languages": dict(lang_counts.most_common(12)), "top_directories": dict(top_dirs.most_common(15)),
     "directory_tree": tree, "entrypoints": entrypoints, "route_files": route_files, "core_files": core_files,
     "dependency_files": dep_files, "dependency_source": dep_src, "dependencies": deps, "readmes": readmes, "files": files,
-}, ensure_ascii=False))
+}
+if len(sys.argv) >= 3 and sys.argv[2]:
+    Path(sys.argv[2]).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps({"written": sys.argv[2], "total_files": len(files)}, ensure_ascii=False))
+else:
+    print(json.dumps(payload, ensure_ascii=False))
 """
 
 

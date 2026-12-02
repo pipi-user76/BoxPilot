@@ -12,7 +12,8 @@ export const EChartsArtifactCard: React.FC<EChartsArtifactCardProps> = ({ title,
   const [parseError, setParseError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!hostRef.current) return;
+    const el = hostRef.current;
+    if (!el) return;
     let option: Record<string, unknown>;
     try {
       option = parseSafeChart(jsonContent);
@@ -22,25 +23,34 @@ export const EChartsArtifactCard: React.FC<EChartsArtifactCardProps> = ({ title,
       return;
     }
 
-    const chart = echarts.init(hostRef.current);
+    const chart = echarts.init(el);
     try {
       chart.setOption(option as echarts.EChartsOption);
     } catch (err) {
       setParseError(err instanceof Error ? err.message : '图表渲染失败');
     }
 
-    const onResize = () => chart.resize();
+    let raf = 0;
+    const onResize = () => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => chart.resize());
+    };
     window.addEventListener('resize', onResize);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null;
+    ro?.observe(el);
+
     return () => {
+      if (raf) cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
+      ro?.disconnect();
       chart.dispose();
     };
   }, [jsonContent]);
 
   return (
     <div className="ws-chart-card">
-      <div className="ws-chart-title">{title}</div>
-      {parseError && <div className="ws-error-box">图表配置异常：{parseError}</div>}
+      {title && <div className="ws-chart-title">{title}</div>}
+      {parseError && <div className="ws-error-box">图表异常：{parseError}</div>}
       <div ref={hostRef} className="ws-chart-canvas" hidden={!!parseError} />
     </div>
   );

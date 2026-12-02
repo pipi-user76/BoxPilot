@@ -44,6 +44,31 @@ class SharedSqliteCheckpointer:
             "channel_values": tup.checkpoint.get("channel_values") or {},
         }
 
+    def delete_thread(self, thread_id: str) -> None:
+        with self._lock:
+            conn = self._conn
+            owns_conn = False
+            if conn is None:
+                if not self.db_path.is_file():
+                    return
+                conn = sqlite3.connect(str(self.db_path), timeout=5)
+                owns_conn = True
+            try:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('checkpoints', 'writes')"
+                    ).fetchall()
+                }
+                if "checkpoints" in tables:
+                    conn.execute("DELETE FROM checkpoints WHERE thread_id = ?", (thread_id,))
+                if "writes" in tables:
+                    conn.execute("DELETE FROM writes WHERE thread_id = ?", (thread_id,))
+                conn.commit()
+            finally:
+                if owns_conn:
+                    conn.close()
+
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:

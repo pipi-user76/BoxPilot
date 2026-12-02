@@ -625,4 +625,11 @@
   }
 }
 
-.bp-kb-topic-panel { flex: none; max-height: 45vh; overflow: auto; }
+.bp-kb-topic-panel { flex: none; max-height: 45vh; overflow: auto; background: var(--surface); }
+.bp-kb-topic-summary { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; font-size: 13px; }
+.bp-kb-topic-count { font-size: 11.5px; font-weight: 500; color: var(--muted); padding: 1px 7px; border-radius: 999px; background: var(--surface-soft); }
+.bp-kb-topic-stale-pill { font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 999px; background: var(--warn-soft); border: 1px solid var(--warn-border); color: var(--warn); }
+.bp-kb-topic-status-warn { color: var(--warn); font-weight: 600; }
+.bp-kb-topic-new-hint { margin: 6px 0; padding: 6px 10px; border-radius: 7px; background: var(--warn-soft); border: 1px solid var(--warn-border); color: var(--warn); font-size: 12px; }
+.bp-kb-topic-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.bp-kb-topic-create-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

@@ -231,16 +231,21 @@ def build_deep_research_graph(
             md = str(fetched.get("markdown") or "")[: settings.DEEP_RESEARCH_SOURCE_MAX_CHARS]
             cand_links = _safe_public_urls(list(fetched.get("links") or []), limit=8)
             excerpt = re.sub(r"\s+", " ", md).strip()[:500]
+            body_check = re.sub(r"(?i)\b(?:title|content|url\s*source)\s*[:：]", "", excerpt).strip()
+            has_body = len(re.sub(r"\s+", "", body_check)) >= 12
+            err_msg = str(fetched.get("error") or "")
+            if not has_body and not err_msg:
+                err_msg = "页面未提取到有效正文（可能存在登录墙、反爬或脚本未渲染）"
             return {
                 "fetched_sources": [
                     {
                         "url": safe_url,
                         "hop": task["hop"],
-                        "ok": bool(md.strip()),
-                        "error": str(fetched.get("error") or ""),
+                        "ok": has_body,
+                        "error": err_msg if not has_body else "",
                         "title": title,
-                        "markdown": md,
-                        "excerpt": excerpt,
+                        "markdown": md if has_body else "",
+                        "excerpt": excerpt if has_body else "",
                         "candidate_links": cand_links,
                     }
                 ]
@@ -277,28 +282,58 @@ def build_deep_research_graph(
     def synthesize_report_node(state: DeepResearchState) -> DeepResearchState:
         goal = str(state.get("research_goal") or "")
         sub_qs = list(state.get("sub_questions") or [])
-        valid_sources = [s for s in (state.get("fetched_sources") or []) if s.get("ok")]
+        all_sources = list(state.get("fetched_sources") or [])
+        valid_sources = [s for s in all_sources if s.get("ok")]
+        failed_sources = [s for s in all_sources if not s.get("ok")]
         usage = dict(state.get("token_usage") or {})
 
+        def _failed_section() -> list[str]:
+            if not failed_sources:
+                return []
+            rows = [
+                "",
+                "## 采集失败或被拦截来源明细",
+                "",
+                "| 来源地址 | 失败原因 |",
+                "| --- | --- |",
+            ]
+            for fs in failed_sources[:8]:
+                reason = str(fs.get("error") or "正文为空或无法访问").replace("|", " ").replace("\n", " ")[:140]
+                rows.append(f"| {fs.get('url', '')} | {reason} |")
+            return rows
+
         if not valid_sources:
-            fallback = (
-                f"# 深度研究报告：{goal}\n\n"
-                "## 核心结论摘要\n本次研究未能成功采集到有效公网来源正文，无法给出已核实结论。\n\n"
-                "## 信息缺口说明\n请确认种子 URL 是否可公网访问，或配置外部搜索 Provider 后重试。\n"
-            )
-            return {"report_markdown": fallback, "degraded": True, "error": "NO_VALID_SOURCES"}
+            lines = [
+                f"# 深度研究报告：{goal}",
+                "",
+                "> 诊断提示：本次研究未能成功提取到任何有效公网来源正文，请检查下方逐条失败原因。",
+                "",
+                "## 核心结论摘要",
+                "本次研究未能成功采集到有效公网来源正文，无法给出已核实结论。",
+                *_failed_section(),
+                "",
+                "## 信息缺口与排查建议",
+                "- 若目标站点存在登录墙或强反爬（如部分博客/社区需登录），建议更换可公开访问的技术文档或官方页面链接；",
+                "- 若希望不填网址直接按研究目标自动搜索公网网页，请在 `.env` 中配置 `SEARCH_PROVIDER`（`tavily` / `serper` / `brave`）及 `SEARCH_API_KEY`。",
+                "",
+            ]
+            err_detail = "; ".join(
+                f"{fs.get('url')}: {fs.get('error') or '正文为空'}" for fs in failed_sources[:3]
+            ) or "NO_VALID_SOURCES"
+            return {"report_markdown": "\n".join(lines), "degraded": True, "error": err_detail[:240]}
 
         if not llm_ready or llm_strong is None:
             lines = [
                 f"# 深度研究报告（自动汇总版）：{goal}",
                 "",
-                "> 说明：当前未配置大模型密钥，已按确定性来源摘要输出研究底稿。",
+                "> 说明：当前未配置大模型密钥（`LLM_API_KEY` / `AGENT_LLM_API_KEY`），已按确定性来源摘要输出研究底稿。",
                 "",
                 "## 一、研究子问题",
                 *[f"- {q}" for q in sub_qs],
                 "",
                 "## 二、已采集来源摘要",
                 *[f"- [{idx}] **{s['title']}**（{s['url']}）：{s['excerpt'][:240]}" for idx, s in enumerate(valid_sources, start=1)],
+                *_failed_section(),
                 "",
                 "## 三、信息缺口与说明",
                 "- 未配置大模型综合分析，请查阅上方各来源原文后自行归纳。",
@@ -335,16 +370,27 @@ def build_deep_research_graph(
             md = (res.text or "").strip()
             if not md:
                 raise LLMError("EMPTY_REPORT", "研究报告为空")
+            if failed_sources:
+                md = md.rstrip() + "\n" + "\n".join(_failed_section()) + "\n"
             return {"report_markdown": md, "degraded": False, "error": "", "token_usage": usage}
         except Exception as exc:  # noqa: BLE001
+            err_code = getattr(exc, "code", None) or type(exc).__name__
+            err_msg = str(getattr(exc, "message", None) or exc).strip()[:240]
             lines = [
                 f"# 深度研究报告（降级摘要）：{goal}",
                 "",
-                f"> 模型综合失败（{type(exc).__name__}），以下为已采集来源摘要。",
+                f"> 模型综合失败（`{err_code}`）：{err_msg}。以下为已采集来源摘要。",
                 "",
+                "## 已采集有效来源",
                 *[f"- [{idx}] **{s['title']}**（{s['url']}）：{s['excerpt'][:240]}" for idx, s in enumerate(valid_sources, start=1)],
+                *_failed_section(),
             ]
-            return {"report_markdown": "\n".join(lines), "degraded": True, "error": str(exc)[:200], "token_usage": usage}
+            return {
+                "report_markdown": "\n".join(lines),
+                "degraded": True,
+                "error": f"{err_code}: {err_msg}"[:240],
+                "token_usage": usage,
+            }
 
     def cite_verify_node(state: DeepResearchState) -> DeepResearchState:
         valid_sources = [s for s in (state.get("fetched_sources") or []) if s.get("ok")]

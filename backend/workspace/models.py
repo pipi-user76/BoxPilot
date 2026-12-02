@@ -13,6 +13,34 @@ from backend.models import utc_now
 class WorkspaceCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     description: str = Field(default="", max_length=300)
+    initial_prompt: str = Field(default="", max_length=4000)
+    folder_id: str | None = Field(default=None, max_length=80)
+
+
+class WorkspaceUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    folder_id: str | None = Field(default=None, max_length=80)
+
+
+class WorkspaceAutoTitleRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=4000)
+
+
+class WorkspaceFolderCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    workspace_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
+class WorkspaceFolderUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+class WorkspaceFolderRecord(BaseModel):
+    id: str
+    owner_id: str
+    name: str
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
 
 
 class WorkspaceRecord(BaseModel):
@@ -20,6 +48,7 @@ class WorkspaceRecord(BaseModel):
     owner_id: str
     name: str
     description: str = ""
+    folder_id: str | None = None
     resource_count: int = 0
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
@@ -98,6 +127,7 @@ class WorkspaceWikiGenerateRequest(BaseModel):
 class AgentRunCreate(BaseModel):
     draft_id: str | None = Field(default=None, min_length=1, max_length=80)
     request_id: str | None = Field(default=None, min_length=1, max_length=80)
+    replace_run_id: str | None = Field(default=None, min_length=1, max_length=80)
     delivery_mode: str = Field(default="reply", pattern="^(reply|report)$")
     question: str = Field(min_length=1, max_length=4000)
     conversation_id: str = Field(default="default", min_length=1, max_length=80)
@@ -126,6 +156,8 @@ class AgentArtifactRecord(BaseModel):
     size_bytes: int
     sha256: str
     kind: str = "file"
+    pinned: bool = False
+    auto_archive_notice: str = ""
     created_at: datetime = Field(default_factory=utc_now)
 
 

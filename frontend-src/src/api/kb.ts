@@ -10,11 +10,20 @@ import type {
   KbTaskIngestRequest,
   KnowledgeBaseCreate,
   KnowledgeBaseRecord,
+  KbRecommendation,
   TaskKbDocument,
 } from '../types';
 
 export const kbApi = {
   list: () => apiRequest<KnowledgeBaseRecord[]>('/kb'),
+  getDefaults: () => apiRequest<{ kb_ids: string[] }>('/kb/defaults'),
+  setDefaults: (kbIds: string[]) =>
+    apiRequest<{ kb_ids: string[] }>('/kb/defaults', {
+      method: 'PUT',
+      body: { kb_ids: kbIds },
+    }),
+  recommend: (q: string, limit = 3) =>
+    apiRequest<KbRecommendation[]>('/kb/recommend', { query: { q, limit } }),
   create: (payload: KnowledgeBaseCreate) =>
     apiRequest<KnowledgeBaseRecord>('/kb', { method: 'POST', body: payload }),
   rename: (kbId: string, name: string) =>

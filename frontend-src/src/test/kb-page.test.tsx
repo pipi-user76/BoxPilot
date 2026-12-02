@@ -143,6 +143,18 @@ describe('KbPage', () => {
         docs = docs.filter((d) => d.id !== 'doc-2');
         return new Response(null, { status: 204 });
       }
+      if (url === '/kb/defaults' && method === 'GET') {
+        return new Response(JSON.stringify({ kb_ids: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/topics') && method === 'GET') {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       throw new Error(`Unexpected fetch: ${method} ${url}`);
     });
 
@@ -275,6 +287,18 @@ describe('KbPage', () => {
           });
         });
       }
+      if (url === '/kb/defaults' && method === 'GET') {
+        return new Response(JSON.stringify({ kb_ids: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/topics') && method === 'GET') {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       throw new Error(`Unexpected fetch: ${method} ${url}`);
     });
 
@@ -361,6 +385,18 @@ describe('KbPage', () => {
           JSON.stringify({ detail: { code: 'UNAUTHORIZED', message: '请先登录' } }),
           { status: 401, headers: { 'content-type': 'application/json' } },
         );
+      }
+      if (url === '/kb/defaults' && method === 'GET') {
+        return new Response(JSON.stringify({ kb_ids: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/topics') && method === 'GET') {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
       }
       throw new Error(`Unexpected fetch: ${method} ${url}`);
     });
@@ -468,6 +504,18 @@ describe('KbPage', () => {
           headers: { 'content-type': 'application/json' },
         });
       }
+      if (url === '/kb/defaults' && method === 'GET') {
+        return new Response(JSON.stringify({ kb_ids: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/topics') && method === 'GET') {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       throw new Error(`Unexpected fetch: ${method} ${url}`);
     });
 
@@ -510,8 +558,16 @@ describe('KbPage', () => {
     expect(container.querySelector('[data-split-id="kb-sessions"]')).toHaveClass('is-right-open');
     expect(screen.getByText('从一个问题开始')).toBeInTheDocument();
 
-    // Delete c2
+    // Delete c2 requires modal confirmation
     await user.click(screen.getByRole('button', { name: '删除会话 第二次讨论' }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(deletedConvIds).toEqual([]);
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(deletedConvIds).toEqual([]);
+
+    await user.click(screen.getByRole('button', { name: '删除会话 第二次讨论' }));
+    await user.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => {
       expect(deletedConvIds).toEqual(['c2']);
       expect(screen.queryByTestId('kb-session-c2')).not.toBeInTheDocument();
@@ -555,6 +611,18 @@ describe('KbPage', () => {
       if (url === '/kb/kb-1/ask/stream' && method === 'POST') {
         askCalled = true;
         return new Response(null, { status: 422 });
+      }
+      if (url === '/kb/defaults' && method === 'GET') {
+        return new Response(JSON.stringify({ kb_ids: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/topics') && method === 'GET') {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
       }
       throw new Error(`Unexpected fetch: ${method} ${url}`);
     });

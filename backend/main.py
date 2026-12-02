@@ -185,6 +185,14 @@ def create_app(
             )
         else:
             fast_client = strong_client
+        # 若仓库体检与网页整理模板未显式注入专用模型，自动复用已就绪的 Agent 强/快模型，避免仅配置 AGENT_LLM_* 时误降级
+        for tpl_type, tpl_cls in ((TaskType.REPO_CHECK, RepoCheckTemplate), (TaskType.WEB_DIGEST, WebDigestTemplate)):
+            tpl_obj = app.state.templates.get(tpl_type)
+            if isinstance(tpl_obj, tpl_cls) and getattr(tpl_obj, "llm", None) is llm_client and strong_client is not None:
+                if getattr(strong_client, "available", lambda: False)():
+                    tpl_obj.llm = strong_client
+                    if hasattr(tpl_obj, "fast_llm"):
+                        tpl_obj.fast_llm = fast_client
         app.state.workspace_store = ws_store
         app.state.workspace_service = ws_service
         from backend.knowledge_bridge import KnowledgeBridge

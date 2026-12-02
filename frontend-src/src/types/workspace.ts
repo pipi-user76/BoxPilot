@@ -3,7 +3,16 @@ export interface WorkspaceRecord {
   owner_id: string;
   name: string;
   description: string;
+  folder_id?: string | null;
   resource_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceFolderRecord {
+  id: string;
+  owner_id: string;
+  name: string;
   created_at: string;
   updated_at: string;
 }
@@ -99,7 +108,23 @@ export interface AgentArtifactRecord {
   size_bytes: number;
   sha256: string;
   kind: string;
+  pinned?: boolean;
+  auto_archive_notice?: string;
   created_at: string;
+}
+
+export interface WorkspaceKnowledgeSettings {
+  kb_ids: string[];
+  auto_archive_pinned: boolean;
+  auto_archive_kb_id: string;
+}
+
+export interface KbRecommendation {
+  id: string;
+  name: string;
+  note: string;
+  score: number;
+  reason: string;
 }
 
 export interface AgentEvidenceRecord {
@@ -138,6 +163,7 @@ export interface AgentRunRecord {
 export interface AgentRunCreatePayload {
   draft_id?: string;
   request_id?: string;
+  replace_run_id?: string;
   delivery_mode?: 'reply' | 'report';
   question: string;
   conversation_id?: string;

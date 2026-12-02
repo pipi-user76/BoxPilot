@@ -25,6 +25,7 @@ from backend.workspace.models import (
     AgentEventRecord,
     AgentRunRecord,
     ResourceFileEntry,
+    WorkspaceFolderRecord,
     WorkspaceMemoryRecord,
     WorkspaceRecord,
     WorkspaceResourceRecord,
@@ -34,11 +35,20 @@ from backend.workspace.models import (
 _wiki_lock = threading.RLock()
 
 WORKSPACE_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS workspace_folders (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS ws_folder_owner ON workspace_folders(owner_id, updated_at DESC)",
     """CREATE TABLE IF NOT EXISTS workspaces (
         id TEXT PRIMARY KEY,
         owner_id TEXT NOT NULL,
         name TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
+        folder_id TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     )""",
@@ -108,6 +118,7 @@ WORKSPACE_SCHEMA = (
         size_bytes INTEGER NOT NULL,
         sha256 TEXT NOT NULL,
         kind TEXT NOT NULL DEFAULT 'file',
+        pinned INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS agent_art_ws ON agent_artifacts(workspace_id, created_at DESC)",
@@ -320,23 +331,40 @@ class SQLiteWorkspaceStore:
             db.execute("CREATE TABLE IF NOT EXISTS work_drafts (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, payload_json TEXT NOT NULL)")
             for stmt in WORKSPACE_SCHEMA:
                 db.execute(stmt)
+            art_cols = {row[1] for row in db.execute("PRAGMA table_info(agent_artifacts)").fetchall()}
+            if "pinned" not in art_cols:
+                db.execute("ALTER TABLE agent_artifacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            ws_cols = {row[1] for row in db.execute("PRAGMA table_info(workspaces)").fetchall()}
+            if "folder_id" not in ws_cols:
+                db.execute("ALTER TABLE workspaces ADD COLUMN folder_id TEXT")
             db.execute("CREATE TABLE IF NOT EXISTS workspace_wiki_revisions (workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, slug TEXT NOT NULL, revision TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(workspace_id,slug,revision))")
 
-    # ---------- Workspaces ----------
+    # ---------- Workspaces & Folders ----------
 
-    def create_workspace(self, owner_id: str, name: str, description: str = "") -> WorkspaceRecord:
+    def create_workspace(
+        self, owner_id: str, name: str, description: str = "", *, folder_id: str | None = None
+    ) -> WorkspaceRecord:
         ws_id = f"ws_{uuid.uuid4().hex[:12]}"
         now = _now_iso()
+        clean_folder = (folder_id or "").strip() or None
         with self._connection(write=True) as db:
+            if clean_folder:
+                exists = db.execute(
+                    "SELECT 1 FROM workspace_folders WHERE id = ? AND owner_id = ?",
+                    (clean_folder, owner_id),
+                ).fetchone()
+                if exists is None:
+                    raise WorkspaceError("FOLDER_NOT_FOUND", "会话文件夹不存在或无权访问", 404)
             db.execute(
-                "INSERT INTO workspaces (id, owner_id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (ws_id, owner_id, name.strip(), description.strip(), now, now),
+                "INSERT INTO workspaces (id, owner_id, name, description, folder_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (ws_id, owner_id, name.strip(), description.strip(), clean_folder, now, now),
             )
         return WorkspaceRecord(
             id=ws_id,
             owner_id=owner_id,
             name=name.strip(),
             description=description.strip(),
+            folder_id=clean_folder,
             resource_count=0,
             created_at=_parse_dt(now),
             updated_at=_parse_dt(now),
@@ -355,6 +383,7 @@ class SQLiteWorkspaceStore:
                 owner_id=row["owner_id"],
                 name=row["name"],
                 description=row["description"],
+                folder_id=row["folder_id"] if "folder_id" in row.keys() else None,
                 resource_count=int(row["res_cnt"] or 0),
                 created_at=_parse_dt(row["created_at"]),
                 updated_at=_parse_dt(row["updated_at"]),
@@ -376,16 +405,133 @@ class SQLiteWorkspaceStore:
             owner_id=row["owner_id"],
             name=row["name"],
             description=row["description"],
+            folder_id=row["folder_id"] if "folder_id" in row.keys() else None,
             resource_count=int(row["res_cnt"] or 0),
             created_at=_parse_dt(row["created_at"]),
             updated_at=_parse_dt(row["updated_at"]),
         )
+
+    def rename_workspace(self, workspace_id: str, owner_id: str, name: str) -> WorkspaceRecord | None:
+        cleaned = name.strip()
+        if not cleaned:
+            raise WorkspaceError("INVALID_NAME", "会话名称不能为空", 422)
+        now = _now_iso()
+        with self._connection(write=True) as db:
+            cur = db.execute(
+                "UPDATE workspaces SET name = ?, updated_at = ? WHERE id = ? AND owner_id = ?",
+                (cleaned[:80], now, workspace_id, owner_id),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_workspace(workspace_id)
+
+    def set_workspace_folder(
+        self, workspace_id: str, owner_id: str, folder_id: str | None
+    ) -> WorkspaceRecord | None:
+        clean_folder = (folder_id or "").strip() or None
+        now = _now_iso()
+        with self._connection(write=True) as db:
+            if clean_folder:
+                exists = db.execute(
+                    "SELECT 1 FROM workspace_folders WHERE id = ? AND owner_id = ?",
+                    (clean_folder, owner_id),
+                ).fetchone()
+                if exists is None:
+                    raise WorkspaceError("FOLDER_NOT_FOUND", "会话文件夹不存在或无权访问", 404)
+            cur = db.execute(
+                "UPDATE workspaces SET folder_id = ?, updated_at = ? WHERE id = ? AND owner_id = ?",
+                (clean_folder, now, workspace_id, owner_id),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_workspace(workspace_id)
 
     def delete_workspace(self, workspace_id: str, owner_id: str) -> bool:
         with self._connection(write=True) as db:
             cur = db.execute(
                 "DELETE FROM workspaces WHERE id = ? AND owner_id = ?",
                 (workspace_id, owner_id),
+            )
+            return cur.rowcount > 0
+
+    def list_folders(self, owner_id: str) -> list[WorkspaceFolderRecord]:
+        with self._connection() as db:
+            rows = db.execute(
+                "SELECT * FROM workspace_folders WHERE owner_id = ? ORDER BY updated_at DESC",
+                (owner_id,),
+            ).fetchall()
+        return [
+            WorkspaceFolderRecord(
+                id=row["id"],
+                owner_id=row["owner_id"],
+                name=row["name"],
+                created_at=_parse_dt(row["created_at"]),
+                updated_at=_parse_dt(row["updated_at"]),
+            )
+            for row in rows
+        ]
+
+    def create_folder(
+        self, owner_id: str, name: str, workspace_ids: list[str] | None = None
+    ) -> WorkspaceFolderRecord:
+        cleaned = name.strip()
+        if not cleaned:
+            raise WorkspaceError("INVALID_NAME", "文件夹名称不能为空", 422)
+        folder_id = f"fld_{uuid.uuid4().hex[:10]}"
+        now = _now_iso()
+        with self._connection(write=True) as db:
+            db.execute(
+                "INSERT INTO workspace_folders (id, owner_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (folder_id, owner_id, cleaned[:60], now, now),
+            )
+            for ws_id in dict.fromkeys(workspace_ids or []):
+                db.execute(
+                    "UPDATE workspaces SET folder_id = ?, updated_at = ? WHERE id = ? AND owner_id = ?",
+                    (folder_id, now, ws_id, owner_id),
+                )
+        return WorkspaceFolderRecord(
+            id=folder_id,
+            owner_id=owner_id,
+            name=cleaned[:60],
+            created_at=_parse_dt(now),
+            updated_at=_parse_dt(now),
+        )
+
+    def rename_folder(self, folder_id: str, owner_id: str, name: str) -> WorkspaceFolderRecord | None:
+        cleaned = name.strip()
+        if not cleaned:
+            raise WorkspaceError("INVALID_NAME", "文件夹名称不能为空", 422)
+        now = _now_iso()
+        with self._connection(write=True) as db:
+            cur = db.execute(
+                "UPDATE workspace_folders SET name = ?, updated_at = ? WHERE id = ? AND owner_id = ?",
+                (cleaned[:60], now, folder_id, owner_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = db.execute("SELECT * FROM workspace_folders WHERE id = ?", (folder_id,)).fetchone()
+        return (
+            WorkspaceFolderRecord(
+                id=row["id"],
+                owner_id=row["owner_id"],
+                name=row["name"],
+                created_at=_parse_dt(row["created_at"]),
+                updated_at=_parse_dt(row["updated_at"]),
+            )
+            if row
+            else None
+        )
+
+    def delete_folder(self, folder_id: str, owner_id: str) -> bool:
+        """解散会话文件夹：仅解除文件夹归属，绝不删除文件夹内的任何历史对话。"""
+        with self._connection(write=True) as db:
+            db.execute(
+                "UPDATE workspaces SET folder_id = NULL WHERE folder_id = ? AND owner_id = ?",
+                (folder_id, owner_id),
+            )
+            cur = db.execute(
+                "DELETE FROM workspace_folders WHERE id = ? AND owner_id = ?",
+                (folder_id, owner_id),
             )
             return cur.rowcount > 0
 
@@ -525,6 +671,87 @@ class SQLiteWorkspaceStore:
             created_at=_parse_dt(now),
         )
 
+    def reset_run_for_regeneration(
+        self,
+        workspace_id: str,
+        owner_id: str,
+        run_id: str,
+        question: str,
+        *,
+        request_id: str | None = None,
+    ) -> tuple[AgentRunRecord, list[AgentArtifactRecord]]:
+        """原地重置既有运行记录以重新生成：保留原记录 ID 与顺序，删除旧事件、旧交付记录与旧产物索引。"""
+        with self._connection(write=True) as db:
+            if request_id:
+                existing = db.execute(
+                    "SELECT run_id FROM agent_run_requests WHERE workspace_id=? AND request_id=?",
+                    (workspace_id, request_id),
+                ).fetchone()
+                if existing:
+                    row = db.execute(
+                        "SELECT * FROM agent_runs WHERE id=? AND owner_id=?",
+                        (existing[0], owner_id),
+                    ).fetchone()
+                    if row is None:
+                        raise WorkspaceError("RUN_NOT_FOUND", "执行记录不存在", 404)
+                    return self._row_to_run(row, events=[], artifacts=[]).model_copy(update={"deduplicated": True}), []
+
+            target = db.execute(
+                "SELECT * FROM agent_runs WHERE id = ? AND workspace_id = ? AND owner_id = ?",
+                (run_id, workspace_id, owner_id),
+            ).fetchone()
+            if target is None:
+                raise WorkspaceError("RUN_NOT_FOUND", "运行记录不存在或无权操作", 404)
+            if target["status"] in ("queued", "running"):
+                raise WorkspaceError("RUN_IN_PROGRESS", "当前运行尚未结束，无法重新生成", 409)
+
+            old_art_rows = db.execute(
+                "SELECT * FROM agent_artifacts WHERE workspace_id = ? AND run_id = ?",
+                (workspace_id, run_id),
+            ).fetchall()
+            old_artifacts = [self._row_to_artifact(r) for r in old_art_rows]
+
+            db.execute("DELETE FROM agent_artifacts WHERE workspace_id = ? AND run_id = ?", (workspace_id, run_id))
+            db.execute("DELETE FROM agent_events WHERE run_id = ?", (run_id,))
+            db.execute("DELETE FROM agent_deliveries WHERE run_id = ?", (run_id,))
+            db.execute("DELETE FROM agent_run_requests WHERE workspace_id = ? AND run_id = ?", (workspace_id, run_id))
+
+            cp_tables = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('checkpoints', 'writes')"
+                ).fetchall()
+            }
+            if "checkpoints" in cp_tables:
+                db.execute("DELETE FROM checkpoints WHERE thread_id = ?", (run_id,))
+            if "writes" in cp_tables:
+                db.execute("DELETE FROM writes WHERE thread_id = ?", (run_id,))
+
+            db.execute(
+                """UPDATE agent_runs
+                   SET question = ?, status = 'running', answer = '',
+                       activated_skills_json = '[]', steps_used = 0, soft_budget_triggered = 0,
+                       model_used = '', token_usage_json = '{}', evidences_json = '[]',
+                       error_code = NULL, error_message = NULL, cancel_requested = 0, finished_at = NULL
+                   WHERE id = ? AND workspace_id = ? AND owner_id = ?""",
+                (question, run_id, workspace_id, owner_id),
+            )
+            if request_id:
+                db.execute("INSERT INTO agent_run_requests VALUES (?,?,?)", (workspace_id, request_id, run_id))
+            updated = db.execute("SELECT * FROM agent_runs WHERE id = ?", (run_id,)).fetchone()
+        return (
+            AgentRunRecord(
+                id=updated["id"],
+                workspace_id=updated["workspace_id"],
+                owner_id=updated["owner_id"],
+                conversation_id=updated["conversation_id"] or "default",
+                question=updated["question"],
+                status="running",
+                created_at=_parse_dt(updated["created_at"]),
+            ),
+            old_artifacts,
+        )
+
     def add_event(self, run_id: str, sequence: int, event_type: str, payload: dict[str, Any]) -> AgentEventRecord:
         ev_id = f"ev_{uuid.uuid4().hex[:10]}"
         now = _now_iso()
@@ -560,6 +787,16 @@ class SQLiteWorkspaceStore:
     ) -> None:
         now = _now_iso()
         with self._connection(write=True) as db:
+            existing = db.execute(
+                "SELECT cancel_requested, status, answer FROM agent_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            if existing and existing["cancel_requested"]:
+                status = "cancelled"
+                if not answer or status == "cancelled":
+                    answer = existing["answer"] or "已按用户请求停止，可点击「继续执行」恢复任务。"
+                error_code = None
+                error_message = None
             db.execute(
                 """UPDATE agent_runs
                    SET status = ?, answer = ?, activated_skills_json = ?, steps_used = ?,
@@ -583,10 +820,20 @@ class SQLiteWorkspaceStore:
             )
 
     def request_cancel(self, workspace_id: str, run_id: str) -> bool:
+        now = _now_iso()
         with self._connection(write=True) as db:
             cur = db.execute(
-                "UPDATE agent_runs SET cancel_requested = 1 WHERE workspace_id = ? AND id = ?",
-                (workspace_id, run_id),
+                """UPDATE agent_runs
+                   SET cancel_requested = 1,
+                       status = CASE WHEN status IN ('queued', 'running') THEN 'cancelled' ELSE status END,
+                       answer = CASE
+                           WHEN status IN ('queued', 'running') AND (answer IS NULL OR answer = '')
+                           THEN '已按用户请求停止，可点击「继续执行」恢复任务。'
+                           ELSE answer
+                       END,
+                       finished_at = CASE WHEN status IN ('queued', 'running') THEN ? ELSE finished_at END
+                   WHERE workspace_id = ? AND id = ?""",
+                (now, workspace_id, run_id),
             )
             return cur.rowcount > 0
 
@@ -600,15 +847,29 @@ class SQLiteWorkspaceStore:
         with self._connection(write=True) as db:
             db.execute(
                 """INSERT INTO agent_artifacts
-                   (id, workspace_id, run_id, owner_id, filename, relative_path, mime, size_bytes, sha256, kind, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (id, workspace_id, run_id, owner_id, filename, relative_path, mime, size_bytes, sha256, kind, pinned, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     record.id, record.workspace_id, record.run_id, record.owner_id,
                     record.filename, record.relative_path, record.mime, record.size_bytes,
-                    record.sha256, record.kind, now,
+                    record.sha256, record.kind, 1 if record.pinned else 0, now,
                 ),
             )
         return record
+
+    def set_artifact_pinned(self, workspace_id: str, artifact_id: str, pinned: bool) -> AgentArtifactRecord | None:
+        with self._connection(write=True) as db:
+            cur = db.execute(
+                "UPDATE agent_artifacts SET pinned = ? WHERE workspace_id = ? AND id = ?",
+                (1 if pinned else 0, workspace_id, artifact_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = db.execute(
+                "SELECT * FROM agent_artifacts WHERE workspace_id = ? AND id = ?",
+                (workspace_id, artifact_id),
+            ).fetchone()
+        return self._row_to_artifact(row) if row else None
 
     def list_artifacts(self, workspace_id: str, run_id: str | None = None) -> list[AgentArtifactRecord]:
         with self._connection() as db:
@@ -633,6 +894,7 @@ class SQLiteWorkspaceStore:
         return self._row_to_artifact(row) if row else None
 
     def _row_to_artifact(self, row: sqlite3.Row) -> AgentArtifactRecord:
+        keys = row.keys()
         return AgentArtifactRecord(
             id=row["id"],
             workspace_id=row["workspace_id"],
@@ -644,6 +906,7 @@ class SQLiteWorkspaceStore:
             size_bytes=int(row["size_bytes"]),
             sha256=row["sha256"],
             kind=row["kind"],
+            pinned=bool(row["pinned"]) if "pinned" in keys else False,
             created_at=_parse_dt(row["created_at"]),
         )
 
@@ -796,8 +1059,10 @@ class WorkspaceService:
             return existing[0]
         return self.create_workspace(owner_id, "默认云端工作空间", "集中存放文档、任务快照与沙箱分析产物")
 
-    def create_workspace(self, owner_id: str, name: str, description: str = "") -> WorkspaceRecord:
-        ws = self.store.create_workspace(owner_id, name, description)
+    def create_workspace(
+        self, owner_id: str, name: str, description: str = "", *, folder_id: str | None = None
+    ) -> WorkspaceRecord:
+        ws = self.store.create_workspace(owner_id, name, description, folder_id=folder_id)
         ws_dir = self.workspace_dir(ws.id)
         (ws_dir / "objects").mkdir(parents=True, exist_ok=True)
         (ws_dir / "resources").mkdir(parents=True, exist_ok=True)
@@ -1308,6 +1573,43 @@ class WorkspaceService:
         if _sha256_bytes(path.read_bytes()) != art.sha256:
             raise WorkspaceError("ARTIFACT_CHANGED", "产物内容与已发布版本不一致", 409)
         return art, path
+
+    def reset_run_for_regeneration(
+        self,
+        workspace_id: str,
+        owner_id: str,
+        run_id: str,
+        question: str,
+        *,
+        request_id: str | None = None,
+    ) -> AgentRunRecord:
+        """原地重置运行记录，并从磁盘彻底清理该轮旧产物与工作目录。"""
+        self.require_workspace(workspace_id, owner_id)
+        run, old_artifacts = self.store.reset_run_for_regeneration(
+            workspace_id,
+            owner_id,
+            run_id,
+            question,
+            request_id=request_id,
+        )
+        if run.deduplicated:
+            return run
+        ws_dir = self.workspace_dir(workspace_id)
+        for art in old_artifacts:
+            try:
+                art_path = (ws_dir / art.relative_path).resolve()
+                if art_path.is_relative_to(ws_dir) and art_path.is_file():
+                    art_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for subdir in (ws_dir / "exports" / run.id, ws_dir / "runs" / run.id):
+            try:
+                resolved = subdir.resolve()
+                if resolved.is_relative_to(ws_dir) and resolved.exists():
+                    shutil.rmtree(resolved, ignore_errors=True)
+            except OSError:
+                pass
+        return run
 
     # ---------- L2 专题 Wiki（wiki/*.md，纯文件、人机共编、零图数据库） ----------
 

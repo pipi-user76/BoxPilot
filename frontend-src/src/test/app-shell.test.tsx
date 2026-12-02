@@ -18,7 +18,12 @@ function mockAuthFetch(user: { id: string; username: string; is_admin: boolean }
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     }
-    if (url.startsWith('/workspaces')) return new Response(JSON.stringify([{ id: 'ws_recent', name: '最近的数据分析' }]), { status: 200 });
+    if (url.startsWith('/workspaces')) {
+      return new Response(JSON.stringify([{ id: 'ws_recent', name: '最近的数据分析' }]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
     if (url.startsWith('/notifications')) {
       return new Response(JSON.stringify({ items: [], unread: 0 }), {
         status: 200,

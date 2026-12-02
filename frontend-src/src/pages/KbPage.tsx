@@ -46,6 +46,8 @@ export const KbPage: React.FC = () => {
   const navigate = useNavigate();
 
   const [bases, setBases] = useState<KnowledgeBaseRecord[]>([]);
+  const [defaultKbIds, setDefaultKbIds] = useState<string[]>([]);
+  const [defaultBusy, setDefaultBusy] = useState(false);
   const [currentKbId, setCurrentKbId] = useState<string>('');
   const [documents, setDocuments] = useState<KbDocumentSummary[]>([]);
   const [conversations, setConversations] = useState<NormalizedConversation[]>([]);
@@ -248,6 +250,12 @@ export const KbPage: React.FC = () => {
 
   useEffect(() => {
     void loadBases();
+    void kbApi
+      .getDefaults()
+      .then((res) => {
+        if (Array.isArray(res?.kb_ids)) setDefaultKbIds(res.kb_ids);
+      })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -662,6 +670,29 @@ export const KbPage: React.FC = () => {
     }
   };
 
+  const isCurrentDefault = Boolean(currentKbId && defaultKbIds.includes(currentKbId));
+
+  const handleToggleDefaultKb = async () => {
+    if (!currentKbId || defaultBusy) return;
+    setDefaultBusy(true);
+    try {
+      const next = isCurrentDefault
+        ? defaultKbIds.filter((id) => id !== currentKbId)
+        : [...defaultKbIds, currentKbId];
+      const res = await kbApi.setDefaults(next);
+      setDefaultKbIds(Array.isArray(res?.kb_ids) ? res.kb_ids : next);
+      setHint(
+        isCurrentDefault
+          ? '已取消该知识库的新建会话默认引用。'
+          : '已设为新建会话默认引用知识库。',
+      );
+    } catch (err) {
+      setHint(`默认引用设置失败：${errorMessage(err)}`);
+    } finally {
+      setDefaultBusy(false);
+    }
+  };
+
   const handleDeleteKb = async () => {
     if (!currentKb) return;
     setModalBusy(true);
@@ -769,6 +800,23 @@ export const KbPage: React.FC = () => {
           <button
             type="button"
             className="bp-btn small"
+            disabled={!currentKb || defaultBusy}
+            aria-pressed={isCurrentDefault}
+            onClick={() => void handleToggleDefaultKb()}
+          >
+            {isCurrentDefault ? '★ 默认引用中' : '设为默认引用'}
+          </button>
+          <button
+            type="button"
+            className="bp-btn small"
+            disabled={!currentKb}
+            onClick={() => navigate(`/work?knowledge=${encodeURIComponent(currentKbId)}`)}
+          >
+            去工作台分析 →
+          </button>
+          <button
+            type="button"
+            className="bp-btn small"
             disabled={refreshing}
             onClick={() => void loadBases()}
           >
@@ -813,7 +861,14 @@ export const KbPage: React.FC = () => {
         </div>
       </header>
 
-      {currentKbId && <KnowledgeTopics key={currentKbId} kbId={currentKbId} documentIds={Array.from(savedSelection)} />}
+      {currentKbId && (
+        <KnowledgeTopics
+          key={currentKbId}
+          kbId={currentKbId}
+          documentIds={Array.from(savedSelection)}
+          allDocumentIds={documents.map((d) => d.id)}
+        />
+      )}
       <div className="bp-kb-body">
         <SplitPane
           id="kb-sessions"

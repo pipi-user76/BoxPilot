@@ -90,6 +90,212 @@ def _compact_repo_map_prompt(repo_map: dict[str, Any]) -> str:
     return json.dumps(compact, ensure_ascii=False, indent=2)[:5500]
 
 
+def _mm_label(text: str, limit: int = 36) -> str:
+    """清理 Mermaid 节点文本，避免括号/引号/尖括号破坏渲染。"""
+    cleaned = (
+        str(text or "")
+        .replace('"', "")
+        .replace("'", "")
+        .replace("(", " ")
+        .replace(")", " ")
+        .replace("[", " ")
+        .replace("]", " ")
+        .replace("{", " ")
+        .replace("}", " ")
+        .replace("<", "")
+        .replace(">", "")
+        .replace("`", "")
+        .strip()
+    )
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:limit] or "item"
+
+
+_DIR_ROLE_MAP: dict[str, str] = {
+    "backend": "后端服务与接口",
+    "server": "后端服务",
+    "api": "接口服务",
+    "app": "应用主代码",
+    "src": "核心源码",
+    "frontend": "前端构建与静态资源",
+    "frontend-src": "前端源码（SPA）",
+    "web": "Web 前端",
+    "client": "客户端",
+    "ui": "界面层",
+    "tests": "自动化测试套件",
+    "test": "自动化测试",
+    "docs": "设计与架构文档",
+    "scripts": "运维与工具脚本",
+    "deploy": "部署与环境配置",
+    "skills": "平台 Skill 规范",
+    "config": "配置目录",
+    "pkg": "公共基础包",
+    "internal": "内部领域模块",
+    "cmd": "命令行入口",
+}
+
+_NOISE_FILES = {"__init__.py", "conftest.py", "setup.py"}
+
+
+def _is_noise_path(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1].lower()
+    low = path.lower()
+    return (
+        name in _NOISE_FILES
+        or name.endswith((".d.ts", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", "_test.py"))
+        or name.startswith("test_")
+        or "/test/" in low
+        or low.startswith("tests/")
+    )
+
+
+def _dir_role(dirname: str) -> str:
+    return _DIR_ROLE_MAP.get(dirname.lower(), "业务/功能目录")
+
+
+def _file_info_map(repo_map: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for item in repo_map.get("files") or []:
+        if isinstance(item, dict) and item.get("path"):
+            out[str(item["path"])] = item
+    return out
+
+
+def _infer_file_role(path: str, summary: str = "") -> str:
+    if summary and summary.strip():
+        return summary.strip()[:64]
+    name = path.rsplit("/", 1)[-1].lower()
+    stem = name.rsplit(".", 1)[0]
+    hints = (
+        ("main", "应用启动与装配入口"),
+        ("app", "前端根应用与路由容器"),
+        ("auth", "用户认证与权限校验"),
+        ("kb", "知识库管理与检索"),
+        ("workspace", "云端工作空间与会话管理"),
+        ("agent", "Agent 编排与工具执行"),
+        ("graph", "状态图工作流编排"),
+        ("schedule", "定时任务调度"),
+        ("notification", "站内通知服务"),
+        ("task", "任务生命周期管理"),
+        ("csv", "CSV 数据分析与图表生成"),
+        ("repo", "代码仓库体检与架构导读"),
+        ("inspect", "网页检查与验收引擎"),
+        ("store", "数据持久化存储层"),
+        ("sqlite", "SQLite 数据库读写层"),
+        ("model", "数据模型与接口契约"),
+        ("config", "运行配置与环境变量管理"),
+        ("llm", "大模型网关调用封装"),
+        ("rag", "文本切分与混合检索"),
+        ("sandbox", "沙箱环境适配客户端"),
+        ("route", "HTTP 接口路由层"),
+        ("api", "前端接口请求封装"),
+        ("page", "页面视图组件"),
+    )
+    for key, label in hints:
+        if key in stem or key in path.lower():
+            return label
+    return "模块实现文件"
+
+
+def _short_module_node(path: str, summary: str = "") -> str:
+    base = path.rsplit("/", 1)[-1]
+    role = _infer_file_role(path, summary)
+    short_role = role.split("，")[0].split("。")[0].split("（")[0][:12]
+    return _mm_label(f"{short_role} · {base}", 28)
+
+
+def _clean_dep_name(dep: str) -> str:
+    return dep.split(">=")[0].split("==")[0].split("<")[0].split("[")[0].strip()
+
+
+def _build_repo_mindmap(project_name: str, repo_map: dict[str, Any]) -> str:
+    """基于 repo-map 确定性生成精简业务级 Mermaid 思维导图（避免长路径堆砌）。"""
+    root_name = _mm_label(project_name or "代码仓库", 24)
+    fmap = _file_info_map(repo_map)
+    lines = ["```mermaid", "mindmap", f"  root(({root_name}))"]
+
+    langs = list((repo_map.get("languages") or {}).items())[:4]
+    if langs:
+        lines.append("    技术栈与规模")
+        lines.append(f"      共 {repo_map.get('total_files', 0)} 个文件")
+        for lang, cnt in langs[:3]:
+            lines.append(f"      {_mm_label(f'{lang} {cnt} 文件', 24)}")
+
+    top_dirs = list((repo_map.get("top_directories") or {}).items())[:5]
+    if top_dirs:
+        lines.append("    目录分层")
+        for d, cnt in top_dirs:
+            lines.append(f"      {_mm_label(f'{_dir_role(d)} {d} {cnt}', 26)}")
+
+    entries = [p for p in (repo_map.get("entrypoints") or []) if not _is_noise_path(p)][:3]
+    routes = [p for p in (repo_map.get("route_files") or []) if not _is_noise_path(p)][:3]
+    cores = [p for p in (repo_map.get("core_files") or []) if not _is_noise_path(p) and p not in entries and p not in routes][:4]
+    if entries or routes or cores:
+        lines.append("    核心模块")
+        for p in entries[:2]:
+            lines.append(f"      {_short_module_node(p, (fmap.get(p) or {}).get('summary', ''))}")
+        for p in routes[:2]:
+            lines.append(f"      {_short_module_node(p, (fmap.get(p) or {}).get('summary', ''))}")
+        for p in cores[:3]:
+            lines.append(f"      {_short_module_node(p, (fmap.get(p) or {}).get('summary', ''))}")
+
+    deps = [_clean_dep_name(d) for d in (repo_map.get("dependencies") or [])[:5] if _clean_dep_name(d)]
+    if deps:
+        lines.append("    核心依赖")
+        for dep_name in deps:
+            lines.append(f"      {_mm_label(dep_name, 22)}")
+
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def _build_repo_flowchart(project_name: str, repo_map: dict[str, Any]) -> str:
+    """基于 repo-map 确定性生成带 subgraph 分层的系统架构图（flowchart TD）。"""
+    fmap = _file_info_map(repo_map)
+    entries = [p for p in (repo_map.get("entrypoints") or []) if not _is_noise_path(p)][:3]
+    routes = [p for p in (repo_map.get("route_files") or []) if not _is_noise_path(p)][:6]
+    cores = [p for p in (repo_map.get("core_files") or []) if not _is_noise_path(p) and p not in entries and p not in routes][:6]
+    deps = [_clean_dep_name(d) for d in (repo_map.get("dependencies") or [])[:5] if _clean_dep_name(d)]
+
+    lines = ["```mermaid", "flowchart TD"]
+    lines.append(f'  subgraph L0["{_mm_label(project_name or "代码仓库", 24)} · 入口与交互层"]')
+    if entries:
+        for idx, p in enumerate(entries[:2], 1):
+            label = _short_module_node(p, (fmap.get(p) or {}).get("summary", ""))
+            lines.append(f'    E{idx}["{label}"]')
+    else:
+        lines.append(f'    E1["{_mm_label(project_name or "应用入口", 24)}"]')
+    lines.append("  end")
+
+    prev_layer = "L0"
+    if routes:
+        lines.append('  subgraph L1["接口路由与页面层"]')
+        sample_routes = ", ".join(p.rsplit("/", 1)[-1] for p in routes[:3])
+        lines.append(f'    R1["接口与页面路由 共 {len(routes)} 个核心文件"]')
+        lines.append(f'    R2["代表文件: {_mm_label(sample_routes, 34)}"]')
+        lines.append("  end")
+        lines.append(f"  {prev_layer} --> L1")
+        prev_layer = "L1"
+
+    if cores:
+        lines.append('  subgraph L2["核心服务与数据编排层"]')
+        for idx, p in enumerate(cores[:3], 1):
+            label = _short_module_node(p, (fmap.get(p) or {}).get("summary", ""))
+            lines.append(f'    C{idx}["{label}"]')
+        lines.append("  end")
+        lines.append(f"  {prev_layer} --> L2")
+        prev_layer = "L2"
+
+    if deps:
+        lines.append('  subgraph L3["基础设施与关键依赖"]')
+        lines.append(f'    D1["{_mm_label(" · ".join(deps), 42)}"]')
+        lines.append("  end")
+        lines.append(f"  {prev_layer} --> L3")
+
+    lines.append("```")
+    return "\n".join(lines)
+
+
 def _deterministic_fallback_wiki(
     repo_url: str,
     project_name: str,
@@ -98,39 +304,91 @@ def _deterministic_fallback_wiki(
     repo_map: dict[str, Any],
     reason: str,
 ) -> str:
-    langs = "、".join(f"{k}({v})" for k, v in list((repo_map.get("languages") or {}).items())[:6]) or "未识别"
-    entries = "\n".join(f"- `{p}`" for p in (repo_map.get("entrypoints") or [])[:8]) or "- 未自动识别明确入口文件"
-    routes = "\n".join(f"- `{p}`" for p in (repo_map.get("route_files") or [])[:10]) or "- 未检测到独立路由文件"
-    cores = "\n".join(f"- `{p}`" for p in (repo_map.get("core_files") or [])[:12]) or "- 详见目录树"
-    deps = "、".join((repo_map.get("dependencies") or [])[:15]) or "未读取到"
-    tree = "\n".join((repo_map.get("directory_tree") or [])[:40]) or "（目录为空）"
+    fmap = _file_info_map(repo_map)
+    langs = "、".join(f"{k} ({v})" for k, v in list((repo_map.get("languages") or {}).items())[:5]) or "未识别"
+    deps_clean = [_clean_dep_name(d) for d in (repo_map.get("dependencies") or [])[:12] if _clean_dep_name(d)]
+    deps_text = "、".join(f"`{d}`" for d in deps_clean) or "未识别"
+
+    readme_summary = ""
+    for rd in repo_map.get("readmes") or []:
+        if isinstance(rd, dict) and rd.get("summary"):
+            readme_summary = str(rd["summary"]).strip()
+            break
+
+    # 目录分层表（聚合至顶层目录，避免 40+ 行裸文件名堆砌）
+    top_dir_rows = [
+        f"| `{d}/` | {_dir_role(d)} | {cnt} |"
+        for d, cnt in list((repo_map.get("top_directories") or {}).items())[:10]
+    ]
+    dir_table = (
+        "\n".join(["| 顶层目录 | 角色定位 | 文件数 |", "| --- | --- | ---: |", *top_dir_rows])
+        if top_dir_rows
+        else "（单层平铺目录结构）"
+    )
+
+    # 核心模块职责表（过滤 __init__.py 等噪音，附真实中文职责说明与行数）
+    seen_paths: set[str] = set()
+    module_rows: list[str] = []
+
+    def _add_rows(layer_name: str, paths: list[str], limit: int) -> None:
+        added = 0
+        for p in paths:
+            if p in seen_paths or _is_noise_path(p):
+                continue
+            seen_paths.add(p)
+            info = fmap.get(p) or {}
+            role = _infer_file_role(p, str(info.get("summary") or ""))
+            lines_cnt = int(info.get("lines") or 0)
+            lines_label = f"{lines_cnt} 行" if lines_cnt > 0 else "-"
+            module_rows.append(f"| {layer_name} | `{p}` | {role} | {lines_label} |")
+            added += 1
+            if added >= limit:
+                break
+
+    _add_rows("启动入口", list(repo_map.get("entrypoints") or []), 3)
+    _add_rows("接口与页面", list(repo_map.get("route_files") or []), 5)
+    _add_rows("核心服务", list(repo_map.get("core_files") or []), 6)
+
+    module_table = (
+        "\n".join(["| 所属层次 | 关键文件 | 职责说明 | 体量 |", "| --- | --- | --- | ---: |", *module_rows])
+        if module_rows
+        else "（未检测到显著分层源码文件）"
+    )
+
+    mindmap_block = _build_repo_mindmap(project_name, repo_map)
+    flowchart_block = _build_repo_flowchart(project_name, repo_map)
+    intro_line = f"{readme_summary}\n" if readme_summary else ""
     return "\n".join(
         [
-            f"# {project_name or '代码仓库'} 架构导读（静态骨架版）",
+            f"# {project_name or '代码仓库'} 架构导读",
             "",
-            f"> 说明：{reason}。以下内容基于确定性静态扫描（`repo-map.json`）生成，未臆测源码细节。",
+            f"> 说明：{reason}。以下内容由源码职责注释与结构扫描自动聚合生成，所有路径均来自仓库真实文件。",
             "",
-            "## 一、项目定位与骨架总览",
-            f"- 仓库地址：{repo_url}",
-            f"- 文件总数：{repo_map.get('total_files', 0)} 个",
-            f"- 主要语言：{langs}",
-            f"- 依赖清单（{repo_map.get('dependency_source') or '未识别'}）：{deps}",
+            "## 一、项目定位与全景思维导图",
             "",
-            "```text",
-            tree,
-            "```",
+            *( [intro_line] if intro_line else [] ),
+            "| 维度 | 概览 |",
+            "| --- | --- |",
+            f"| 仓库地址 | {repo_url} |",
+            f"| 代码规模 | 共 {repo_map.get('total_files', 0)} 个文件（{langs}） |",
+            f"| 核心依赖（{repo_map.get('dependency_source') or '自动探测'}） | {deps_text} |",
+            f"| 本次体检结论 | `{test_status}` — {test_message} |",
             "",
-            "## 二、识别到的启动入口与路由",
-            "### 入口文件",
-            entries,
+            mindmap_block,
             "",
-            "### 路由 / 接口 / 页面文件",
-            routes,
+            "## 二、系统分层架构图",
             "",
-            "## 三、核心模块候选文件",
-            cores,
+            flowchart_block,
             "",
-            "## 四、本次体检联动（确定性结论）",
+            "## 三、目录分层概览",
+            "",
+            dir_table,
+            "",
+            "## 四、关键入口与核心模块职责",
+            "",
+            module_table,
+            "",
+            "## 五、本次体检联动（确定性结论）",
             f"- 体检状态：`{test_status}` — {test_message}",
             "",
         ]
@@ -176,9 +434,11 @@ def run_repo_wiki_graph(
     assert llm_fast is not None
 
     def _call_tools_llm(client: LLMClient, msgs: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> ChatResult:
+        max_out = max(4096, int(getattr(settings, "AGENT_MAX_OUTPUT_TOKENS", 8192)))
+        req_timeout = max(120, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 240)))
         if hasattr(client, "chat_with_tools"):
-            return client.chat_with_tools(msgs, tools=tools, max_tokens=2000, timeout=90)
-        return client.chat(msgs, max_tokens=2000, timeout=90)
+            return client.chat_with_tools(msgs, tools=tools, max_tokens=max_out, timeout=req_timeout)
+        return client.chat(msgs, max_tokens=max_out, timeout=req_timeout)
 
     def init_trace_node(state: RepoWikiState) -> RepoWikiState:
         map_text = _compact_repo_map_prompt(state["repo_map"])
@@ -296,18 +556,18 @@ def run_repo_wiki_graph(
             )
 
         prompt = (
-            "请基于以下「确定性静态骨架 repo-map.json」和「有界 ReAct 真实源码追踪笔记」，"
-            "撰写一份通俗易懂、结构清晰的中文项目架构导读（DeepWiki 风格，Markdown 格式）。\n"
+            "请基于以下「确定性静态骨架」和「有界 ReAct 真实源码追踪笔记」，"
+            "撰写一份通俗易懂、高信息密度且可视化的中文项目架构导读（DeepWiki 风格，Markdown 格式）。\n"
             "必须严格包含以下 5 个章节：\n"
-            "## 一、项目一图看懂与核心定位（含 1 张简洁 ```mermaid flowchart TD``` 架构图）\n"
-            "## 二、整体如何启动与运行（从入口到核心流程）\n"
-            "## 三、核心模块职责、通信与数据流转（表格化说明）\n"
-            "## 四、二次开发与新增功能修改指南（明确列出应修改哪些真实文件）\n"
+            "## 一、项目全景思维导图与核心定位（用 2-3 句话讲清项目定位；附 1 张精简的 ```mermaid mindmap``` 思维导图——仅 3-4 个一级分支、总数不超过 18 个简短中文节点，禁止把长文件路径堆进思维导图；再附 1 张使用 `subgraph` 分层的 ```mermaid flowchart TD``` 模块架构图）\n"
+            "## 二、整体如何启动与运行（从入口到核心请求/任务主链路）\n"
+            "## 三、核心模块职责、通信与数据流转（按业务领域用 Markdown 表格聚合说明，严禁机械堆砌文件名清单或罗列 `__init__.py`、大段原始目录树）\n"
+            "## 四、二次开发与新增功能修改指南（按常见扩展场景明确列出应修改的 2-4 个真实文件）\n"
             "## 五、本次体检联动与风险提示（严格引用原始体检结论，绝不篡改）\n\n"
-            "强约束：所有代码文件路径与行号必须用反引号包裹（例如 `backend/main.py:L1-L40`），且必须真实存在于 repo-map.json 中；未核实细节请明示“待核查”。"
+            "强约束：所有代码文件路径与行号必须用反引号包裹（例如 `backend/main.py:L1-L40`），且必须真实存在于静态骨架中；未核实细节请明示“待核查”。不要把 repo-map.json 放进反引号。\n"
             f"{retry_note}\n\n"
             f"### 确定性体检结论\n- 仓库：{state['repo_url']}\n- 状态：{state['test_status']}（{state['test_message']}）\n\n"
-            f"### repo-map.json\n{map_text}\n\n"
+            f"### 静态骨架\n{map_text}\n\n"
             f"### 真实源码追踪笔记\n{notes_text}"
         )
         try:
@@ -323,17 +583,23 @@ def run_repo_wiki_graph(
             md = (res.text or "").strip()
             if not md:
                 raise LLMError("EMPTY_WIKI", "模型返回空导读")
+            # 确保 Wiki 始终包含可渲染的全景思维导图（若模型漏写则自动注入确定性 mindmap）
+            if "mindmap" not in md and (state.get("repo_map") or {}).get("total_files", 0) > 0:
+                mm = _build_repo_mindmap(state.get("project_name") or "", state["repo_map"])
+                md = f"{md}\n\n## 附：项目全景思维导图\n\n{mm}\n"
             return {"wiki_markdown": md, "token_usage": usage, "wiki_status": "ready", "wiki_error": ""}
         except (LLMError, Exception) as exc:  # noqa: BLE001
+            err_code = getattr(exc, "code", None) or type(exc).__name__
+            err_msg = str(getattr(exc, "message", None) or exc).strip()[:220]
             fallback = _deterministic_fallback_wiki(
                 state["repo_url"],
                 state.get("project_name") or "",
                 state.get("test_status") or "",
                 state.get("test_message") or "",
                 state["repo_map"],
-                f"模型导读生成失败（{type(exc).__name__}），已降级为静态骨架导读",
+                f"模型导读生成失败（{err_code}：{err_msg}），已降级为静态骨架导读",
             )
-            return {"wiki_markdown": fallback, "wiki_status": "degraded", "wiki_error": str(exc)[:200]}
+            return {"wiki_markdown": fallback, "wiki_status": "degraded", "wiki_error": f"{err_code}: {err_msg}"[:240]}
 
     def citation_verify_node(state: RepoWikiState) -> RepoWikiState:
         md = state.get("wiki_markdown") or ""
