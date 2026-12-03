@@ -66,7 +66,7 @@ function renderSchedules(withAuth = false) {
   const routes = (
     <Routes>
       <Route path="/schedules.html" element={<SchedulesPage />} />
-      <Route path="/task_list.html" element={<div>Task Detail Redirect</div>} />
+      <Route path="/agent" element={<div>Workspace Detail Redirect</div>} />
     </Routes>
   );
   return render(
@@ -197,6 +197,7 @@ describe('SchedulesPage & cron helpers', () => {
       last_login_at: null,
     };
     let schedules: ScheduleRecord[] = [];
+    let triggeredRuns: TaskRecord[] = [];
     let createdPayload: Record<string, unknown> | null = null;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -269,13 +270,21 @@ describe('SchedulesPage & cron helpers', () => {
         });
       }
       if (url.startsWith('/schedules/sched-csv/runs')) {
-        return new Response(JSON.stringify([]), {
+        return new Response(JSON.stringify(triggeredRuns), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         });
       }
       if (url === '/schedules/sched-csv/run' && method === 'POST') {
-        return new Response(JSON.stringify(makeTask({ id: 'run-task-777' })), {
+        const runTask = makeTask({ id: 'run-task-777' });
+        triggeredRuns = [runTask];
+        return new Response(JSON.stringify(runTask), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/workspaces/from-task' && method === 'POST') {
+        return new Response(JSON.stringify({ workspace_id: 'ws-sched-777', created: true }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         });
@@ -316,7 +325,10 @@ describe('SchedulesPage & cron helpers', () => {
     });
 
     await user.click(within(row).getByRole('button', { name: '立即执行' }));
-    expect(await screen.findByText('Task Detail Redirect')).toBeInTheDocument();
+    expect(await screen.findByText(/已触发「每周销售分析」立即执行/)).toBeInTheDocument();
+    const historyList = await screen.findByTestId('schedule-history-list');
+    await user.click(within(historyList).getByRole('button'));
+    expect(await screen.findByText('Workspace Detail Redirect')).toBeInTheDocument();
   });
 
   it('sends WEB_COMPARE dimensions array, preserves v2 WEB_ACCEPTANCE checks on edit, and separates execution status from inspection verdict', async () => {

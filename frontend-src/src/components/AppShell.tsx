@@ -37,27 +37,6 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   {
-    to: '/task_list.html',
-    label: '任务历史',
-    matchPrefixes: ['/task_list.html', '/tasks', '/create_task.html', '/create', '/workspace.html'],
-    icon: (
-      <svg
-        viewBox="0 0 24 24"
-        width="18"
-        height="18"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <rect x="3" y="4" width="18" height="16" rx="2.5" />
-        <path d="M8 9h8M8 13h8M8 17h5" />
-      </svg>
-    ),
-  },
-  {
     to: '/work',
     label: '云端工作台',
     matchPrefixes: ['/work', '/agent'],
@@ -147,18 +126,10 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 function resolveTitle(pathname: string): string {
-  if (pathname.startsWith('/agent') || pathname === '/work' || pathname === '/') return '工作台';
   if (pathname.startsWith('/kb')) return '知识库';
   if (pathname.startsWith('/schedules')) return '定时任务';
   if (pathname.startsWith('/users')) return '账号管理';
-  if (
-    pathname.startsWith('/create_task') ||
-    pathname === '/create' ||
-    pathname.startsWith('/create/')
-  ) {
-    return '新建任务';
-  }
-  return '任务工作台';
+  return '工作台';
 }
 
 export const AppShell: React.FC = () => {
@@ -222,7 +193,7 @@ export const AppShell: React.FC = () => {
     }
   };
 
-  const visibleItems = NAV_ITEMS.filter((item) => item.to !== '/task_list.html' && (!item.adminOnly || user?.is_admin)).sort((a, b) => Number(b.to === '/work') - Number(a.to === '/work'));
+  const visibleItems = NAV_ITEMS.filter((item) => !item.adminOnly || user?.is_admin);
 
   const shellStyle = {
     '--rail-width': collapsed ? '0px' : `${Math.round(railWidth)}px`,

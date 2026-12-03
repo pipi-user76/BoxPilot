@@ -15,20 +15,37 @@ _LEADING_NOISE_RE = re.compile(
     r"^(?:深度研究|深研|网页整理|多网页对比|网页对比|网页验收|仓库检查|检查仓库|代码仓库体检|数据分析|请帮我|帮我|请问|请|麻烦|[-•*·\d.、\s]+)[:：\s-]*",
     re.I,
 )
+_MULTI_WEB_RE = re.compile(
+    r"^(整理|对比|验收)\s*(\d+)\s*个网页(?:[（(]([^）)]+)[）)])?",
+    re.I,
+)
+_COMPARE_PAIR_RE = re.compile(r"^对比\s+([^\s（(]+)\s+与\s+([^\s（(]+)")
 
 
-def _clean_title(raw: str, max_len: int = 22) -> str:
+def _clean_title(raw: str, max_len: int = 20) -> str:
     text = (raw or "").strip().splitlines()[0].strip()
     text = text.strip("「」『』《》\"'`*#-_ \t")
     text = re.sub(r"\s+", " ", text)
-    text = re.sub(r"[。！？!?；;，,：:]+$", "", text).strip()
+    text = re.sub(r"[。！？!?；;，,：:、]+$", "", text).strip()
     if len(text) > max_len:
-        text = text[:max_len].rstrip(" -_·，,、:：")
+        # 优先在后半段的自然停顿标点或空格处截断，避免把词切在半截（如“研究，怎”）
+        min_keep = max(8, max_len // 2)
+        window = text[: max_len + 1]
+        cut = -1
+        for sep in ("，", ",", "、", "；", ";", "：", ":", "（", "(", " "):
+            idx = window.rfind(sep)
+            if idx >= min_keep:
+                cut = max(cut, idx)
+        if cut >= min_keep:
+            text = text[:cut]
+        else:
+            text = text[:max_len]
+        text = re.sub(r"[。！？!?；;，,：:、\-_·（(\s]+$", "", text).strip()
     return text
 
 
 def derive_smart_title(prompt: str) -> str:
-    """零延迟确定性标题提炼：剔除冗长网址与泛化前缀，保留辨识度最高的核心主题。"""
+    """零延迟确定性标题提炼：前置关键区分标识、避免硬截断半个词与泛化前缀。"""
     raw = " ".join((prompt or "").strip().split())
     if not raw:
         return "新会话"
@@ -47,7 +64,19 @@ def derive_smart_title(prompt: str) -> str:
         stem = csv_match.group(1)
         return _clean_title(f"{stem} 数据分析", 22) or "CSV 数据分析"
 
-    # 3. 剥离原始 URL 和开头泛化前缀，保留核心语义
+    # 3. 批量网页 / 对比场景：把域名或批次名放到最前面，窄侧栏也能立刻区分
+    pair_match = _COMPARE_PAIR_RE.match(raw)
+    if pair_match:
+        return _clean_title(f"{pair_match.group(1)} vs {pair_match.group(2)} 对比", 24)
+
+    multi_match = _MULTI_WEB_RE.match(raw)
+    if multi_match:
+        action, cnt, detail = multi_match.group(1), multi_match.group(2), (multi_match.group(3) or "").strip()
+        if detail:
+            return _clean_title(f"{detail} {cnt}页{action}", 22)
+        return f"{cnt}个网页{action}"
+
+    # 4. 剥离原始 URL 和开头泛化前缀，保留核心语义
     without_urls = _URL_RE.sub(" ", raw)
     cleaned = without_urls
     for _ in range(3):
@@ -60,13 +89,12 @@ def derive_smart_title(prompt: str) -> str:
     # 若剥离后还有清晰主题，按首句核心短语截断
     if len(cleaned) >= 4:
         first_clause = re.split(r"[。！？\n]", cleaned)[0].strip()
-        # 去掉末尾“怎么做/怎么处理/如何做”类泛尾词如果前面已足够清晰
         candidate = first_clause or cleaned
         if re.search(r"深度研究|深研", raw) and len(candidate) <= 14:
             return _clean_title(f"{candidate}深研", 20)
         return _clean_title(candidate, 20) or "新会话"
 
-    # 4. 若提示词几乎只有 URL，提取主域名作为区分标识
+    # 5. 若提示词几乎只有 URL，提取主域名作为区分标识
     urls = _URL_RE.findall(raw)
     if urls:
         hosts: list[str] = []
@@ -97,7 +125,7 @@ def generate_ai_session_title(prompt: str, *, fast_llm=None) -> str:
             "role": "system",
             "content": (
                 "你是会话标题助手。请根据用户任务内容提炼一个简洁、高辨识度的中文标题。\n"
-                "要求：6 到 14 个字；直击主题关键词；不要引号、不要句号、不要包含网址、不要使用“深度研究：”“请帮我”等泛化前缀；只输出标题本身。"
+                "要求：6 到 14 个字；直击主题关键词或来源站点；不要引号、不要句号、不要包含网址、不要使用“深度研究：”“请帮我”等泛化前缀；只输出标题本身。"
             ),
         },
         {"role": "user", "content": excerpt},
@@ -107,7 +135,7 @@ def generate_ai_session_title(prompt: str, *, fast_llm=None) -> str:
             res = fast_llm.chat_with_tools(messages, tools=None, max_tokens=48, timeout=8, retries=0)
         else:
             res = fast_llm.chat(messages, max_tokens=48, timeout=8, retries=0)
-        candidate = _clean_title(res.text or "", max_len=22)
+        candidate = _clean_title(res.text or "", max_len=20)
         if candidate and len(candidate) >= 2 and not candidate.lower().startswith(("http://", "https://")):
             return candidate
     except Exception:  # noqa: BLE001 - 标题生成永不阻断主流程

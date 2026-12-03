@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from backend.reporting import parse_test_output, table
 
+import hashlib
 import json
 import re
 import shlex
 import time
+import urllib.parse
 from pathlib import Path
 
 from backend.agent.graphs.repo_wiki_graph import run_repo_wiki_graph
@@ -51,6 +53,11 @@ _CLONE_ERROR_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
         "无法与代码托管网站建立安全连接，可能是网络代理或证书拦截。请检查代理设置后再试；演示时可使用离线示例 demo://python。",
     ),
     (
+        ("restricted command policy",),
+        "SANDBOX_POLICY_BLOCKED",
+        "克隆命令触发了沙箱受限命令策略（非网络或代理故障），请检查沙箱命令模板配置。",
+    ),
+    (
         ("early eof", "rpc failed", "remote end hung up", "unexpected disconnect"),
         "REPO_TRANSFER_FAILED",
         "代码下载中途断开。网络不稳定时已自动重试；可以稍后再试，或改用体积更小的仓库。",
@@ -70,6 +77,34 @@ def classify_clone_failure(raw_message: str) -> tuple[str, str]:
 # 测试命令因缺依赖直接退出时，结论应是“跑不起来”，不能算“测试未通过”。
 _DEPENDENCY_ERROR_MARKERS = ("modulenotfounderror", "no module named", "importerror")
 
+# GB 级重型 AI / GPU / 深度学习依赖：在 2C4G 轻量沙箱中现场下载解压极易超时或 OOM，
+# 自动熔断跳过重装并无缝切换为沙箱静态与冒烟体检 + 架构导读。
+_HEAVY_ML_PACKAGES = frozenset({
+    "torch", "torchvision", "torchaudio", "tensorflow", "tensorflow-gpu",
+    "docling", "vllm", "paddlepaddle", "paddlepaddle-gpu", "diffusers",
+    "transformers", "easyocr", "onnxruntime-gpu", "deepspeed", "bitsandbytes",
+    "flash-attn", "triton", "cupy", "jax", "jaxlib", "mxnet", "detectron2",
+    "mmdet", "mmcv", "spacy", "sentence-transformers", "unstructured",
+})
+_HEAVY_ML_PREFIXES = ("nvidia-", "cuda-", "cudnn-", "cupy-")
+
+
+def detect_heavy_ml_deps(dependencies: list[str] | tuple[str, ...]) -> list[str]:
+    """从依赖声明中识别会导致 2C4G 轻量沙箱超时的重型 AI/GPU 依赖包名。"""
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in dependencies or ():
+        spec = str(raw or "").strip().split(";", 1)[0].strip()
+        if not spec or spec.startswith("#"):
+            continue
+        pkg = re.split(r"[\s\[=<>!~@]", spec, maxsplit=1)[0].strip().lower().replace("_", "-")
+        if not pkg or pkg in seen:
+            continue
+        if pkg in _HEAVY_ML_PACKAGES or pkg.startswith(_HEAVY_ML_PREFIXES):
+            seen.add(pkg)
+            found.append(pkg)
+    return found
+
 
 # 在沙箱内解析仓库声明：依赖清单和 requires-python，统一输出一行 JSON。
 _REPO_INSPECTOR = r"""import json
@@ -81,63 +116,371 @@ root = Path(sys.argv[1])
 as_lines = len(sys.argv) > 2 and sys.argv[2] == "--lines"
 requires_python = ""
 dependencies = []
-source = ""
+sources = []
 name = ""
 description = ""
 scripts = {}
 
-requirements = root / "requirements.txt"
-pyproject = root / "pyproject.toml"
-package = root / "package.json"
-if requirements.is_file():
-    source = "requirements.txt"
-    for line in requirements.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and not line.startswith("-"):
-            dependencies.append(line)
-elif pyproject.is_file():
-    source = "pyproject.toml"
-    text = pyproject.read_text(encoding="utf-8", errors="ignore")
-    match = re.search(r'requires-python\s*=\s*"([^"]+)"', text)
-    if match:
-        requires_python = match.group(1)
-    match = re.search(r'^\s*name\s*=\s*"([^"]+)"', text, re.M)
-    if match:
-        name = match.group(1)
-    match = re.search(r'^\s*description\s*=\s*"([^"]*)"', text, re.M)
-    if match:
-        description = match.group(1)
-    match = re.search(r"dependencies\s*=\s*\[(.*?)\]", text, re.S)
-    if match:
-        dependencies = re.findall(r'"([^"]+)"', match.group(1))
-elif package.is_file():
-    source = "package.json"
-    try:
-        payload = json.loads(package.read_text(encoding="utf-8", errors="ignore"))
-    except (OSError, ValueError):
-        payload = {}
-    if isinstance(payload, dict):
-        name = str(payload.get("name") or "")
-        description = str(payload.get("description") or "")
-        for key in ("dependencies", "devDependencies"):
-            value = payload.get(key)
-            if isinstance(value, dict):
-                dependencies.extend(str(item) for item in value)
-        value = payload.get("scripts")
-        if isinstance(value, dict):
-            scripts = {str(key): str(item) for key, item in value.items()}
+IGNORED = {".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", "docs", ".github"}
+PRIO = ("backend", "server", "api", "app", "src", "python", "frontend", "frontend-src", "web", "client", "ui")
 
+def scan_dir(target: Path, prefix: str):
+    global requires_python, name, description
+    req = target / "requirements.txt"
+    pyp = target / "pyproject.toml"
+    pkg = target / "package.json"
+    if req.is_file():
+        sources.append(prefix + "requirements.txt")
+        for line in req.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and not line.startswith("-"):
+                dependencies.append(line)
+    elif pyp.is_file():
+        sources.append(prefix + "pyproject.toml")
+        text = pyp.read_text(encoding="utf-8", errors="ignore")
+        parsed_ok = False
+        try:
+            import tomllib
+            data = tomllib.loads(text)
+            proj = data.get("project") if isinstance(data, dict) else None
+            if isinstance(proj, dict):
+                if not requires_python and proj.get("requires-python"):
+                    requires_python = str(proj.get("requires-python")).strip()
+                # 仅以根目录清单作为整体仓库名称，避免子目录包名（如 frontend-web）覆盖整个仓库名
+                if not prefix and not name and proj.get("name"):
+                    name = str(proj.get("name")).strip()
+                if not prefix and not description and proj.get("description"):
+                    description = str(proj.get("description")).strip()
+                raw_deps = proj.get("dependencies")
+                if isinstance(raw_deps, list):
+                    for item in raw_deps:
+                        if isinstance(item, str) and item.strip():
+                            dependencies.append(item.strip())
+                # 同步纳入测试/开发依赖组（如 pytest、httpx 等），避免仅装运行依赖跑不起测试
+                opt = proj.get("optional-dependencies")
+                if isinstance(opt, dict):
+                    for grp in ("dev", "test", "tests"):
+                        if isinstance(opt.get(grp), list):
+                            for item in opt[grp]:
+                                if isinstance(item, str) and item.strip():
+                                    dependencies.append(item.strip())
+                dep_groups = data.get("dependency-groups")
+                if isinstance(dep_groups, dict):
+                    for grp in ("dev", "test", "tests"):
+                        if isinstance(dep_groups.get(grp), list):
+                            for item in dep_groups[grp]:
+                                if isinstance(item, str) and item.strip():
+                                    dependencies.append(item.strip())
+                parsed_ok = True
+            tool_poetry = (data.get("tool") or {}).get("poetry") if isinstance(data, dict) else None
+            if not parsed_ok and isinstance(tool_poetry, dict):
+                if not name and tool_poetry.get("name"):
+                    name = str(tool_poetry.get("name")).strip()
+                if not description and tool_poetry.get("description"):
+                    description = str(tool_poetry.get("description")).strip()
+                pdeps = tool_poetry.get("dependencies")
+                if isinstance(pdeps, dict):
+                    for k, v in pdeps.items():
+                        if str(k).lower() == "python":
+                            if not requires_python and isinstance(v, str):
+                                requires_python = v.strip()
+                        else:
+                            dependencies.append(str(k).strip())
+                parsed_ok = True
+        except Exception:
+            parsed_ok = False
+        if not parsed_ok:
+            if not requires_python:
+                m = re.search(r'requires-python\s*=\s*"([^"]+)"', text)
+                if m:
+                    requires_python = m.group(1)
+            if not name:
+                m = re.search(r'^\s*name\s*=\s*"([^"]+)"', text, re.M)
+                if m:
+                    name = m.group(1)
+            if not description:
+                m = re.search(r'^\s*description\s*=\s*"([^"]*)"', text, re.M)
+                if m:
+                    description = m.group(1)
+            # 括号安全匹配：支持 "uvicorn[standard]>=0.30" 中的方括号，不在引号内的 ] 处截断
+            m = re.search(r'dependencies\s*=\s*\[((?:[^\]"\']|"[^"]*"|\'[^\']*\')*)\]', text, re.S)
+            if m:
+                dependencies.extend(re.findall(r'["\']([^"\']+)["\']', m.group(1)))
+    if not as_lines and pkg.is_file():
+        try:
+            payload = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, ValueError):
+            payload = {}
+        if isinstance(payload, dict):
+            sources.append(prefix + "package.json")
+            if not prefix and not name:
+                name = str(payload.get("name") or "")
+            if not prefix and not description:
+                description = str(payload.get("description") or "")
+            for key in ("dependencies", "devDependencies"):
+                value = payload.get(key)
+                if isinstance(value, dict):
+                    dependencies.extend(str(item) for item in value)
+            value = payload.get("scripts")
+            if isinstance(value, dict) and not scripts:
+                scripts.update({str(key): str(item) for key, item in value.items()})
+
+scan_dir(root, "")
+# 若根目录缺少清单（或前后端分离架构），继续向下扫描一级常见子目录
+if not dependencies or not as_lines:
+    cands = []
+    seen = set()
+    for nm in PRIO:
+        sub = root / nm
+        if sub.is_dir() and nm not in seen:
+            seen.add(nm)
+            cands.append(sub)
+    try:
+        for ch in sorted(root.iterdir()):
+            if ch.is_dir() and ch.name not in seen and ch.name not in IGNORED and not ch.name.startswith("."):
+                seen.add(ch.name)
+                cands.append(ch)
+    except OSError:
+        pass
+    for sub in cands:
+        if as_lines and dependencies:
+            break
+        scan_dir(sub, sub.name + "/")
+
+deduped = list(dict.fromkeys(dependencies))
 if as_lines:
-    print("\n".join(dependencies))
+    print("\n".join(deduped))
 else:
     print(json.dumps({
         "requires_python": requires_python,
-        "source": source,
+        "source": ", ".join(dict.fromkeys(sources))[:120],
         "name": name,
         "description": description,
-        "dependencies": dependencies,
+        "dependencies": deduped[:60],
         "scripts": scripts,
     }))
+"""
+
+
+# 沙箱内确定性静态与冒烟体检脚本：即使仓库无测试代码，也在隔离沙箱内完成
+# Python 语法编译校验、第三方导入探测、package.json 合法性、安全风险与工程规范检查。
+_SANDBOX_SMOKE_SCRIPT = r"""import ast
+import importlib.util
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+out_file = Path(sys.argv[2])
+venv_ready = len(sys.argv) > 3 and sys.argv[3] == "1"
+
+IGNORED_DIRS = {
+    ".git", "node_modules", ".venv", "venv", "env", "__pycache__",
+    "dist", "build", ".next", ".nuxt", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".tox", "coverage", "htmlcov", ".idea", ".vscode",
+}
+STDLIB = set(getattr(sys, "stdlib_module_names", set())) | {
+    "sys", "os", "re", "json", "math", "time", "datetime", "pathlib", "typing",
+    "collections", "itertools", "functools", "subprocess", "shutil", "tempfile",
+    "unittest", "logging", "asyncio", "urllib", "http", "email", "hashlib",
+    "base64", "uuid", "dataclasses", "enum", "abc", "io", "csv", "sqlite3",
+    "argparse", "inspect", "importlib", "threading", "multiprocessing", "socket",
+    "ssl", "secrets", "random", "string", "copy", "pickle", "struct", "glob",
+    "fnmatch", "warnings", "traceback", "contextlib", "decimal", "fractions",
+    "statistics", "operator", "heapq", "bisect", "array", "queue", "weakref",
+    "types", "signal", "errno", "ctypes", "platform", "shlex", "textwrap",
+    "difflib", "pprint", "zlib", "gzip", "zipfile", "tarfile", "html", "xml",
+    "configparser", "tomllib", "venv", "site", "pkgutil", "runpy", "ast",
+}
+SECRET_PATTERNS = (
+    ("疑似 API Key", re.compile(r"(?:api[_-]?key|token|secret)\s*[:=]\s*['\x22](?:sk-[A-Za-z0-9_\-]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{30,})['\x22]", re.I)),
+    ("疑似 OpenAI/Sk 密钥", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{24,}\b")),
+    ("疑似 GitHub Token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{24,}\b")),
+    ("疑似 AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("疑似私钥明文", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+)
+PLACEHOLDER_HINTS = ("example", "placeholder", "your_", "your-", "changeme", "dummy", "fake", "xxxx", "****", "test_key", "sample")
+DANGER_RE = re.compile(r"\b(eval\s*\(|exec\s*\(|shell\s*=\s*True)\b")
+
+python_files = []
+json_errors = []
+package_scripts = {}
+committed_env_files = []
+secret_risks = []
+danger_hotspots = []
+local_roots = set()
+
+has_readme = False
+has_gitignore = False
+has_lockfile = False
+has_env_example = False
+has_tests_dir = False
+LOCK_NAMES = {"uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
+
+if not repo_root.is_dir():
+    out_file.write_text(json.dumps({"available": False}, ensure_ascii=False), encoding="utf-8")
+    sys.exit(0)
+
+# 收集本地顶层包名，避免将项目内部模块误判为缺失第三方依赖
+for entry in repo_root.iterdir():
+    name = entry.name
+    low = name.lower()
+    if low.startswith("readme"):
+        has_readme = True
+    if name == ".gitignore":
+        has_gitignore = True
+    if name in LOCK_NAMES:
+        has_lockfile = True
+    if low in {".env.example", ".env.sample", ".env.template"}:
+        has_env_example = True
+    if entry.is_dir() and low in {"tests", "test", "__tests__", "spec"}:
+        has_tests_dir = True
+    if entry.is_dir() and name not in IGNORED_DIRS and not name.startswith("."):
+        local_roots.add(name)
+        for sub in entry.iterdir():
+            if sub.name in LOCK_NAMES:
+                has_lockfile = True
+            if sub.name.lower() in {".env.example", ".env.sample", ".env.template"}:
+                has_env_example = True
+            if sub.is_dir() and sub.name.lower() in {"tests", "test", "__tests__", "spec"}:
+                has_tests_dir = True
+            if sub.is_dir() and sub.name not in IGNORED_DIRS and not sub.name.startswith("."):
+                local_roots.add(sub.name)
+            elif sub.is_file() and sub.suffix == ".py":
+                local_roots.add(sub.stem)
+    elif entry.is_file() and entry.suffix == ".py":
+        local_roots.add(entry.stem)
+
+scanned_text_files = 0
+for dirpath, dirnames, filenames in os.walk(repo_root):
+    dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".git"))
+    cur = Path(dirpath)
+    rel_dir = cur.relative_to(repo_root)
+    depth = len(rel_dir.parts)
+    for fn in sorted(filenames):
+        fpath = cur / fn
+        rel = str(fpath.relative_to(repo_root)).replace("\\", "/")
+        low_fn = fn.lower()
+        if fn == ".env":
+            committed_env_files.append(rel)
+        if fn in LOCK_NAMES:
+            has_lockfile = True
+        if fn == "package.json" and depth <= 2:
+            try:
+                pkg = json.loads(fpath.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(pkg, dict) and isinstance(pkg.get("scripts"), dict):
+                    prefix = (str(rel_dir).replace("\\", "/") + ":") if depth > 0 else ""
+                    for sk, sv in pkg["scripts"].items():
+                        if len(package_scripts) < 12:
+                            package_scripts[f"{prefix}{sk}"] = str(sv)[:80]
+            except Exception as exc:
+                json_errors.append(f"{rel}: {str(exc)[:120]}")
+        if fn.endswith(".py") and len(python_files) < 400:
+            python_files.append((fpath, rel))
+        # 轻量敏感信息扫描（仅限源码与配置，单文件 < 128KB，最多 300 个文件）
+        if scanned_text_files < 300 and fpath.suffix.lower() in {".py", ".ts", ".tsx", ".js", ".jsx", ".vue", ".json", ".yml", ".yaml", ".toml", ".ini", ".cfg"}:
+            low_rel = rel.lower()
+            is_test = low_rel.startswith("tests/") or "/tests/" in low_rel or "/test/" in low_rel or low_fn.startswith("test_")
+            try:
+                if fpath.stat().st_size <= 131072:
+                    scanned_text_files += 1
+                    txt = fpath.read_text(encoding="utf-8", errors="ignore")
+                    if not is_test and len(secret_risks) < 8:
+                        for ln_no, line in enumerate(txt.splitlines()[:400], 1):
+                            low_line = line.lower()
+                            if any(h in low_line for h in PLACEHOLDER_HINTS):
+                                continue
+                            for label, pat in SECRET_PATTERNS:
+                                if pat.search(line):
+                                    secret_risks.append(f"{rel}:L{ln_no} ({label})")
+                                    break
+                            if len(secret_risks) >= 8:
+                                break
+                    if not is_test and fn.endswith(".py") and len(danger_hotspots) < 6:
+                        for ln_no, line in enumerate(txt.splitlines()[:400], 1):
+                            s = line.strip()
+                            if s.startswith("#"):
+                                continue
+                            m = DANGER_RE.search(line)
+                            if m:
+                                danger_hotspots.append(f"{rel}:L{ln_no} ({m.group(1).strip()})")
+                                if len(danger_hotspots) >= 6:
+                                    break
+            except OSError:
+                pass
+
+syntax_errors = []
+third_party_imports = []
+seen_imports = set()
+for fpath, rel in python_files:
+    low_rel = rel.lower()
+    is_test = low_rel.startswith("tests/") or "/tests/" in low_rel or "/test/" in low_rel or fpath.name.startswith("test_")
+    try:
+        src = fpath.read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(src, filename=rel)
+    except SyntaxError as exc:
+        if len(syntax_errors) < 10:
+            syntax_errors.append(f"{rel}:L{exc.lineno or 0} {exc.msg}")
+        continue
+    except Exception:
+        continue
+    if is_test:
+        continue
+    for node in ast.walk(tree):
+        mod_name = ""
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod_name = (alias.name or "").split(".")[0]
+                if mod_name and mod_name not in STDLIB and mod_name not in local_roots and mod_name not in seen_imports:
+                    seen_imports.add(mod_name)
+                    third_party_imports.append(mod_name)
+        elif isinstance(node, ast.ImportFrom):
+            if getattr(node, "level", 0) == 0 and node.module:
+                mod_name = node.module.split(".")[0]
+                if mod_name and mod_name not in STDLIB and mod_name not in local_roots and mod_name not in seen_imports:
+                    seen_imports.add(mod_name)
+                    third_party_imports.append(mod_name)
+
+missing_imports = []
+checked_imports = third_party_imports[:35]
+for mod in checked_imports:
+    try:
+        if importlib.util.find_spec(mod) is None:
+            missing_imports.append(mod)
+    except Exception:
+        pass
+
+if syntax_errors or json_errors:
+    smoke_status = "failed"
+elif secret_risks or committed_env_files or (venv_ready and missing_imports):
+    smoke_status = "warn"
+else:
+    smoke_status = "passed"
+
+result = {
+    "available": True,
+    "status": smoke_status,
+    "python_files_checked": len(python_files),
+    "syntax_errors": syntax_errors,
+    "json_errors": json_errors,
+    "imports_checked": len(checked_imports),
+    "missing_imports": missing_imports[:12],
+    "venv_verified": venv_ready,
+    "package_scripts": package_scripts,
+    "committed_env_files": committed_env_files[:5],
+    "secret_risks": secret_risks,
+    "danger_hotspots": danger_hotspots,
+    "engineering": {
+        "has_readme": has_readme,
+        "has_gitignore": has_gitignore,
+        "has_lockfile": has_lockfile,
+        "has_env_example": has_env_example,
+        "has_tests_dir": has_tests_dir,
+    },
+}
+out_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
 """
 
 
@@ -206,15 +549,18 @@ if ! uv venv -q --python "$python_spec" "$target_venv" >>"$log_file" 2>&1; then
     fail 11 "unable to create a virtual environment with Python $python_spec"
 fi
 
-if ! uv pip install -q --python "$target_venv/bin/python" -r deps.txt >>"$log_file" 2>&1; then
-    rm -rf "$target_venv"
-    if grep -Eqi 'could not find a version|no matching distribution' "$log_file"; then
-        fail 11 "no compatible distribution for the selected Python version"
+# 优先使用预编译二进制 wheel 并同步预装 pytest，减少源码现场编译耗时与共享缓存污染
+if ! uv pip install -q --prefer-binary --python "$target_venv/bin/python" -r deps.txt pytest >>"$log_file" 2>&1; then
+    if ! uv pip install -q --prefer-binary --python "$target_venv/bin/python" -r deps.txt >>"$log_file" 2>&1; then
+        rm -rf "$target_venv"
+        if grep -Eqi 'could not find a version|no matching distribution' "$log_file"; then
+            fail 11 "no compatible distribution for the selected Python version"
+        fi
+        if grep -Eqi 'ssl|connection|timed out|network|temporary failure' "$log_file"; then
+            fail 13 "network error while downloading dependencies"
+        fi
+        fail 15 "dependency installation failed"
     fi
-    if grep -Eqi 'ssl|connection|timed out|network|temporary failure' "$log_file"; then
-        fail 13 "network error while downloading dependencies"
-    fi
-    fail 15 "dependency installation failed"
 fi
 
 if [ "$use_cache" -eq 1 ]; then
@@ -314,8 +660,8 @@ class RepoCheckTemplate:
         self.fast_llm = fast_llm if fast_llm is not None else self.llm
         self.steps = (
             StepDefinition("校验仓库地址", self._validate_repository),
-            # 两次克隆各 60 秒，再留出改名和收尾时间。
-            StepDefinition("获取仓库代码", self._clone_repository, timeout_seconds=180),
+            # 缓存秒级复用 + 两次快速获取（低速中断 + GitHub Tarball 兜底）。
+            StepDefinition("获取仓库代码", self._clone_repository, timeout_seconds=135),
             StepDefinition("识别项目类型", self._detect_toolchain),
             # 只装依赖、不跑测试；超时上限比安装本身略宽，留给上传脚本和收尾。
             StepDefinition(
@@ -341,29 +687,92 @@ class RepoCheckTemplate:
         context.state.update(repo_url=repo_url, demo_repo=False)
         return StepOutcome(output=f"可信仓库地址校验通过：{repo_url}")
 
-    def _clone_repository(self, context: TaskContext) -> StepOutcome:
-        """浅克隆仓库；网络失败自动重试一次，仍失败时给出可操作的说明。
+    @staticmethod
+    def _github_tarball_url(repo_url: str) -> str:
+        """为 github.com 仓库构造 codeload Tarball 加速地址（仅在 git clone 卡顿或失败时作为快速兜底）。"""
+        parsed = urllib.parse.urlparse(repo_url)
+        if (parsed.hostname or "").lower() != "github.com":
+            return ""
+        parts = [p for p in parsed.path.strip("/").split("/") if p]
+        if len(parts) < 2:
+            return ""
+        owner = parts[0]
+        repo = parts[1][:-4] if parts[1].endswith(".git") else parts[1]
+        if not owner or not repo:
+            return ""
+        return f"https://codeload.github.com/{owner}/{repo}/tar.gz/HEAD"
 
-        每次尝试都克隆到独立目录并在成功后改名，超时被杀掉的半成品不会阻塞下一次尝试。
-        """
+    def _clone_repository(self, context: TaskContext) -> StepOutcome:
+        """浅克隆仓库：优先命中沙箱 30 分钟本地缓存，低速连接 18 秒快速中断，失败时自动切换 GitHub Tarball 加速兜底。"""
         repo_url = context.state["repo_url"]
         if context.state.get("demo_repo"):
             return self._prepare_demo_repository(context)
 
         attempts = max(1, settings.REPO_CLONE_ATTEMPTS)
-        attempt_timeout = max(15, min(self.timeout_s, settings.REPO_CLONE_TIMEOUT_SECONDS))
+        attempt_timeout = max(20, min(self.timeout_s, settings.REPO_CLONE_TIMEOUT_SECONDS))
+        cache_key = hashlib.sha256(repo_url.encode("utf-8")).hexdigest()[:16]
+        # 按 30 分钟时间分片隔离缓存目录，避免命令中使用受限策略禁止的 rm
+        cache_bucket = int(time.time() // 1800)
+        cache_dir = f"{settings.SANDBOX_WORK_ROOT.rstrip('/')}/.repo-cache/{cache_key}-{cache_bucket}"
+        mirror_prefix = (getattr(settings, "REPO_GITHUB_MIRROR_PREFIX", "") or "").strip()
+        clone_url = (
+            f"{mirror_prefix.rstrip('/')}/{repo_url}"
+            if (mirror_prefix and "github.com" in repo_url.lower())
+            else repo_url
+        )
+        tarball_url = self._github_tarball_url(repo_url)
         last_message = ""
+
         for attempt in range(1, attempts + 1):
             target = f"repo-{attempt}"
-            command = (
-                "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false "
-                f"git clone --depth 1 --single-branch --no-tags -- {shlex.quote(repo_url)} {target} "
-                f"&& mv {target} repo && test -d repo"
-            )
+            if attempt == 1:
+                script = (
+                    'cache="$1"; url="$2"; target="$3"; '
+                    'if [ -d "$cache" ] && [ ! -e repo ]; then '
+                    'cp -a "$cache" repo && test -d repo && echo BOXPILOT_CLONE_CACHE_HIT && exit 0; fi; '
+                    'git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=18 -c http.postBuffer=524288000 '
+                    'clone --depth 1 --single-branch --no-tags -- "$url" "$target" '
+                    '&& mv "$target" repo && test -d repo || exit $?; '
+                    '(if [ ! -d "$cache" ]; then mkdir -p "$(dirname "$cache")" '
+                    '&& cp -a repo "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"; fi) >/dev/null 2>&1 || true'
+                )
+                command = (
+                    "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false sh -c "
+                    f"{shlex.quote(script)} _ {shlex.quote(cache_dir)} {shlex.quote(clone_url)} {shlex.quote(target)}"
+                )
+            else:
+                tar_target = f"tar-{attempt}"
+                script = (
+                    'cache="$1"; url="$2"; target="$3"; tarball="$4"; tar_target="$5"; '
+                    'if [ -n "$tarball" ] && command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then '
+                    'mkdir -p "$tar_target"; '
+                    'if curl -fsSL --connect-timeout 12 --max-time 40 "$tarball" | tar -xz --strip-components=1 -C "$tar_target" 2>/dev/null; then '
+                    'if [ -n "$(ls -A "$tar_target" 2>/dev/null)" ]; then '
+                    'mv "$tar_target" repo && test -d repo && echo BOXPILOT_CLONE_TARBALL_OK; '
+                    '(if [ ! -d "$cache" ]; then mkdir -p "$(dirname "$cache")" '
+                    '&& cp -a repo "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"; fi) >/dev/null 2>&1 || true; exit 0; '
+                    'fi; fi; fi; '
+                    'git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=18 -c http.postBuffer=524288000 '
+                    'clone --depth 1 --single-branch --no-tags -- "$url" "$target" '
+                    '&& mv "$target" repo && test -d repo || exit $?; '
+                    '(if [ ! -d "$cache" ]; then mkdir -p "$(dirname "$cache")" '
+                    '&& cp -a repo "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"; fi) >/dev/null 2>&1 || true'
+                )
+                command = (
+                    "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false sh -c "
+                    f"{shlex.quote(script)} _ {shlex.quote(cache_dir)} {shlex.quote(clone_url)} "
+                    f"{shlex.quote(target)} {shlex.quote(tarball_url)} {shlex.quote(tar_target)}"
+                )
+
             result = self.sandbox.exec_shell(command, task_id=context.task_id, timeout_s=attempt_timeout)
             if result["success"]:
+                out_text = result["data"]["output"] or ""
                 context.state["clone_attempts"] = attempt
-                context.state["clone_output"] = result["data"]["output"]
+                context.state["clone_output"] = out_text
+                if "BOXPILOT_CLONE_CACHE_HIT" in out_text:
+                    return StepOutcome(output="仓库代码获取成功（命中沙箱本地缓存，秒级复用）")
+                if "BOXPILOT_CLONE_TARBALL_OK" in out_text:
+                    return StepOutcome(output=f"仓库代码获取成功（第 {attempt} 次尝试，已切换 GitHub 压缩包加速通道）")
                 suffix = "" if attempt == 1 else f"（第 {attempt} 次尝试）"
                 return StepOutcome(output=f"仓库代码获取成功{suffix}")
             last_message = result["error"]["message"] or "git clone failed"
@@ -374,7 +783,7 @@ class RepoCheckTemplate:
                     detail=last_message[-4000:],
                 )
             if attempt < attempts:
-                time.sleep(2)
+                time.sleep(1)
 
         code, message = classify_clone_failure(last_message)
         # 失败也要留下可下载的说明，前端能直接看到原因、尝试次数和原始输出。
@@ -421,29 +830,70 @@ class RepoCheckTemplate:
         context.state["clone_attempts"] = 0
         return StepOutcome(output="内置示例仓库准备完成")
 
+    @staticmethod
+    def _repo_target_dir(context: TaskContext) -> str:
+        subdir = str(context.state.get("project_subdir") or "").strip("/")
+        return f"repo/{subdir}" if subdir else "repo"
+
+    @staticmethod
+    def _venv_python_rel(context: TaskContext) -> str:
+        subdir = str(context.state.get("project_subdir") or "").strip("/")
+        return "../../.venv/bin/python" if subdir else "../.venv/bin/python"
+
     def _detect_toolchain(self, context: TaskContext) -> StepOutcome:
-        """优先识别 Python，再识别 Node；其他仓库只生成未运行报告。"""
+        """优先识别根目录 Python/Node 清单；若根目录无清单（如仅有 tests/fixtures），优先探测一级常见子目录。"""
         command = (
             "if test -f repo/boxpilot-unittest; then printf python-unittest; "
             "elif test -f repo/pyproject.toml || test -f repo/setup.py || "
-            "test -f repo/pytest.ini || test -d repo/tests; then printf python; "
-            "elif test -f repo/package.json; then printf node; else printf unknown; fi"
+            "test -f repo/pytest.ini || test -f repo/requirements.txt; then printf python; "
+            "elif test -f repo/package.json; then printf node; "
+            "else "
+            "found=''; "
+            "for d in backend server api app src python; do "
+            "if test -d \"repo/$d\" && (test -f \"repo/$d/pyproject.toml\" || test -f \"repo/$d/requirements.txt\" || test -f \"repo/$d/pytest.ini\" || test -d \"repo/$d/tests\"); then "
+            "found=\"python:$d\"; break; fi; "
+            "done; "
+            "if test -z \"$found\"; then "
+            "for d in frontend frontend-src web client ui; do "
+            "if test -f \"repo/$d/package.json\"; then found=\"node:$d\"; break; fi; "
+            "done; fi; "
+            "if test -z \"$found\"; then "
+            "for p in repo/*; do "
+            "if test -d \"$p\"; then bn=$(basename \"$p\"); "
+            "if test -f \"$p/pyproject.toml\" || test -f \"$p/requirements.txt\" || test -d \"$p/tests\"; then found=\"python:$bn\"; break; "
+            "elif test -f \"$p/package.json\"; then found=\"node:$bn\"; break; fi; "
+            "fi; done; fi; "
+            "if test -z \"$found\" && test -d repo/tests; then found='python'; fi; "
+            "printf '%s' \"${found:-unknown}\"; "
+            "fi"
         )
         result = self.sandbox.exec_shell(command, task_id=context.task_id, timeout_s=30)
         if not result["success"]:
             error = result["error"]
             raise StepExecutionError(error["code"], error["message"])
-        toolchain = result["data"]["output"].strip().lower()
+        raw_out = result["data"]["output"].strip()
+        project_subdir = ""
+        if ":" in raw_out:
+            tc_part, sub_part = raw_out.split(":", 1)
+            toolchain = tc_part.strip().lower()
+            clean_sub = sub_part.strip().strip("/")
+            if clean_sub and "/" not in clean_sub and clean_sub not in {".", ".."}:
+                project_subdir = clean_sub
+        else:
+            toolchain = raw_out.lower()
         if toolchain not in {"python", "python-unittest", "node", "unknown"}:
             toolchain = "unknown"
+            project_subdir = ""
         context.state["toolchain"] = toolchain
+        context.state["project_subdir"] = project_subdir
         labels = {
             "python": "Python 测试项目",
             "python-unittest": "Python 标准库测试项目",
             "node": "Node.js 测试项目",
             "unknown": "未识别到支持的项目类型",
         }
-        return StepOutcome(output=f"项目类型：{labels[toolchain]}")
+        loc = f"（子目录 {project_subdir}/）" if project_subdir else ""
+        return StepOutcome(output=f"项目类型：{labels[toolchain]}{loc}")
 
     def _has_python_module(self, task_id: str, module: str) -> bool:
         """探测沙箱解释器是否装了某个包，避免把“缺工具”误判成“测试失败”。"""
@@ -624,7 +1074,53 @@ class RepoCheckTemplate:
             context.state["install_state"] = "not_requested"
             return StepOutcome(output=f"将使用 Python {chosen} 运行测试；未开启依赖安装")
 
+        # 预检 1：若目标项目目录下压根没有测试文件，直接跳过耗时装包，秒级进入静态冒烟与架构导读
+        if context.state["toolchain"] in {"python", "python-unittest"} and not self._has_runnable_python_tests(context):
+            note = "仓库中未检测到测试文件，已跳过依赖安装，直接执行沙箱静态与冒烟体检"
+            context.state.update(
+                install_state="no_tests",
+                test_status="not_run",
+                test_command=None,
+                test_exit_code=None,
+                test_output="No Python test files detected.",
+                test_note=note,
+            )
+            return StepOutcome(output=note)
+
+        # 预检 2：识别 GB 级重型 AI/GPU 依赖（如 torch/docling/transformers），防止 2C4G 沙箱下载解压超时或 OOM
+        heavy_deps = detect_heavy_ml_deps(info.get("dependencies") or [])
+        if heavy_deps and not context.params.get("allow_heavy_deps", False):
+            listed = "、".join(heavy_deps[:4])
+            note = (
+                f"检测到重型 AI/GPU 依赖（{listed}），在轻量沙箱现场安装极易超时或内存不足，"
+                "已自动跳过依赖安装并转为沙箱静态与冒烟体检"
+            )
+            context.state.update(
+                install_state="skipped_heavy",
+                test_status="not_run",
+                test_command=None,
+                test_exit_code=None,
+                test_output=f"Skipped heavy ML/GPU dependencies: {', '.join(heavy_deps)}",
+                test_note=note,
+            )
+            return StepOutcome(output=note)
+
         return self._install_with_uv(context, requires)
+
+    def _has_runnable_python_tests(self, context: TaskContext) -> bool:
+        """0.1 秒快速预检目标目录是否存在 Python 测试目录或测试文件，避免无测试仓库白装依赖。"""
+        repo_target = self._repo_target_dir(context)
+        quoted = shlex.quote(repo_target)
+        cmd = (
+            f"if [ -d {quoted}/tests ] || [ -d {quoted}/test ] || "
+            f"find {quoted} -maxdepth 4 \\( -name 'test_*.py' -o -name '*_test.py' \\) -print -quit 2>/dev/null | grep -q .; "
+            "then echo BOXPILOT_HAS_TESTS; else echo BOXPILOT_NO_TESTS; fi"
+        )
+        res = self.sandbox.exec_shell(cmd, task_id=context.task_id, timeout_s=15, check_exit=False)
+        if not res.get("success"):
+            return True
+        out = str((res.get("data") or {}).get("output") or "")
+        return "BOXPILOT_NO_TESTS" not in out
 
     def _install_with_uv(self, context: TaskContext, requires: str) -> StepOutcome:
         """上传安装脚本，在任务目录内建 .venv 并安装依赖。"""
@@ -637,9 +1133,10 @@ class RepoCheckTemplate:
             if not uploaded["success"]:
                 raise StepExecutionError(uploaded["error"]["code"], uploaded["error"]["message"])
 
+        repo_target = self._repo_target_dir(context)
         command = (
             f"{self._uv_env()}sh sandbox_install.sh "
-            f"{shlex.quote(context.state['python_spec'])} repo"
+            f"{shlex.quote(context.state['python_spec'])} {shlex.quote(repo_target)}"
         )
 
         context.state["install_attempted"] = True
@@ -702,10 +1199,14 @@ class RepoCheckTemplate:
         return self._mark_install_failed(context, note, str(payload.get("message") or ""))
 
     def _uv_env(self) -> str:
-        """uv 命令的源与持久化缓存配置前缀；包源和解释器源必须分别注入。"""
+        """uv 命令的国内双镜像源与持久化缓存配置前缀；包源和解释器源分别注入。"""
         parts: list[str] = ["UV_CACHE_DIR=/home/gem/.cache/uv"]
         if settings.UV_INDEX_URL:
-            parts.append(f"UV_INDEX_URL={shlex.quote(settings.UV_INDEX_URL)}")
+            quoted_idx = shlex.quote(settings.UV_INDEX_URL)
+            parts.append(f"UV_INDEX_URL={quoted_idx}")
+            parts.append(f"UV_DEFAULT_INDEX={quoted_idx}")
+        if getattr(settings, "UV_EXTRA_INDEX_URL", ""):
+            parts.append(f"UV_EXTRA_INDEX_URL={shlex.quote(settings.UV_EXTRA_INDEX_URL)}")
         if settings.UV_PYTHON_INSTALL_MIRROR:
             parts.append(
                 f"UV_PYTHON_INSTALL_MIRROR={shlex.quote(settings.UV_PYTHON_INSTALL_MIRROR)}"
@@ -713,7 +1214,7 @@ class RepoCheckTemplate:
         return (" ".join(parts) + " ") if parts else ""
 
     def _install_test_tooling(self, context: TaskContext) -> str:
-        """装测试工具并尽量把项目本身装成可导入的包；失败只记录，不阻断任务。"""
+        """校验测试工具可用性；避免向共享缓存 .venv 写入临时任务的 editable 路径造成跨任务污染。"""
         toolchain = context.state.get("toolchain")
         if toolchain not in {"python", "python-unittest"}:
             return ""
@@ -727,24 +1228,28 @@ class RepoCheckTemplate:
             exit_code = (probe.get("data") or {}).get("exit_code") if probe["success"] else None
             if exit_code != 0:
                 installed = self.sandbox.exec_shell(
-                    f"{self._uv_env()}uv pip install -q --python .venv/bin/python pytest",
+                    f"{self._uv_env()}uv pip install -q --prefer-binary --python .venv/bin/python pytest",
                     task_id=context.task_id,
-                    timeout_s=90,
+                    timeout_s=60,
                     check_exit=False,
                 )
                 ok = installed["success"] and (installed.get("data") or {}).get("exit_code") == 0
                 notes.append("已补装 pytest" if ok else "pytest 未装好，测试可能跑不起来")
             else:
                 notes.append("pytest 已可用")
-        editable = self.sandbox.exec_shell(
-            f"{self._uv_env()}if [ -f repo/pyproject.toml ] || [ -f repo/setup.py ]; then "
-            "uv pip install -q --python .venv/bin/python --no-deps -e repo; fi",
-            task_id=context.task_id,
-            timeout_s=180,
-            check_exit=False,
-        )
-        if editable["success"] and (editable.get("data") or {}).get("exit_code") == 0:
-            notes.append("项目已安装为可编辑包")
+        # 仅非共享缓存 venv 才执行 editable 安装；共享缓存运行测试时统一通过 PYTHONPATH=. 导入当前任务源码
+        if context.state.get("install_state") != "cached":
+            repo_target = self._repo_target_dir(context)
+            quoted_target = shlex.quote(repo_target)
+            editable = self.sandbox.exec_shell(
+                f"{self._uv_env()}if [ -f {quoted_target}/pyproject.toml ] || [ -f {quoted_target}/setup.py ]; then "
+                f"uv pip install -q --python .venv/bin/python --no-deps -e {quoted_target}; fi",
+                task_id=context.task_id,
+                timeout_s=90,
+                check_exit=False,
+            )
+            if editable["success"] and (editable.get("data") or {}).get("exit_code") == 0:
+                notes.append("项目已安装为可编辑包")
         return "，".join(notes)
 
     def _mark_install_failed(self, context: TaskContext, note: str, detail: str = "") -> StepOutcome:
@@ -776,10 +1281,15 @@ class RepoCheckTemplate:
         return str(result["data"].get("content") or "")[-4000:]
 
     def _install_node_dependencies(self, context: TaskContext) -> StepOutcome | None:
-        """Node 项目沿用 npm 安装；失败时同样留下可读结论。"""
+        """Node 项目使用国内镜像源与沙箱持久化缓存安装依赖；失败时留下可读结论。"""
+        repo_target = self._repo_target_dir(context)
+        npm_registry = (getattr(settings, "NPM_REGISTRY_URL", "") or "").strip()
+        reg_flag = f" --registry={shlex.quote(npm_registry)}" if npm_registry else ""
+        cache_flag = " --cache /home/gem/.cache/npm"
         command = (
-            "cd repo && if test -f package-lock.json; then npm ci --no-audit --no-fund; "
-            "else npm install --no-audit --no-fund; fi"
+            f"cd {shlex.quote(repo_target)} && if test -f package-lock.json; then "
+            f"npm ci --no-audit --no-fund{reg_flag}{cache_flag}; "
+            f"else npm install --no-audit --no-fund{reg_flag}{cache_flag}; fi"
         )
         context.state["install_attempted"] = True
         result = self.sandbox.exec_shell(
@@ -800,42 +1310,63 @@ class RepoCheckTemplate:
 
     def _run_repository_tests(self, context: TaskContext) -> StepOutcome:
         """执行固定命令；非零退出码保存为检查结果，而不是抛出系统异常。"""
-        if context.state.get("test_status") == "error":
-            # 版本或依赖在准备阶段已判定无法运行，这里不再重复执行。
-            return StepOutcome(output=context.state.get("test_note") or "测试无法运行")
+        if context.state.get("test_status") in {"error", "not_run"}:
+            # 准备阶段已判定无法运行或已熔断跳过（如无测试文件、重型 AI 依赖），不再重复执行。
+            return StepOutcome(output=context.state.get("test_note") or "测试未执行")
 
         toolchain = context.state["toolchain"]
-        if toolchain == "node" and context.params.get("install_deps", True):
-            install_failure = self._install_node_dependencies(context)
-            if install_failure is not None:
-                return install_failure
+        scripts = context.state.get("dependency_scripts") or context.state.get("package_scripts") or {}
+        if toolchain == "node":
+            test_script = str(scripts.get("test") or "").strip().lower() if isinstance(scripts, dict) else ""
+            if scripts and (not test_script or "no test specified" in test_script):
+                note = "仓库 package.json 未配置可运行的测试脚本，已跳过 npm 安装"
+                context.state.update(
+                    install_state="no_tests",
+                    test_command=None,
+                    test_exit_code=None,
+                    test_output="No runnable npm test script configured.",
+                    test_status="not_run",
+                    test_note=note,
+                )
+                return StepOutcome(output=note)
+            if context.params.get("install_deps", True):
+                install_failure = self._install_node_dependencies(context)
+                if install_failure is not None:
+                    return install_failure
 
+        repo_target = self._repo_target_dir(context)
+        venv_py = self._venv_python_rel(context)
         venv_ready = context.state.get("install_state") in {"installed", "cached", "no_deps"}
         if toolchain == "python":
             if venv_ready:
-                test_command = "cd repo && ../.venv/bin/python -m pytest -q"
+                test_command = f"cd {shlex.quote(repo_target)} && PYTHONPATH=. {venv_py} -m pytest -q"
             else:
                 if not self._has_python_module(context.task_id, "pytest"):
                     # 沙箱镜像没有 pytest，但仓库可能是标准库 unittest 风格；先降级，再决定是否“未运行”。
                     return self._run_unittest_fallback(context)
-                test_command = "cd repo && python -m pytest -q"
+                test_command = f"cd {shlex.quote(repo_target)} && PYTHONPATH=. python -m pytest -q"
         elif toolchain == "python-unittest":
-            runner = "../.venv/bin/python" if venv_ready else "python"
-            test_command = f"cd repo && {runner} -m unittest discover -q"
+            runner = venv_py if venv_ready else "python"
+            test_command = f"cd {shlex.quote(repo_target)} && PYTHONPATH=. {runner} -m unittest discover -q"
         elif toolchain == "node":
-            test_command = "cd repo && npm test -- --runInBand"
+            test_command = f"cd {shlex.quote(repo_target)} && npm test -- --runInBand"
         else:
             test_command = None
 
         if test_command is None:
+            note = (
+                "仓库 package.json 未配置可运行的测试脚本"
+                if toolchain == "node"
+                else "未检测到可运行的测试命令"
+            )
             context.state.update(
                 test_command=None,
                 test_exit_code=None,
                 test_output="No supported test runner detected.",
                 test_status="not_run",
-                test_note="未检测到可运行的测试命令",
+                test_note=note,
             )
-            return StepOutcome(output="未检测到可运行的测试命令")
+            return StepOutcome(output=note)
 
         result = self.sandbox.exec_shell(
             test_command,
@@ -855,7 +1386,8 @@ class RepoCheckTemplate:
 
         exit_code = result["data"].get("exit_code")
         test_output = result["data"].get("output") or "(no test output)"
-        if exit_code != 0 and "no module named 'pytest'" in test_output.lower():
+        lower_out = test_output.lower()
+        if exit_code != 0 and "no module named 'pytest'" in lower_out:
             # 依赖装上了但测试工具没就位，不能算仓库测试失败。
             context.state.update(
                 test_command=test_command,
@@ -865,6 +1397,20 @@ class RepoCheckTemplate:
                 test_note="任务虚拟环境里没有 pytest，测试工具没有装好；可以重试一次，或在镜像里预装 pytest",
             )
             return StepOutcome(output="任务虚拟环境里没有 pytest，测试工具没有装好")
+        # pytest 退出码 5 或明确提示 collected 0 items / no test specified：说明仓库没有测试代码，不能误判为“测试失败”
+        if (
+            (toolchain == "python" and (exit_code == 5 or "collected 0 items" in lower_out or "no tests ran" in lower_out))
+            or (toolchain == "node" and ("no test specified" in lower_out or "missing script: \"test\"" in lower_out or "missing script: test" in lower_out))
+        ):
+            note = "仓库中未检测到可执行的测试代码（已扫描根目录及子目录）"
+            context.state.update(
+                test_command=test_command,
+                test_exit_code=exit_code,
+                test_output=test_output,
+                test_status="not_run",
+                test_note=note,
+            )
+            return StepOutcome(output=note)
         if exit_code != 0 and missing_dependency(test_output):
             context.state.update(
                 test_command=test_command,
@@ -885,7 +1431,8 @@ class RepoCheckTemplate:
 
     def _run_unittest_fallback(self, context: TaskContext) -> StepOutcome:
         """沙箱没有 pytest 时改用标准库 unittest，并区分“没跑”与“没通过”。"""
-        command = "cd repo && python -m unittest discover -q"
+        repo_target = self._repo_target_dir(context)
+        command = f"cd {shlex.quote(repo_target)} && python -m unittest discover -q"
         result = self.sandbox.exec_shell(
             command,
             task_id=context.task_id,
@@ -949,6 +1496,63 @@ class RepoCheckTemplate:
                 repo_url=str(context.state.get("repo_url") or ""),
             )
 
+    def _run_sandbox_smoke_check(self, context: TaskContext) -> dict:
+        """在沙箱内执行零测试仓库静态与冒烟体检（语法编译、依赖导入探测、配置校验与安全规范）。"""
+        script_path = "_boxpilot_smoke_check.py"
+        out_path = "smoke-check.json"
+        venv_ready = context.state.get("install_state") in {"installed", "cached"}
+        venv_flag = "1" if venv_ready else "0"
+        try:
+            self.sandbox.write_text_file(context.task_id, script_path, _SANDBOX_SMOKE_SCRIPT)
+            py_cmd = (
+                f"[ -x .venv/bin/python ] && .venv/bin/python {script_path} repo {out_path} {venv_flag} "
+                f"|| python3 {script_path} repo {out_path} 0"
+            )
+            self.sandbox.exec_shell(
+                py_cmd,
+                task_id=context.task_id,
+                timeout_s=45,
+                check_exit=False,
+            )
+            file_res = self.sandbox.read_text_file(context.task_id, out_path)
+            if file_res.get("success"):
+                content = str((file_res.get("data") or {}).get("content") or "").strip()
+                if content:
+                    parsed = json.loads(content)
+                    if isinstance(parsed, dict) and parsed.get("available"):
+                        return parsed
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "repo_smoke_check_failed",
+                extra={"task_id": context.task_id, "error": str(exc)[:200]},
+            )
+        return {}
+
+    @staticmethod
+    def _format_smoke_summary(smoke: dict) -> str:
+        """生成一行简明沙箱静态与冒烟体检摘要，供报告总览与对话回复复用。"""
+        if not smoke or not smoke.get("available"):
+            return ""
+        status_map = {"passed": "通过", "warn": "通过（含提醒项）", "failed": "发现错误"}
+        parts = [f"结论：{status_map.get(str(smoke.get('status') or ''), '已完成')}"]
+        py_cnt = int(smoke.get("python_files_checked") or 0)
+        syn_errs = smoke.get("syntax_errors") or []
+        if py_cnt > 0:
+            parts.append(f"Python 语法校验 {py_cnt} 个文件" + (f"（{len(syn_errs)} 处错误）" if syn_errs else "（全部通过）"))
+        json_errs = smoke.get("json_errors") or []
+        if json_errs:
+            parts.append(f"package.json 解析异常 {len(json_errs)} 处")
+        if smoke.get("venv_verified") and int(smoke.get("imports_checked") or 0) > 0:
+            miss = smoke.get("missing_imports") or []
+            if miss:
+                parts.append(f"虚拟环境缺少 {len(miss)} 个导入包（{', '.join(miss[:4])}）")
+            else:
+                parts.append(f"核心第三方导入探测 {smoke['imports_checked']} 项全部就位")
+        sec_cnt = len(smoke.get("secret_risks") or []) + len(smoke.get("committed_env_files") or [])
+        if sec_cnt > 0:
+            parts.append(f"发现 {sec_cnt} 项敏感信息/配置泄露风险")
+        return "；".join(parts)
+
     def _write_check_report(self, context: TaskContext) -> StepOutcome:
         """同时产出机器可读的 JSON 和面向人的 Markdown 报告。"""
         python_version = (
@@ -967,6 +1571,8 @@ class RepoCheckTemplate:
         clone_output = context.state.get("clone_output", "")
         install_state = context.state.get("install_state", "not_requested")
         knowledge = self._collect_repository_knowledge(context)
+        smoke_check = self._run_sandbox_smoke_check(context)
+        smoke_summary = self._format_smoke_summary(smoke_check)
 
         # JSON 只保留结论字段；原始输出放在日志文件里，避免预览时满屏堆栈。
         report = {
@@ -988,13 +1594,19 @@ class RepoCheckTemplate:
             "dependency_source": knowledge.dependency_source,
             "install_state": install_state,
         }
+        if smoke_check:
+            report["smoke_check"] = smoke_check
         report["log_summary"] = parse_test_output(test_output)
         report_text = json.dumps(report, ensure_ascii=False, indent=2)
 
         guidance = {
             "passed": "仓库自带的测试可以在沙箱里跑通。",
             "failed": "测试确实执行了，但有用例失败，请看 test.log 里的失败用例。",
-            "not_run": "仓库里没有找到能直接运行的测试，本次没有得出通过或失败的结论。",
+            "not_run": (
+                "仓库里没有找到能直接运行的测试代码；已自动调用沙箱完成静态语法、依赖与安全冒烟体检，详见下方报告。"
+                if smoke_check
+                else "仓库里没有找到能直接运行的测试，本次没有得出通过或失败的结论。"
+            ),
             "error": "测试命令没有真正跑起来。通常是沙箱环境缺少仓库声明的依赖，或 Python 版本低于仓库要求；这不是“测试失败”，也不代表仓库代码有问题。",
         }[context.state["test_status"]]
         toolchain_labels = {
@@ -1010,9 +1622,11 @@ class RepoCheckTemplate:
             raw_sources.append("- 依赖安装输出：`install.log`")
         install_labels = {
             "not_requested": "未安装（本次未开启依赖安装）",
-            "installed": "已用 uv 安装并写入沙箱复用缓存",
+            "installed": "已用 uv（国内双镜像源）安装并写入沙箱复用缓存",
             "cached": "已命中沙箱预存依赖环境缓存（秒级复用）",
             "no_deps": "仓库未声明依赖（已跳过）",
+            "no_tests": "未检测到测试文件（已跳过依赖安装）",
+            "skipped_heavy": "含重型 AI/GPU 依赖（为防轻量沙箱超时已自动跳过）",
             "version_mismatch": "沙箱没有满足要求的 Python 解释器",
             "failed": "安装失败（详见 install.log）",
             "skipped": "仓库未声明可安装的依赖（已跳过）",
@@ -1027,6 +1641,8 @@ class RepoCheckTemplate:
             ["依赖准备", install_labels.get(install_state, install_state)],
             ["测试命令 / 退出码", f"`{context.state['test_command'] or '未执行'}` / {context.state['test_exit_code'] if context.state['test_exit_code'] is not None else '无'}"],
         ]
+        if smoke_summary:
+            meta_rows.append(["沙箱静态与冒烟体检", smoke_summary])
         if context.state.get("python_installed"):
             meta_rows.append(["解释器准备", "解释器准备：按仓库要求现场安装"])
         if context.state.get("version_relaxed"):
@@ -1043,6 +1659,73 @@ class RepoCheckTemplate:
             "",
             table(["检查项", "结果"], meta_rows),
         ]
+        if smoke_check:
+            eng = smoke_check.get("engineering") or {}
+            syn_errs = smoke_check.get("syntax_errors") or []
+            json_errs = smoke_check.get("json_errors") or []
+            miss_imps = smoke_check.get("missing_imports") or []
+            sec_risks = smoke_check.get("secret_risks") or []
+            env_files = smoke_check.get("committed_env_files") or []
+            hotspots = smoke_check.get("danger_hotspots") or []
+            smoke_rows = [
+                [
+                    "Python 语法与编译校验",
+                    f"已校验 {smoke_check.get('python_files_checked', 0)} 个文件，"
+                    + (f"发现 {len(syn_errs)} 处语法错误" if syn_errs else "全部通过"),
+                ],
+                [
+                    "前端/配置文件校验",
+                    f"发现 {len(json_errs)} 处 JSON 解析错误" if json_errs else "package.json 解析正常（或无前端清单）",
+                ],
+                [
+                    "第三方依赖导入探测",
+                    (
+                        f"已核验 {smoke_check.get('imports_checked', 0)} 个导入包，"
+                        + (f"缺失 {len(miss_imps)} 项：{', '.join(miss_imps[:8])}" if miss_imps else "全部就位")
+                    )
+                    if smoke_check.get("venv_verified")
+                    else f"共识别 {smoke_check.get('imports_checked', 0)} 个第三方导入（未安装虚拟环境，仅静态记录）",
+                ],
+                [
+                    "敏感信息与配置风险",
+                    (
+                        f"发现 {len(sec_risks) + len(env_files)} 处风险"
+                        if (sec_risks or env_files)
+                        else "未检出明显硬编码密钥或误提交 .env 文件"
+                    ),
+                ],
+                [
+                    "工程完备度",
+                    "、".join(
+                        [
+                            f"README({'有' if eng.get('has_readme') else '无'})",
+                            f".gitignore({'有' if eng.get('has_gitignore') else '无'})",
+                            f"依赖锁文件({'有' if eng.get('has_lockfile') else '无'})",
+                            f".env.example({'有' if eng.get('has_env_example') else '无'})",
+                            f"测试目录({'有' if eng.get('has_tests_dir') else '无'})",
+                        ]
+                    ),
+                ],
+            ]
+            sections += [
+                "",
+                "## 沙箱静态与冒烟体检（独立于单元测试）",
+                "",
+                table(["体检维度", "沙箱核验结果"], smoke_rows),
+            ]
+            if syn_errs:
+                sections += ["", "**Python 语法错误明细：**", *[f"- `{e}`" for e in syn_errs[:10]]]
+            if json_errs:
+                sections += ["", "**配置文件错误明细：**", *[f"- `{e}`" for e in json_errs[:6]]]
+            if env_files or sec_risks:
+                sections += [
+                    "",
+                    "**安全风险提示（请人工复核）：**",
+                    *[f"- 仓库中存在疑似环境密钥文件：`{f}`" for f in env_files],
+                    *[f"- 源码疑似包含敏感凭证：`{r}`" for r in sec_risks[:8]],
+                ]
+            if hotspots:
+                sections += ["", "**高危动态执行调用热点（仅供参考）：**", *[f"- `{h}`" for h in hotspots[:6]]]
         if counts or parsed["failure_samples"]:
             sections += ["", "## 二、测试统计与失败线索", ""]
             if counts:
@@ -1085,6 +1768,9 @@ class RepoCheckTemplate:
             "exit_code": context.state["test_exit_code"],
             "knowledge": knowledge.summary(),
         }
+        if smoke_check:
+            base_result["smoke_check"] = smoke_check
+            base_result["smoke_summary"] = smoke_summary
         context.state["repo_check_result"] = base_result
         context.state["project_name"] = knowledge.name or ""
         return StepOutcome(
@@ -1212,6 +1898,7 @@ class RepoCheckTemplate:
 
         base_result.update(
             wiki_status=wiki_out["wiki_status"],
+            wiki_error=wiki_out.get("wiki_error") or "",
             wiki_trace_steps=wiki_out["trace_steps"],
             wiki_citation_passed=bool(cite_report.get("passed", True)),
             wiki_total_files=int(repo_map.get("total_files") or 0),

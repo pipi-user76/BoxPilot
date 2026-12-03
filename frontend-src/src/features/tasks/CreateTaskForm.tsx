@@ -95,6 +95,8 @@ const DEFAULT_INSPECTION_OPTIONS: InspectionOptionsState = {
   description: '',
 };
 
+const OptionalBadge: React.FC = () => <span className="tp-optional-tag">选填</span>;
+
 const BASIC_INSPECTION_CHECKS = ['navigation', 'content', 'images'];
 const ALL_SEVEN_CHECKS = [
   'navigation',
@@ -494,7 +496,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
     if (onDraft) return null;
     return (
     <div className="tp-field">
-      <span className="tp-field-label">标签</span>
+      <span className="tp-field-label">标签 <OptionalBadge /></span>
       <div className="tp-tag-editor">
         <div className="tp-tag-presets">
           {PRESET_TAGS.map((name) => (
@@ -566,7 +568,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
       <section className="tp-form-group">
         <div className="tp-form-group-head">
           <span className="tp-group-index">02</span>
-          <h3>对比维度</h3>
+          <h3>对比维度 <OptionalBadge /></h3>
         </div>
         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 10 }}>
           {PRESET_COMPARE_DIMENSIONS.map((dim) => (
@@ -581,7 +583,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
           ))}
         </div>
         <label className="tp-field">
-          <span className="tp-field-label">补充维度</span>
+          <span className="tp-field-label">补充维度 <OptionalBadge /></span>
           <input
             type="text"
             value={customDimensions}
@@ -770,10 +772,10 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
           <section className="tp-form-group">
             <div className="tp-form-group-head">
               <span className="tp-group-index">02</span>
-              <h3>批量体检（可选）</h3>
+              <h3>批量体检 <OptionalBadge /></h3>
             </div>
             <label className="tp-field">
-              <span className="tp-field-label">批量仓库地址</span>
+              <span className="tp-field-label">批量仓库地址 <OptionalBadge /></span>
               <textarea
                 rows={3}
                 value={batchTargets}
@@ -782,7 +784,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
               />
             </label>
             <label className="tp-field">
-              <span className="tp-field-label">批次名称</span>
+              <span className="tp-field-label">批次名称 <OptionalBadge /></span>
               <input
                 type="text"
                 value={batchName}
@@ -857,15 +859,15 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                 </small>
               </label>
               <label className="tp-field">
-                <span className="tp-field-label">种子网页地址（建议 1–5 个，每行一个）</span>
+                <span className="tp-field-label">种子网页地址（建议 1–5 个，每行一个） <OptionalBadge /></span>
                 <textarea
                   rows={4}
                   value={researchSeedUrls}
                   onChange={(e) => setResearchSeedUrls(e.target.value)}
-                  placeholder={'https://example.com/doc-a\nhttps://example.com/doc-b'}
+                  placeholder={'可留空自动检索，或手动指定来源：\nhttps://example.com/doc-a\nhttps://example.com/doc-b'}
                 />
                 <small className="tp-field-hint">
-                  硬安全护栏：全部链接强制通过 SSRF 校验，最多拓展 2 跳、总计不超过 8 篇来源；若服务端未配置外部搜索接口则需至少提供 1 个公网种子链接。
+                  留空时将自动通过内置公网搜索发现候选来源（也可在服务端配置 Tavily / Serper / Brave 提升覆盖）；全部链接强制通过 SSRF 校验，最多拓展 2 跳、总计不超过 8 篇来源。
                 </small>
               </label>
             </section>
@@ -890,7 +892,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
               <section className="tp-form-group">
                 <div className="tp-form-group-head">
                   <span className="tp-group-index">02</span>
-                  <h3>批量订阅</h3>
+                  <h3>批量订阅 <OptionalBadge /></h3>
                 </div>
                 <button
                   type="button"
@@ -902,7 +904,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                 {batchOpen && (
                   <div style={{ marginTop: 10 }}>
                     <label className="tp-field">
-                      <span className="tp-field-label">批量地址</span>
+                      <span className="tp-field-label">批量地址 <OptionalBadge /></span>
                       <textarea
                         rows={3}
                         value={batchTargets}
@@ -912,7 +914,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                       <small className="tp-field-hint">每个地址单独建一个任务；需要合并报告请切到“多页对比”。</small>
                     </label>
                     <label className="tp-field">
-                      <span className="tp-field-label">批次名称</span>
+                      <span className="tp-field-label">批次名称 <OptionalBadge /></span>
                       <input
                         type="text"
                         value={batchName}
@@ -927,10 +929,10 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
               <section className="tp-form-group">
                 <div className="tp-form-group-head">
                   <span className="tp-group-index">03</span>
-                  <h3>阅读与抽取</h3>
+                  <h3>阅读与抽取 <OptionalBadge /></h3>
                 </div>
                 <label className="tp-field">
-                  <span className="tp-field-label">阅读目标</span>
+                  <span className="tp-field-label">阅读目标 <OptionalBadge /></span>
                   <select value={readingGoal} onChange={(e) => setReadingGoal(e.target.value)}>
                     {READING_GOALS.map(([val, label]) => (
                       <option key={val || 'none'} value={val}>
@@ -941,7 +943,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                 </label>
                 {readingGoal === 'custom' && (
                   <label className="tp-field">
-                    <span className="tp-field-label">自定义目标</span>
+                    <span className="tp-field-label">自定义目标 <OptionalBadge /></span>
                     <textarea
                       rows={2}
                       value={customGoal}
@@ -952,7 +954,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                 )}
 
                 <label className="tp-field">
-                  <span className="tp-field-label">抽取方式</span>
+                  <span className="tp-field-label">抽取方式 <OptionalBadge /></span>
                   <select
                     value={extractionMode}
                     onChange={(e) => setExtractionMode(e.target.value as 'free' | 'fields')}
@@ -1045,10 +1047,10 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
             <section className="tp-form-group">
               <div className="tp-form-group-head">
                 <span className="tp-group-index">02</span>
-                <h3>批次信息</h3>
+                <h3>批次信息 <OptionalBadge /></h3>
               </div>
               <label className="tp-field">
-                <span className="tp-field-label">批次名称</span>
+                <span className="tp-field-label">批次名称 <OptionalBadge /></span>
                 <input
                   type="text"
                   value={batchName}
@@ -1062,10 +1064,10 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
           <section className="tp-form-group">
             <details>
               <summary style={{ cursor: 'pointer', fontWeight: 600, color: 'var(--primary)' }}>
-                展开批量检查多个地址
+                展开批量检查多个地址 <OptionalBadge />
               </summary>
               <label className="tp-field" style={{ marginTop: 10 }}>
-                <span className="tp-field-label">批量地址</span>
+                <span className="tp-field-label">批量地址 <OptionalBadge /></span>
                 <textarea
                   rows={3}
                   value={batchTargets}
@@ -1124,14 +1126,14 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
           <section className="tp-form-group">
             <div className="tp-form-group-head">
               <span className="tp-group-index">04</span>
-              <h3>检查参数</h3>
+              <h3>检查参数 <OptionalBadge /></h3>
             </div>
             <div className="tp-grid-2">
               {inspectionChecks.includes('navigation') && (
                 <div className="tp-card">
                   <h4>{INSPECTION_GOALS.navigation}</h4>
                   <label className="tp-field">
-                    <span className="tp-field-label">预期最终域名</span>
+                    <span className="tp-field-label">预期最终域名 <OptionalBadge /></span>
                     <input
                       type="text"
                       placeholder="例如 example.com"
@@ -1140,7 +1142,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                     />
                   </label>
                   <label className="tp-field">
-                    <span className="tp-field-label">最终地址应包含</span>
+                    <span className="tp-field-label">最终地址应包含 <OptionalBadge /></span>
                     <input
                       type="text"
                       placeholder="可选"
@@ -1163,7 +1165,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                 <div className="tp-card">
                   <h4>{INSPECTION_GOALS.content}</h4>
                   <label className="tp-field">
-                    <span className="tp-field-label">应出现的文字</span>
+                    <span className="tp-field-label">应出现的文字 <OptionalBadge /></span>
                     <input
                       type="text"
                       value={inspectOpts.expected_text}
@@ -1171,7 +1173,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                     />
                   </label>
                   <label className="tp-field">
-                    <span className="tp-field-label">不应出现的文字</span>
+                    <span className="tp-field-label">不应出现的文字 <OptionalBadge /></span>
                     <input
                       type="text"
                       value={inspectOpts.forbidden_text}
@@ -1193,7 +1195,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                     <span>只检查首屏图片</span>
                   </label>
                   <label className="tp-field">
-                    <span className="tp-field-label">忽略图片地址</span>
+                    <span className="tp-field-label">忽略图片地址 <OptionalBadge /></span>
                     <textarea
                       rows={2}
                       placeholder="每行一个包含文字"
@@ -1208,7 +1210,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                 <div className="tp-card">
                   <h4>{INSPECTION_GOALS.console}</h4>
                   <label className="tp-field">
-                    <span className="tp-field-label">禁止出现的错误文字</span>
+                    <span className="tp-field-label">禁止出现的错误文字 <OptionalBadge /></span>
                     <textarea
                       rows={2}
                       value={inspectOpts.forbidden_errors}
@@ -1216,7 +1218,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                     />
                   </label>
                   <label className="tp-field">
-                    <span className="tp-field-label">忽略错误文字</span>
+                    <span className="tp-field-label">忽略错误文字 <OptionalBadge /></span>
                     <textarea
                       rows={2}
                       value={inspectOpts.ignore_errors}
@@ -1230,7 +1232,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                 <div className="tp-card">
                   <h4>{INSPECTION_GOALS.network}</h4>
                   <label className="tp-field">
-                    <span className="tp-field-label">关键接口地址包含</span>
+                    <span className="tp-field-label">关键接口地址包含 <OptionalBadge /></span>
                     <input
                       type="text"
                       placeholder="例如 /api/products"
@@ -1247,7 +1249,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                     <span>要求关键请求必须出现</span>
                   </label>
                   <label className="tp-field">
-                    <span className="tp-field-label">忽略请求地址</span>
+                    <span className="tp-field-label">忽略请求地址 <OptionalBadge /></span>
                     <textarea
                       rows={2}
                       value={inspectOpts.ignore_requests}
@@ -1262,7 +1264,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                   <h4>{INSPECTION_GOALS.responsive}</h4>
                   <p className="tp-note">桌面 1440 × 900；手机 390 × 844。保留两份截图供复核。</p>
                   <label className="tp-field">
-                    <span className="tp-field-label">忽略溢出区域</span>
+                    <span className="tp-field-label">忽略溢出区域 <OptionalBadge /></span>
                     <input
                       type="text"
                       placeholder="CSS 选择器，例如 .carousel"
@@ -1277,7 +1279,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                 <div className="tp-card">
                   <h4>{INSPECTION_GOALS.performance}</h4>
                   <label className="tp-field">
-                    <span className="tp-field-label">测量次数</span>
+                    <span className="tp-field-label">测量次数 <OptionalBadge /></span>
                     <select
                       value={inspectOpts.samples}
                       onChange={(e) => updateInspectOpt('samples', e.target.value)}
@@ -1287,7 +1289,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                     </select>
                   </label>
                   <label className="tp-field">
-                    <span className="tp-field-label">指标</span>
+                    <span className="tp-field-label">指标 <OptionalBadge /></span>
                     <select
                       value={inspectOpts.metric}
                       onChange={(e) => updateInspectOpt('metric', e.target.value)}
@@ -1299,7 +1301,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                     </select>
                   </label>
                   <label className="tp-field">
-                    <span className="tp-field-label">阈值（毫秒）</span>
+                    <span className="tp-field-label">阈值（毫秒） <OptionalBadge /></span>
                     <input
                       type="number"
                       min={0}
@@ -1324,7 +1326,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                     />
                   </label>
                   <label className="tp-field">
-                    <span className="tp-field-label">匹配方式</span>
+                    <span className="tp-field-label">匹配方式 <OptionalBadge /></span>
                     <select
                       value={inspectOpts.title_mode}
                       onChange={(e) => updateInspectOpt('title_mode', e.target.value)}
@@ -1339,11 +1341,11 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
 
             <details style={{ marginTop: 12 }}>
               <summary style={{ cursor: 'pointer', fontSize: 13, color: 'var(--muted)' }}>
-                高级设置
+                高级设置 <OptionalBadge />
               </summary>
               <div className="tp-grid-2" style={{ marginTop: 10 }}>
                 <label className="tp-field">
-                  <span className="tp-field-label">关键区域 CSS 定位</span>
+                  <span className="tp-field-label">关键区域 CSS 定位 <OptionalBadge /></span>
                   <input
                     type="text"
                     value={inspectOpts.selector}
@@ -1351,7 +1353,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                   />
                 </label>
                 <label className="tp-field">
-                  <span className="tp-field-label">预期状态码</span>
+                  <span className="tp-field-label">预期状态码 <OptionalBadge /></span>
                   <input
                     type="text"
                     placeholder="逗号分隔，留空按默认规则"
@@ -1360,7 +1362,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                   />
                 </label>
                 <label className="tp-field">
-                  <span className="tp-field-label">页面与内容等待（秒）</span>
+                  <span className="tp-field-label">页面与内容等待（秒） <OptionalBadge /></span>
                   <input
                     type="number"
                     min={0}
@@ -1370,7 +1372,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                   />
                 </label>
                 <label className="tp-field">
-                  <span className="tp-field-label">异常观察（秒）</span>
+                  <span className="tp-field-label">异常观察（秒） <OptionalBadge /></span>
                   <input
                     type="number"
                     min={0}
@@ -1380,7 +1382,7 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
                   />
                 </label>
                 <label className="tp-field">
-                  <span className="tp-field-label">最多滚动次数</span>
+                  <span className="tp-field-label">最多滚动次数 <OptionalBadge /></span>
                   <input
                     type="number"
                     min={0}
@@ -1396,11 +1398,11 @@ export const CreateTaskForm: React.FC<CreateTaskFormProps> = ({
           <section className="tp-form-group">
             <div className="tp-form-group-head">
               <span className="tp-group-index">05</span>
-              <h3>标签与任务说明</h3>
+              <h3>标签与任务说明 <OptionalBadge /></h3>
             </div>
             {renderTagEditor()}
             <label className="tp-field" style={{ marginTop: 10 }}>
-              <span className="tp-field-label">说明</span>
+              <span className="tp-field-label">说明 <OptionalBadge /></span>
               <input
                 type="text"
                 placeholder="任务说明，可选"

@@ -11,7 +11,6 @@ function renderLogin(initialEntry = '/login.html') {
       <AuthProvider>
         <Routes>
           <Route path="/login.html" element={<LoginPage />} />
-          <Route path="/task_list.html" element={<div>Tasks Destination</div>} />
           <Route path="/work" element={<div>Tasks Destination</div>} />
           <Route path="/kb.html" element={<div>KB Destination</div>} />
         </Routes>

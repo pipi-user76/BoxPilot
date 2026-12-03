@@ -116,6 +116,7 @@ export function RunProgress({
   const rows: ProgressRow[] = [];
   let phase = '识别任务';
   let skill = '';
+  let queueMessage = '';
 
   for (const event of events) {
     const data = event.data;
@@ -150,10 +151,12 @@ export function RunProgress({
         row.duration = Number(data.duration_ms || 0);
       }
       phase = data.ok ? '整理输出' : '工具失败，继续处理';
+      queueMessage = '';
     }
     if (event.event === 'execution_progress') {
       const key = `${data.task_id || 'run'}-${data.step_id || data.stage}`;
       const existing = rows.find((r) => r.key === key);
+      const statusText = String(data.status || 'RUNNING');
       const command =
         typeof data.command === 'string' && data.command.trim()
           ? clip(data.command, 140)
@@ -163,7 +166,7 @@ export function RunProgress({
         text: String(data.message || '执行中'),
         tool: typeof data.stage === 'string' && data.stage ? data.stage : undefined,
         command,
-        status: String(data.status || 'RUNNING'),
+        status: statusText,
         duration: typeof data.duration_ms === 'number' ? data.duration_ms : undefined,
       };
       if (existing) {
@@ -175,6 +178,9 @@ export function RunProgress({
       } else {
         rows.push(row);
       }
+      if (data.stage === 'queue' || statusText === 'QUEUED') {
+        queueMessage = statusText === 'QUEUED' ? row.text : '';
+      }
       phase = row.text;
     }
   }
@@ -183,7 +189,7 @@ export function RunProgress({
   const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
 
   return (
-    <section className="conversation-progress" aria-label="执行过程">
+    <section className={`conversation-progress ${running && queueMessage ? 'is-queued' : ''}`} aria-label="执行过程">
       <div className="conversation-progress-heading">
         {running && <span className="bp-square-spinner" aria-label="执行中" />}
         <strong>{running ? phase : `已完成 ${rows.length} 步操作`}</strong>
@@ -194,6 +200,12 @@ export function RunProgress({
           </time>
         )}
       </div>
+      {running && queueMessage && (
+        <div className="conversation-queue-banner" role="status">
+          <span className="conversation-queue-badge">排队中</span>
+          <span>{queueMessage}</span>
+        </div>
+      )}
       {rows.length > 0 && (
         <details open={running}>
           <summary>{running ? `工具与命令（${rows.length}）` : `调用记录（${rows.length}）`}</summary>

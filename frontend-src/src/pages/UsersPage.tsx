@@ -117,8 +117,8 @@ export const UsersPage: React.FC = () => {
           <h2>仅管理员可访问账号管理</h2>
           <p>当前账号（{currentUser?.username || '未知用户'}）没有管理员权限，无法查看或管理系统用户。</p>
           <div>
-            <Link to="/task_list.html" className="bp-btn primary">
-              返回任务工作台
+            <Link to="/work" className="bp-btn primary">
+              返回工作台
             </Link>
           </div>
         </div>

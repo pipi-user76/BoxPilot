@@ -72,6 +72,98 @@ def _safe_public_urls(urls: list[str], *, limit: int) -> list[str]:
     return out
 
 
+def _unwrap_markdown_fence(text: str) -> str:
+    """剥离模型误包在整篇深度研究报告外层的 ```markdown ... ``` 围栏，避免前端整篇按代码块渲染。"""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    m_open = re.match(r"^```(?:markdown|md)?[ \t]*\r?\n", s, re.I)
+    if m_open:
+        inner = s[m_open.end():]
+        m_close = re.search(r"\r?\n```[ \t]*$", inner)
+        if m_close:
+            candidate = inner[:m_close.start()].strip()
+            if re.search(r"(?m)^#{1,3}\s+", candidate) or len(candidate) >= 120:
+                return candidate
+        elif re.match(r"^```(?:markdown|md)[ \t]*\r?\n", s, re.I):
+            return inner.strip()
+    return s
+
+
+_BLOCKED_TITLE_MARKERS: tuple[str, ...] = (
+    "安全验证",
+    "请进行安全验证",
+    "人机验证",
+    "安全检查",
+    "验证后继续",
+    "访问受限",
+    "登录 - 知乎",
+    "知乎 - 有问题",
+    "just a moment",
+    "attention required",
+    "access denied",
+    "verify you are human",
+    "checking your browser",
+    "403 forbidden",
+    "404 not found",
+    "robot check",
+)
+
+_BLOCKED_BODY_MARKERS: tuple[str, ...] = (
+    "系统监测到您的网络环境存在异常",
+    "请完成安全验证",
+    "请点击下方按钮进行验证",
+    "扫码登录",
+    "登录后查看全文",
+    "请先登录后再",
+    "checking if the site connection is secure",
+    "enable javascript and cookies to continue",
+    "please verify you are a human",
+    "cf-browser-verification",
+)
+
+
+def _detect_blocked_or_shell_page(title: str, markdown: str) -> str:
+    """识别安全验证页、登录墙或空壳正文，返回拦截原因（空字符串表示正文有效）。"""
+    low_title = (title or "").strip().lower()
+    raw_text = re.sub(r"\s+", " ", markdown or "").strip()
+    low_body = raw_text.lower()
+    body_check = re.sub(r"(?i)\b(?:title|content|url\s*source)\s*[:：]", "", raw_text).strip()
+    compact_len = len(re.sub(r"\s+", "", body_check))
+    if compact_len < 12:
+        return "页面未提取到有效正文（可能存在登录墙、反爬或脚本未渲染）"
+    if any(marker in low_title for marker in _BLOCKED_TITLE_MARKERS) and compact_len < 1500:
+        return f"页面触发站点安全验证或登录墙（标题：{title[:40]}），已自动过滤"
+    if compact_len < 1200 and any(marker in low_body for marker in _BLOCKED_BODY_MARKERS):
+        return f"页面为登录墙或反爬验证壳页（标题：{title[:40]}），已自动过滤"
+    return ""
+
+
+def _describe_empty_llm_reason(res: ChatResult | None) -> str:
+    if res is None:
+        return "模型未返回响应"
+    finish = str(getattr(res, "finish_reason", "") or "").strip().lower()
+    raw = getattr(res, "raw", None)
+    has_reasoning = False
+    if isinstance(raw, dict):
+        choices = raw.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            if isinstance(msg, dict):
+                has_reasoning = bool(str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip())
+            if not finish:
+                finish = str(choices[0].get("finish_reason") or "").strip().lower()
+    if finish == "length" and has_reasoning:
+        return "推理模型思考链耗尽输出预算（finish_reason=length）"
+    if finish == "length":
+        return "模型输出触及长度上限被截断（finish_reason=length）"
+    if finish in {"content_filter", "safety", "recitation"}:
+        return f"模型响应被安全策略拦截（finish_reason={finish}）"
+    if finish:
+        return f"研究报告为空（finish_reason={finish}）"
+    return "研究报告为空（模型返回空正文）"
+
+
 def _audit_report_citations(report_markdown: str, source_count: int) -> dict[str, Any]:
     refs = sorted({int(m) for m in re.findall(r"\[(\d{1,2})\]", report_markdown or "")})
     valid = [r for r in refs if 1 <= r <= source_count]
@@ -98,10 +190,12 @@ def build_deep_research_graph(
     llm_ready = bool(llm_strong is not None and getattr(llm_strong, "available", lambda: False)())
     search_cli = search_provider or default_search_provider
 
-    def _call_llm(client: LLMClient, msgs: list[dict[str, Any]], max_tokens: int = 1600) -> ChatResult:
+    def _call_llm(client: LLMClient, msgs: list[dict[str, Any]], max_tokens: int | None = None) -> ChatResult:
+        out_tokens = max_tokens if max_tokens is not None else max(4096, int(getattr(settings, "AGENT_MAX_OUTPUT_TOKENS", 8192)))
+        req_timeout = max(120, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 240)))
         if hasattr(client, "chat_with_tools"):
-            return client.chat_with_tools(msgs, tools=None, max_tokens=max_tokens, timeout=90)
-        return client.chat(msgs, max_tokens=max_tokens, timeout=90)
+            return client.chat_with_tools(msgs, tools=None, max_tokens=out_tokens, timeout=req_timeout)
+        return client.chat(msgs, max_tokens=out_tokens, timeout=req_timeout)
 
     def plan_research_node(state: DeepResearchState) -> DeepResearchState:
         goal = str(state.get("research_goal") or "").strip()
@@ -172,13 +266,21 @@ def build_deep_research_graph(
                     candidates.append({"url": u, "hop": 0})
                     visited.add(u)
 
-            # 若配置了可插拔搜索源且仍有配额，自动补充候选来源（全量过 url_guard）
-            if search_cli.available() and len(candidates) < max_sources:
+            # 若配置了外部搜索 API 且仍有配额，自动补充候选来源；
+            # 若用户未填任何种子 URL 且未配置商业 API，启用免密钥内置公网搜索兜底（全量过 url_guard）
+            use_api_search = search_cli.available() and len(candidates) < max_sources
+            use_public_search = (not candidates) and (not use_api_search) and callable(getattr(search_cli, "search_public", None))
+            if use_api_search or use_public_search:
                 queries = [str(state.get("research_goal") or "")] + list(state.get("sub_questions") or [])[:2]
                 for q in queries:
                     if len(candidates) >= max_sources:
                         break
-                    for item in search_cli.search(q, max_results=4):
+                    found_items = (
+                        search_cli.search(q, max_results=4)
+                        if use_api_search
+                        else search_cli.search_public(q, max_results=4)
+                    )
+                    for item in found_items:
                         if item.url not in visited and len(candidates) < max_sources:
                             candidates.append({"url": item.url, "hop": 1})
                             visited.add(item.url)
@@ -231,11 +333,11 @@ def build_deep_research_graph(
             md = str(fetched.get("markdown") or "")[: settings.DEEP_RESEARCH_SOURCE_MAX_CHARS]
             cand_links = _safe_public_urls(list(fetched.get("links") or []), limit=8)
             excerpt = re.sub(r"\s+", " ", md).strip()[:500]
-            body_check = re.sub(r"(?i)\b(?:title|content|url\s*source)\s*[:：]", "", excerpt).strip()
-            has_body = len(re.sub(r"\s+", "", body_check)) >= 12
+            blocked_reason = _detect_blocked_or_shell_page(title, md)
+            has_body = not blocked_reason
             err_msg = str(fetched.get("error") or "")
-            if not has_body and not err_msg:
-                err_msg = "页面未提取到有效正文（可能存在登录墙、反爬或脚本未渲染）"
+            if not has_body:
+                err_msg = err_msg or blocked_reason
             return {
                 "fetched_sources": [
                     {
@@ -246,7 +348,7 @@ def build_deep_research_graph(
                         "title": title,
                         "markdown": md if has_body else "",
                         "excerpt": excerpt if has_body else "",
-                        "candidate_links": cand_links,
+                        "candidate_links": cand_links if has_body else [],
                     }
                 ]
             }
@@ -303,6 +405,54 @@ def build_deep_research_graph(
             return rows
 
         if not valid_sources:
+            err_detail = "; ".join(
+                f"{fs.get('url')}: {fs.get('error') or '正文为空'}" for fs in failed_sources[:3]
+            ) or "NO_VALID_SOURCES"
+            if llm_ready and llm_strong is not None:
+                fallback_prompt = (
+                    "本次深度研究未能从外部公网抓取到有效网页正文（可能是无种子网址且当前网络受限，或目标站点存在登录墙/反爬）。\n"
+                    "请基于通用专业知识，围绕以下研究目标与子问题，撰写一份结构清晰、严谨务实的中文 Markdown 研究报告：\n"
+                    "- 严禁虚构具体网页 URL 或编造 [1][2] 网页引用编号；\n"
+                    "- 按以下结构输出：\n"
+                    "  ## 一、核心结论摘要\n"
+                    "  ## 二、分主题深度分析（逐条覆盖研究子问题，给出可落地的工程方法与判断依据）\n"
+                    "  ## 三、方案权衡与实践建议\n"
+                    "  ## 四、需结合一手来源复核的关键点\n\n"
+                    f"研究目标：{goal}\n"
+                    "研究子问题：\n" + "\n".join(f"- {q}" for q in sub_qs)
+                )
+                fallback_msgs = [
+                    {"role": "system", "content": "你是严谨的中文技术研究顾问，诚实区分模型通用知识与实时一手证据，绝不编造外部链接或引用。直接输出纯 Markdown 正文，不要包在 ```markdown 代码块中。"},
+                    {"role": "user", "content": fallback_prompt},
+                ]
+                body = ""
+                for candidate_client in (llm_strong, *( [llm_fast] if (llm_fast is not None and llm_fast is not llm_strong) else [] )):
+                    try:
+                        res = _call_llm(candidate_client, fallback_msgs)
+                        usage = _merge_usage(usage, res.usage)
+                        body = _unwrap_markdown_fence(res.text or "")
+                        if body:
+                            break
+                    except Exception:  # noqa: BLE001
+                        continue
+                if body:
+                    banner = (
+                        f"# 深度研究报告：{goal}\n\n"
+                        "> [!WARNING]\n"
+                        "> **联网降级说明**：本次未能提取到可访问的公网来源正文（未提供种子链接且公网检索受限，或目标站点被拦截），"
+                        "以下报告基于大模型通用知识整理；如需严格一手来源溯源，请补充公开可访问的种子 URL 或配置 `SEARCH_PROVIDER`（Tavily/Serper/Brave）。\n\n"
+                    )
+                    if body.lstrip().startswith("# "):
+                        body = "\n".join(body.splitlines()[1:]).lstrip()
+                    tail = "\n".join(_failed_section())
+                    full_md = banner + body + ("\n" + tail if tail else "") + "\n"
+                    return {
+                        "report_markdown": full_md,
+                        "citation_audit": {"source_count": 0, "cited_indices": [], "invalid_indices": [], "passed": True},
+                        "degraded": True,
+                        "error": f"未获取到可访问公网来源（已基于模型知识生成降级报告）：{err_detail[:180]}",
+                        "token_usage": usage,
+                    }
             lines = [
                 f"# 深度研究报告：{goal}",
                 "",
@@ -314,13 +464,10 @@ def build_deep_research_graph(
                 "",
                 "## 信息缺口与排查建议",
                 "- 若目标站点存在登录墙或强反爬（如部分博客/社区需登录），建议更换可公开访问的技术文档或官方页面链接；",
-                "- 若希望不填网址直接按研究目标自动搜索公网网页，请在 `.env` 中配置 `SEARCH_PROVIDER`（`tavily` / `serper` / `brave`）及 `SEARCH_API_KEY`。",
+                "- 若希望提升免种子检索质量，可在 `.env` 中配置 `SEARCH_PROVIDER`（`tavily` / `serper` / `brave`）及 `SEARCH_API_KEY`。",
                 "",
             ]
-            err_detail = "; ".join(
-                f"{fs.get('url')}: {fs.get('error') or '正文为空'}" for fs in failed_sources[:3]
-            ) or "NO_VALID_SOURCES"
-            return {"report_markdown": "\n".join(lines), "degraded": True, "error": err_detail[:240]}
+            return {"report_markdown": "\n".join(lines), "degraded": True, "error": err_detail[:240], "token_usage": usage}
 
         if not llm_ready or llm_strong is None:
             lines = [
@@ -342,34 +489,79 @@ def build_deep_research_graph(
             return {"report_markdown": "\n".join(lines), "degraded": True, "error": "LLM_NOT_CONFIGURED"}
 
         source_blocks = []
+        concise_blocks = []
         for idx, s in enumerate(valid_sources, start=1):
-            source_blocks.append(f"[{idx}] 标题：{s['title']}\nURL：{s['url']}\n正文节选：\n{s['markdown'][:2200]}")
+            source_blocks.append(f"[{idx}] 标题：{s['title']}\nURL：{s['url']}\n正文节选：\n{s['markdown'][:1500]}")
+            concise_blocks.append(f"[{idx}] {s['title']} ({s['url']})\n{s['markdown'][:900]}")
 
+        src_count = len(valid_sources)
         prompt = (
-            "请基于以下经过安全校验的多源证据，撰写一份专业、易懂、可溯源的中文深度研究报告（Markdown）。\n"
-            "必须严格包含以下结构：\n"
-            "## 一、核心结论摘要（3-5 句结论先行）\n"
-            "## 二、分主题研究分析（围绕研究子问题分节展开，关键观点后必须标注来源编号如 [1] 或 [1][2]）\n"
-            "## 三、多源观点对比与分歧点\n"
-            "## 四、信息缺口与未核实项（如实披露当前资料未能回答的部分，严禁编造）\n"
-            "## 五、参考文献清单（列出 [1]..[N] 标题与 URL）\n\n"
+            "请基于以下多源证据，撰写一份**精炼、好读、结构清晰、可直接扫读**的中文深度研究报告（纯 Markdown 正文）。\n"
+            "排版与篇幅硬性规范：\n"
+            "1) **拒绝大段文字堆砌**：全文控制在 **900–1600 字**；任意自然段不得超过 2–3 句话（≤110 字），优先使用「`- **加粗关键词**：一句话结论 [编号]`」短要点列表和精炼表格；\n"
+            "2) **直接输出纯 Markdown 正文**：严禁把整篇报告包裹在 ```markdown ... ``` 代码块中；\n"
+            f"3) **严格引用边界**：当前共有 {src_count} 篇有效来源，合法编号仅限 [1]–[{src_count}]，严禁出现大于 {src_count} 的编号或编造来源；\n"
+            "4) **必须严格按以下 5 节精简排布**：\n"
+            "   - 开头用引用块 `> **核心结论**：...` 一句话给出总判断；\n"
+            "   - `## 一、核心要点`：仅 3–4 条短要点（每条 1 句话，结论先行）；\n"
+            "   - `## 二、分主题精析`：按子问题分 `###` 小节，每节仅写 1 句导语 + 2–3 条短要点（严禁长篇背景铺陈）；\n"
+            "   - `## 三、方案对比与关键分歧`：用 **1 张精炼 Markdown 表格（≤4 列、≤5 行）**汇总核心对比或分歧点，表格下方最多补 1–2 条短评；\n"
+            "   - `## 四、信息缺口与建议`：仅列 3–4 条最关键的缺口或落地建议（每条 1 句话，不凑数）；\n"
+            f"   - `## 五、参考文献`：紧凑列出 `- [1] [标题](URL)` 至 `[{src_count}]`，严禁把裸 URL 单独换行堆砌。\n\n"
             f"研究目标：{goal}\n"
             f"研究子问题：\n" + "\n".join(f"- {q}" for q in sub_qs) + "\n\n"
             "已采集来源：\n" + "\n\n---\n\n".join(source_blocks)
         )
+        concise_prompt = (
+            f"请直接输出精炼的中文 Markdown 深度研究报告（900–1400 字，严禁大段堆砌与 ```markdown 外层围栏；引用编号仅限 [1]–[{src_count}]），包含：\n"
+            "> **核心结论**：一句话总览\n"
+            "## 一、核心要点（3–4 条短要点）\n"
+            "## 二、分主题精析（每节 2–3 条短要点）\n"
+            "## 三、方案对比与分歧（1 张 ≤4 列对比表）\n"
+            "## 四、信息缺口与建议（3 条短要点）\n"
+            f"## 五、参考文献（`- [1] [标题](URL)` 到 `[{src_count}]`）\n\n"
+            f"研究目标：{goal}\n"
+            "子问题：" + "；".join(sub_qs) + "\n\n"
+            "来源资料：\n" + "\n\n".join(concise_blocks)
+        )
+        sys_msg = {
+            "role": "system",
+            "content": (
+                f"你是擅长高信息密度、精炼排版的中文技术研究编辑。严格基于给定的 {src_count} 篇来源写作，"
+                f"使用短要点与表格呈现，拒绝冗长段落堆砌，关键事实带 [1]–[{src_count}] 引用，直接输出纯 Markdown。"
+            ),
+        }
+        md = ""
+        first_err: Exception | None = None
+        last_res: ChatResult | None = None
         try:
-            res = _call_llm(
-                llm_strong,
-                [
-                    {"role": "system", "content": "你是严谨的行业与技术研究分析师，严格基于给定来源写作，每条事实结论必须带 [编号] 观点级引用。"},
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=2200,
-            )
+            res = _call_llm(llm_strong, [sys_msg, {"role": "user", "content": prompt}])
+            last_res = res
             usage = _merge_usage(usage, res.usage)
-            md = (res.text or "").strip()
+            md = _unwrap_markdown_fence(res.text or "")
+        except Exception as exc:  # noqa: BLE001
+            first_err = exc
+
+        if not md and getattr(first_err, "code", None) != "LLM_NOT_CONFIGURED":
+            recovery_client = (
+                llm_fast
+                if (llm_fast is not None and llm_fast is not llm_strong and getattr(llm_fast, "available", lambda: True)())
+                else llm_strong
+            )
+            try:
+                res2 = _call_llm(recovery_client, [sys_msg, {"role": "user", "content": concise_prompt}])
+                last_res = res2
+                usage = _merge_usage(usage, res2.usage)
+                md = _unwrap_markdown_fence(res2.text or "")
+            except Exception as exc2:  # noqa: BLE001
+                if first_err is None:
+                    first_err = exc2
+
+        try:
             if not md:
-                raise LLMError("EMPTY_REPORT", "研究报告为空")
+                if first_err is not None:
+                    raise first_err
+                raise LLMError("EMPTY_REPORT", _describe_empty_llm_reason(last_res))
             if failed_sources:
                 md = md.rstrip() + "\n" + "\n".join(_failed_section()) + "\n"
             return {"report_markdown": md, "degraded": False, "error": "", "token_usage": usage}
@@ -394,7 +586,16 @@ def build_deep_research_graph(
 
     def cite_verify_node(state: DeepResearchState) -> DeepResearchState:
         valid_sources = [s for s in (state.get("fetched_sources") or []) if s.get("ok")]
-        md = state.get("report_markdown") or ""
+        md = _unwrap_markdown_fence(state.get("report_markdown") or "")
+        if valid_sources and not state.get("degraded") and not re.search(r"参考文献|来源清单", md):
+            ref_lines = [
+                "",
+                "## 五、参考文献清单",
+                "",
+                *[f"- [{idx}] [{s['title']}]({s['url']})" for idx, s in enumerate(valid_sources, start=1)],
+                "",
+            ]
+            md = md.rstrip() + "\n" + "\n".join(ref_lines)
         audit = _audit_report_citations(md, len(valid_sources))
         if not audit["passed"]:
             md = md.rstrip() + f"\n\n> 引用核验提示：文中出现超出当前来源范围（1–{len(valid_sources)}）的编号 {audit['invalid_indices']}，请以参考文献清单为准。\n"

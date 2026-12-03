@@ -25,7 +25,7 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
   if (!user) {
     const currentPath = `/ui${location.pathname}${location.search}${location.hash}`;
     const isPlainHome =
-      (location.pathname === '/task_list.html' || location.pathname === '/') &&
+      (location.pathname === '/work' || location.pathname === '/' || location.pathname === '/task_list.html') &&
       !location.search &&
       !location.hash;
     const target = isPlainHome

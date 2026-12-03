@@ -74,101 +74,151 @@ class WebCompareTemplate:
 
     def _collect(self, context: TaskContext) -> StepOutcome:
         pages: list[dict[str, Any]] = []
+        sandbox_lock = context.state.get("_sandbox_lock")
+        use_lightweight = bool(settings.WEB_LIGHTWEIGHT_FETCH and isinstance(self.sandbox, SandboxAdapter))
         for index, url in enumerate(context.state["urls"], start=1):
-            opened = self.sandbox.navigate(url, timeout_s=self.timeout_s)
-            if not opened["success"]:
+            if use_lightweight:
+                from backend.web_fetch import fetch_public_html
+
+                light = fetch_public_html(url, timeout_s=settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS)
+                if light.get("ok"):
+                    body_md = _tidy_markdown(
+                        _absolutize_links(str(light.get("markdown") or ""), str(light.get("url") or url))
+                    )
+                    if len(body_md) >= 20:
+                        pages.append(
+                            {
+                                "url": url,
+                                "index": index,
+                                "title": str(light.get("title") or url).strip() or url,
+                                "text": body_md[:MAX_CHARS_PER_PAGE],
+                                "markdown": body_md,
+                                "words": _count_words(body_md),
+                                "items": [],
+                                "selector": "",
+                                "screenshot": b"",
+                                "extract_mode": str(light.get("extract_mode") or "trafilatura"),
+                            }
+                        )
+                        continue
+                elif light.get("ssrf_blocked"):
+                    pages.append(
+                        {
+                            "url": url,
+                            "index": index,
+                            "title": url,
+                            "text": "",
+                            "markdown": "",
+                            "words": 0,
+                            "items": [],
+                            "selector": "",
+                            "screenshot": b"",
+                            "extract_mode": "none",
+                            "unavailable": True,
+                        }
+                    )
+                    continue
+
+            if sandbox_lock is not None:
+                sandbox_lock.acquire()
+            try:
+                opened = self.sandbox.navigate(url, timeout_s=self.timeout_s)
+                if not opened["success"]:
+                    pages.append(
+                        {
+                            "url": url,
+                            "index": index,
+                            "title": url,
+                            "text": "",
+                            "markdown": "",
+                            "words": 0,
+                            "items": [],
+                            "selector": "",
+                            "screenshot": b"",
+                            "extract_mode": "none",
+                            "unavailable": True,
+                        }
+                    )
+                    continue
+                text = self.sandbox.get_page_text()
+                body = ((text.get("data") or {}).get("text") or "") if text["success"] else ""
+                body = re.sub(r"\n{3,}", "\n\n", body).strip()
+                if len(body) < 20:
+                    pages.append(
+                        {
+                            "url": url,
+                            "index": index,
+                            "title": url,
+                            "text": "",
+                            "markdown": "",
+                            "words": 0,
+                            "items": [],
+                            "selector": "",
+                            "screenshot": b"",
+                            "extract_mode": "none",
+                            "unavailable": True,
+                        }
+                    )
+                    continue
+                title = str((opened.get("data") or {}).get("title") or "").strip() or url
+                markdown = ""
+                extract_mode = "none"
+                html_result = (
+                    self.sandbox.get_page_html(settings.EXTRACT_MAX_HTML)
+                    if hasattr(self.sandbox, "get_page_html")
+                    else {"success": False, "data": {}, "error": None}
+                )
+                html = str((html_result.get("data") or {}).get("html") or "") if html_result["success"] else ""
+                if html:
+                    extracted = extract_article(html, url)
+                    markdown = extracted["markdown"]
+                    extract_mode = extracted["mode"]
+                if not markdown:
+                    extracted_page = self.sandbox.get_page_markdown()
+                    if extracted_page["success"]:
+                        markdown = str((extracted_page.get("data") or {}).get("markdown") or "").strip()
+                        extract_mode = "readability" if markdown else "none"
+                if markdown:
+                    markdown = _tidy_markdown(_absolutize_links(markdown, url))
+                else:
+                    markdown = body
+                    extract_mode = "text"
+                items: list[dict[str, str]] = []
+                selector = ""
+                found = self.sandbox.evaluate(_ITEM_SCRIPT)
+                if found["success"] and isinstance(found.get("data"), dict):
+                    raw_items = [
+                        item
+                        for item in found["data"].get("items", [])
+                        if isinstance(item, dict) and (item.get("title") or item.get("link"))
+                    ]
+                    if len(raw_items) >= 3:
+                        items = raw_items
+                        selector = str(found["data"].get("selector") or "")
+                screenshot = b""
+                shot_dir = pathlib.Path(tempfile.gettempdir()) / "boxpilot-compare"
+                shot = self.sandbox.take_screenshot(shot_dir / f"{context.task_id}-{index}.png")
+                if shot["success"]:
+                    shot_path = pathlib.Path(shot["data"]["path"])
+                    screenshot = shot_path.read_bytes()
+                    shot_path.unlink(missing_ok=True)
                 pages.append(
                     {
                         "url": url,
                         "index": index,
-                        "title": url,
-                        "text": "",
-                        "markdown": "",
-                        "words": 0,
-                        "items": [],
-                        "selector": "",
-                        "screenshot": b"",
-                        "extract_mode": "none",
-                        "unavailable": True,
+                        "title": title,
+                        "text": body[:MAX_CHARS_PER_PAGE],
+                        "markdown": markdown,
+                        "words": _count_words(markdown),
+                        "items": items,
+                        "selector": selector,
+                        "screenshot": screenshot,
+                        "extract_mode": extract_mode,
                     }
                 )
-                continue
-            text = self.sandbox.get_page_text()
-            body = ((text.get("data") or {}).get("text") or "") if text["success"] else ""
-            body = re.sub(r"\n{3,}", "\n\n", body).strip()
-            if len(body) < 20:
-                pages.append(
-                    {
-                        "url": url,
-                        "index": index,
-                        "title": url,
-                        "text": "",
-                        "markdown": "",
-                        "words": 0,
-                        "items": [],
-                        "selector": "",
-                        "screenshot": b"",
-                        "extract_mode": "none",
-                        "unavailable": True,
-                    }
-                )
-                continue
-            title = str((opened.get("data") or {}).get("title") or "").strip() or url
-            markdown = ""
-            extract_mode = "none"
-            html_result = (
-                self.sandbox.get_page_html(settings.EXTRACT_MAX_HTML)
-                if hasattr(self.sandbox, "get_page_html")
-                else {"success": False, "data": {}, "error": None}
-            )
-            html = str((html_result.get("data") or {}).get("html") or "") if html_result["success"] else ""
-            if html:
-                extracted = extract_article(html, url)
-                markdown = extracted["markdown"]
-                extract_mode = extracted["mode"]
-            if not markdown:
-                extracted_page = self.sandbox.get_page_markdown()
-                if extracted_page["success"]:
-                    markdown = str((extracted_page.get("data") or {}).get("markdown") or "").strip()
-                    extract_mode = "readability" if markdown else "none"
-            if markdown:
-                markdown = _tidy_markdown(_absolutize_links(markdown, url))
-            else:
-                markdown = body
-                extract_mode = "text"
-            items: list[dict[str, str]] = []
-            selector = ""
-            found = self.sandbox.evaluate(_ITEM_SCRIPT)
-            if found["success"] and isinstance(found.get("data"), dict):
-                raw_items = [
-                    item
-                    for item in found["data"].get("items", [])
-                    if isinstance(item, dict) and (item.get("title") or item.get("link"))
-                ]
-                if len(raw_items) >= 3:
-                    items = raw_items
-                    selector = str(found["data"].get("selector") or "")
-            screenshot = b""
-            shot_dir = pathlib.Path(tempfile.gettempdir()) / "boxpilot-compare"
-            shot = self.sandbox.take_screenshot(shot_dir / f"{context.task_id}-{index}.png")
-            if shot["success"]:
-                shot_path = pathlib.Path(shot["data"]["path"])
-                screenshot = shot_path.read_bytes()
-                shot_path.unlink(missing_ok=True)
-            pages.append(
-                {
-                    "url": url,
-                    "index": index,
-                    "title": title,
-                    "text": body[:MAX_CHARS_PER_PAGE],
-                    "markdown": markdown,
-                    "words": _count_words(markdown),
-                    "items": items,
-                    "selector": selector,
-                    "screenshot": screenshot,
-                    "extract_mode": extract_mode,
-                }
-            )
+            finally:
+                if sandbox_lock is not None:
+                    sandbox_lock.release()
         usable = [page for page in pages if not page.get("unavailable")]
         if len(usable) < 2:
             raise StepExecutionError(

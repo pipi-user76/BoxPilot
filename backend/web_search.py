@@ -1,9 +1,11 @@
-"""文件职责：可插拔外部搜索适配器（Tavily / Serper / Brave），未配置时优雅降级提示走种子 URL 拓展。"""
+"""文件职责：可插拔外部搜索适配器（Tavily / Serper / Brave），未配置密钥时自动降级到免密钥公网检索（DuckDuckGo / Bing / Wikipedia）。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import html
 import json
+import re
 from typing import Any, Protocol
 import urllib.error
 import urllib.parse
@@ -11,6 +13,26 @@ import urllib.request
 
 from backend.config import settings
 from backend.validation import validate_public_url
+
+_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+# 免密钥公网检索阶段自动避开强反爬/强制登录墙域名，提升有效正文命中率（用户手动输入的种子 URL 不受此限）
+_PUBLIC_SEARCH_BLOCKED_HOSTS: tuple[str, ...] = (
+    "zhihu.com",
+    "xiaohongshu.com",
+    "douyin.com",
+    "weibo.com",
+    "baijiahao.baidu.com",
+    "mp.weixin.qq.com",
+)
+
+
+def _is_login_wall_host(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return any(host == blocked or host.endswith("." + blocked) for blocked in _PUBLIC_SEARCH_BLOCKED_HOSTS)
 
 
 @dataclass(frozen=True)
@@ -34,8 +56,27 @@ class SearchProvider(Protocol):
     def search(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]: ...
 
 
+def _strip_tags(raw: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", raw or "")
+    text = html.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _unwrap_ddg_href(href: str) -> str:
+    raw = html.unescape((href or "").strip())
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    parsed = urllib.parse.urlparse(raw)
+    if "duckduckgo.com" in (parsed.hostname or "").lower() and parsed.path.startswith("/l/"):
+        qs = urllib.parse.parse_qs(parsed.query)
+        target = (qs.get("uddg") or [""])[0]
+        if target:
+            return urllib.parse.unquote(target)
+    return raw
+
+
 class PluggableSearchProvider:
-    """标准库实现的轻量外部搜索客户端，所有返回 URL 均经过 url_guard SSRF 安全过滤。"""
+    """标准库实现的轻量外部搜索客户端；支持商业 API 与免配置公网检索兜底，全部 URL 均经 url_guard 校验。"""
 
     def __init__(
         self,
@@ -43,32 +84,25 @@ class PluggableSearchProvider:
         provider: str | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
-        timeout_s: int = 20,
+        timeout_s: int = 12,
+        enable_public_fallback: bool = True,
     ) -> None:
         self.provider = (provider if provider is not None else settings.SEARCH_PROVIDER).strip().lower()
         self.api_key = (api_key if api_key is not None else settings.SEARCH_API_KEY).strip()
         self.base_url = (base_url if base_url is not None else settings.SEARCH_API_BASE_URL).strip()
         self.timeout_s = timeout_s
+        self.enable_public_fallback = enable_public_fallback
+
+    def has_configured_api(self) -> bool:
+        return bool(self.provider in {"tavily", "serper", "brave"} and self.api_key)
 
     def available(self) -> bool:
-        return bool(self.provider and self.api_key)
+        return self.has_configured_api()
 
-    def search(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]:
-        if not self.available() or not query.strip():
-            return []
-        limit = max(1, min(8, int(max_results)))
-        raw_items: list[SearchResultItem] = []
-        if self.provider == "tavily":
-            raw_items = self._search_tavily(query, limit)
-        elif self.provider == "serper":
-            raw_items = self._search_serper(query, limit)
-        elif self.provider == "brave":
-            raw_items = self._search_brave(query, limit)
-        else:
-            return []
-
+    def _filter_safe(self, raw_items: list[SearchResultItem], limit: int) -> list[SearchResultItem]:
         # 全部外部搜索结果强制通过 SSRF 校验，防止恶意重定向或内网探测
         safe: list[SearchResultItem] = []
+        seen: set[str] = set()
         for item in raw_items:
             if not item.url:
                 continue
@@ -76,20 +110,143 @@ class PluggableSearchProvider:
                 safe_url = validate_public_url(item.url)
             except Exception:  # noqa: BLE001
                 continue
+            if safe_url in seen:
+                continue
+            seen.add(safe_url)
             safe.append(SearchResultItem(title=item.title, url=safe_url, snippet=item.snippet, source=item.source))
             if len(safe) >= limit:
                 break
         return safe
 
+    def search_public(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]:
+        """无种子 URL 且未配置商业搜索 API 时的免密钥公网检索兜底（全量过 url_guard 并避开强登录墙域名）。"""
+        if not self.enable_public_fallback or self.provider in {"none", "off", "disabled"} or not query.strip():
+            return []
+        limit = max(1, min(8, int(max_results)))
+        raw = self._search_public_fallback(query, min(12, limit * 2))
+        open_items = [item for item in raw if not _is_login_wall_host(item.url)]
+        return self._filter_safe(open_items, limit)
+
+    def search(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]:
+        if not self.available() or not query.strip():
+            return []
+        limit = max(1, min(8, int(max_results)))
+        raw_items: list[SearchResultItem] = []
+        try:
+            if self.provider == "tavily":
+                raw_items = self._search_tavily(query, limit)
+            elif self.provider == "serper":
+                raw_items = self._search_serper(query, limit)
+            elif self.provider == "brave":
+                raw_items = self._search_brave(query, limit)
+        except Exception:  # noqa: BLE001
+            raw_items = []
+        return self._filter_safe(raw_items, limit)
+
+    def _get_text(self, url: str, *, headers: dict[str, str] | None = None, timeout: int | None = None) -> str:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": _DEFAULT_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8", **(headers or {})},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout_s) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+
     def _post_json(self, url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", **headers},
+            headers={"Content-Type": "application/json", "User-Agent": _DEFAULT_UA, **headers},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def _search_public_fallback(self, query: str, limit: int) -> list[SearchResultItem]:
+        """免密钥公网检索：依次尝试 DuckDuckGo HTML、Bing 搜索与 Wikipedia OpenSearch。"""
+        items: list[SearchResultItem] = []
+        for fn in (self._search_duckduckgo_html, self._search_bing_html, self._search_wikipedia):
+            if len(items) >= limit:
+                break
+            try:
+                found = fn(query, limit - len(items))
+                items.extend(found)
+            except Exception:  # noqa: BLE001
+                continue
+        return items
+
+    def _search_duckduckgo_html(self, query: str, limit: int) -> list[SearchResultItem]:
+        qs = urllib.parse.urlencode({"q": query})
+        body = self._get_text(f"https://html.duckduckgo.com/html/?{qs}", timeout=min(self.timeout_s, 10))
+        pattern = re.compile(
+            r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+            re.I | re.S,
+        )
+        snippets = re.findall(r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>', body, re.I | re.S)
+        results: list[SearchResultItem] = []
+        for idx, m in enumerate(pattern.finditer(body)):
+            url = _unwrap_ddg_href(m.group(1))
+            title = _strip_tags(m.group(2))[:160]
+            snippet = _strip_tags(snippets[idx])[:320] if idx < len(snippets) else ""
+            if url.startswith(("http://", "https://")) and title:
+                results.append(SearchResultItem(title=title, url=url, snippet=snippet, source="duckduckgo"))
+            if len(results) >= limit:
+                break
+        return results
+
+    def _search_bing_html(self, query: str, limit: int) -> list[SearchResultItem]:
+        qs = urllib.parse.urlencode({"q": query, "count": str(limit + 2)})
+        body = self._get_text(f"https://www.bing.com/search?{qs}", timeout=min(self.timeout_s, 10))
+        results: list[SearchResultItem] = []
+        for block in re.findall(r'<li[^>]+class="b_algo"[^>]*>(.*?)</li>', body, re.I | re.S):
+            m = re.search(r'<h2[^>]*>.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.I | re.S)
+            if not m:
+                continue
+            url = html.unescape(m.group(1).strip())
+            title = _strip_tags(m.group(2))[:160]
+            snip_m = re.search(r"<p[^>]*>(.*?)</p>", block, re.I | re.S)
+            snippet = _strip_tags(snip_m.group(1))[:320] if snip_m else ""
+            if url.startswith(("http://", "https://")) and title:
+                results.append(SearchResultItem(title=title, url=url, snippet=snippet, source="bing"))
+            if len(results) >= limit:
+                break
+        return results
+
+    def _search_wikipedia(self, query: str, limit: int) -> list[SearchResultItem]:
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", query))
+        hosts = ["zh.wikipedia.org", "en.wikipedia.org"] if has_cjk else ["en.wikipedia.org", "zh.wikipedia.org"]
+        results: list[SearchResultItem] = []
+        for host in hosts:
+            if len(results) >= limit:
+                break
+            qs = urllib.parse.urlencode(
+                {
+                    "action": "opensearch",
+                    "search": query[:100],
+                    "limit": str(min(4, limit - len(results))),
+                    "namespace": "0",
+                    "format": "json",
+                }
+            )
+            try:
+                raw = self._get_text(f"https://{host}/w/api.php?{qs}", timeout=min(self.timeout_s, 8))
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list) or len(parsed) < 4:
+                    continue
+                titles, descs, urls = parsed[1], parsed[2], parsed[3]
+                for t, d, u in zip(titles, descs, urls):
+                    if isinstance(u, str) and u.startswith(("http://", "https://")):
+                        results.append(
+                            SearchResultItem(
+                                title=str(t or "")[:160],
+                                url=u.strip(),
+                                snippet=str(d or "")[:320],
+                                source="wikipedia",
+                            )
+                        )
+            except Exception:  # noqa: BLE001
+                continue
+        return results
 
     def _search_tavily(self, query: str, limit: int) -> list[SearchResultItem]:
         url = self.base_url or "https://api.tavily.com/search"
@@ -126,13 +283,8 @@ class PluggableSearchProvider:
     def _search_brave(self, query: str, limit: int) -> list[SearchResultItem]:
         qs = urllib.parse.urlencode({"q": query, "count": limit})
         url = (self.base_url or "https://api.search.brave.com/res/v1/web/search") + f"?{qs}"
-        req = urllib.request.Request(
-            url,
-            headers={"Accept": "application/json", "X-Subscription-Token": self.api_key},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw = self._get_text(url, headers={"Accept": "application/json", "X-Subscription-Token": self.api_key})
+        data = json.loads(raw)
         web = (data.get("web") or {}).get("results") or []
         return [
             SearchResultItem(

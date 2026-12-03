@@ -251,6 +251,8 @@ class ToolRunContext:
     fetched_urls: list[str] = field(default_factory=list)
     workflow_results: dict[str, dict[str, Any]] = field(default_factory=dict)
     progress: Callable[[dict[str, Any]], None] | None = None
+    multi_workflow: bool = False
+    workflow_index: int = 0
 
 
 def _decode_text(data: bytes) -> str:
@@ -817,6 +819,46 @@ class ToolGateway:
             'install.log',
         }
 
+    @staticmethod
+    def _workflow_source_tag(task: Any, fallback_index: int = 0) -> str:
+        """为多网页/多目标工作流产物提炼可读来源短标识，避免出现难以辨认的随机哈希前缀。"""
+        from urllib.parse import urlparse
+
+        summary = (getattr(task, "result", None) or {}).get("summary")
+        if not isinstance(summary, dict):
+            summary = {}
+        params = getattr(task, "params", None) or {}
+        raw_title = str(summary.get("title") or "").strip()
+        if raw_title and not raw_title.lower().startswith(("http://", "https://")):
+            # 去掉常见网站后缀与噪声符号，保留辨识度最高的标题片段
+            cleaned_title = re.split(r"\s*[-_|｜—]\s*(?:CSDN|知乎|掘金|博客园|简书|微信公众号).*$", raw_title, flags=re.I)[0].strip()
+            candidate = cleaned_title or raw_title
+        else:
+            raw_url = str(params.get("url") or params.get("repo_url") or summary.get("url") or "").strip()
+            parsed = urlparse(raw_url) if raw_url else None
+            host = (parsed.hostname or "").removeprefix("www.") if parsed else ""
+            path_segs = [seg for seg in (parsed.path or "").split("/") if seg] if parsed else []
+            if host and path_segs:
+                candidate = f"{host}_{path_segs[-1]}"
+            elif host:
+                candidate = host
+            else:
+                candidate = f"目标{fallback_index}" if fallback_index > 0 else str(getattr(task, "id", ""))[:8]
+
+        safe = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "_", candidate).strip("._-")
+        safe = re.sub(r"_+", "_", safe)[:28].strip("._-")
+        if not safe:
+            safe = f"目标{fallback_index}" if fallback_index > 0 else str(getattr(task, "id", ""))[:8]
+        return safe
+
+    @staticmethod
+    def _with_source_tag(filename: str, source_tag: str) -> str:
+        if filename.lower().endswith(".echarts.json"):
+            return f"{filename[:-13]}--{source_tag}.echarts.json"
+        stem = Path(filename).stem
+        suffix = Path(filename).suffix
+        return f"{stem}--{source_tag}{suffix}"
+
     def _execute_workflow(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
         from backend.models import CreateTaskRequest
         kind = str(args.get('task_type') or '')
@@ -875,8 +917,32 @@ class ToolGateway:
                     return
         watcher = threading.Thread(target=watch_cancel, daemon=True)
         watcher.start()
+        def _on_queue_wait(ahead: int) -> None:
+            if ctx.progress is not None:
+                ctx.progress({
+                    'task_id': task.id,
+                    'step_id': 'sandbox-queue',
+                    'stage': 'queue',
+                    'status': 'QUEUED',
+                    'queue_ahead': ahead,
+                    'message': f'其他会话正在使用沙箱，当前已进入排队（前方 {ahead} 个任务），轮到后将自动执行…',
+                })
+
+        def _on_queue_acquired() -> None:
+            if ctx.progress is not None:
+                ctx.progress({
+                    'task_id': task.id,
+                    'step_id': 'sandbox-queue',
+                    'stage': 'queue',
+                    'status': 'SUCCESS',
+                    'message': '已获取沙箱执行资源，开始执行任务',
+                })
+
         try:
-            runner.run(task.id)
+            try:
+                runner.run(task.id, on_queue_wait=_on_queue_wait, on_queue_acquired=_on_queue_acquired)
+            except TypeError:
+                runner.run(task.id)
         finally:
             finished.set()
             watcher.join(timeout=1)
@@ -889,6 +955,7 @@ class ToolGateway:
         work.mkdir(parents=True, exist_ok=True)
         published = []
         published_names = []
+        source_tag = self._workflow_source_tag(task, ctx.workflow_index)
         for artifact in task.artifacts:
             if not self._should_publish_workflow_artifact(artifact):
                 continue
@@ -898,10 +965,18 @@ class ToolGateway:
                 continue
             if not path.is_file():
                 continue
-            display_name = artifact.filename
+            display_name = (
+                self._with_source_tag(artifact.filename, source_tag)
+                if ctx.multi_workflow
+                else artifact.filename
+            )
             target = work / display_name
             if target.exists():
-                display_name = task.id[:8] + '-' + artifact.filename
+                display_name = self._with_source_tag(artifact.filename, source_tag)
+                target = work / display_name
+            if target.exists():
+                suffix_idx = ctx.workflow_index if ctx.workflow_index > 0 else task.id[:6]
+                display_name = self._with_source_tag(artifact.filename, f"{source_tag}--{suffix_idx}")
                 target = work / display_name
             target.write_bytes(path.read_bytes())
             record = self.workspace.publish_artifact(

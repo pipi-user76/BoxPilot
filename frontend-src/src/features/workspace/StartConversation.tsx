@@ -9,6 +9,41 @@ export const pendingKey = (id: string) => `boxpilot.pending.${id}`;
 
 export const TEXT_DOC_ACCEPT = '.pdf,.txt,.md,.markdown,.csv,.json,.log';
 const TEXT_DOC_EXTS = new Set(['.pdf', '.txt', '.md', '.markdown', '.csv', '.json', '.log']);
+const URL_IN_PROMPT_RE = /https?:\/\/[^\s，。！？、；）】》"'`]+/gi;
+
+export function shouldAutoUnbindCard(cardPrompt: string, currentPrompt: string): boolean {
+  const base = cardPrompt.trim();
+  const curr = currentPrompt.trim();
+  if (!base) return false;
+  if (!curr) return true;
+  if (curr.includes(base)) return false;
+
+  const baseUrls = Array.from(base.matchAll(URL_IN_PROMPT_RE), (m) => m[0].toLowerCase());
+  const currUrls = Array.from(curr.matchAll(URL_IN_PROMPT_RE), (m) => m[0].toLowerCase());
+  if (baseUrls.length > 0) {
+    return !baseUrls.some((u) => currUrls.includes(u));
+  }
+
+  const norm = (s: string) => s.toLowerCase().replace(/[\s，。！？、；：（）()【】《》"'`\-_·:.,!?]+/g, '');
+  const a = norm(base);
+  const b = norm(curr);
+  if (b.length < 6 || a.length < 4) return false;
+  if (b.includes(a) || a.includes(b)) return false;
+
+  const bigrams = (s: string) => {
+    const set = new Set<string>();
+    for (let i = 0; i < s.length - 1; i += 1) set.add(s.slice(i, i + 2));
+    return set;
+  };
+  const setA = bigrams(a);
+  const setB = bigrams(b);
+  if (setA.size === 0) return false;
+  let shared = 0;
+  for (const bg of setA) {
+    if (setB.has(bg)) shared += 1;
+  }
+  return shared / setA.size < 0.25;
+}
 
 export function filterTextFiles(files: File[]): { accepted: File[]; rejected: string[] } {
   const accepted: File[] = [];
@@ -39,6 +74,8 @@ export function StartConversation() {
   const [error, setError] = useState('');
   const [createdId, setCreatedId] = useState('');
   const [card, setCard] = useState<SavedTaskCard | null>(null);
+  const [unboundCard, setUnboundCard] = useState<SavedTaskCard | null>(null);
+  const [keepBoundOverride, setKeepBoundOverride] = useState(false);
   const [uploaded, setUploaded] = useState<Set<number>>(new Set());
   const [allKbs, setAllKbs] = useState<KnowledgeBaseRecord[]>([]);
   const [selectedKbIds, setSelectedKbIds] = useState<string[]>(() =>
@@ -183,7 +220,18 @@ export function StartConversation() {
           placeholder="输入任务目标、问题，或点 + 上传文本资料…"
           value={prompt}
           disabled={busy}
-          onChange={(e) => setPrompt(e.target.value)}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            setPrompt(nextVal);
+            if (card && !createdId && !keepBoundOverride && shouldAutoUnbindCard(card.prompt, nextVal)) {
+              setUnboundCard(card);
+              setCard(null);
+            } else if (card && !createdId && !nextVal.trim()) {
+              setUnboundCard(card);
+              setCard(null);
+              setKeepBoundOverride(false);
+            }
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
@@ -193,10 +241,48 @@ export function StartConversation() {
         />
         {card && (
           <div className="conversation-bound-card">
-            <strong>任务卡片已保存并同步后端</strong>
-            <button type="button" disabled={busy || !!createdId} onClick={() => setCard(null)}>
-              移除
+            <strong>
+              {prompt.trim() && prompt.trim() !== card.prompt.trim()
+                ? '已绑定任务卡片（发送时先执行卡片配置，再结合新提示词解读）'
+                : '任务卡片已保存并同步后端'}
+            </strong>
+            <button
+              type="button"
+              disabled={busy || !!createdId}
+              onClick={() => {
+                setCard(null);
+                setUnboundCard(null);
+                setKeepBoundOverride(false);
+              }}
+            >
+              {prompt.trim() && prompt.trim() !== card.prompt.trim() ? '解除绑定' : '移除'}
             </button>
+          </div>
+        )}
+        {!card && unboundCard && (
+          <div className="conversation-bound-card is-unbound" role="status">
+            <span>检测到提示词目标已变更，已自动解除旧任务卡片绑定，将按当前提示词执行。</span>
+            <div className="conversation-bound-card-actions">
+              <button
+                type="button"
+                disabled={busy || !!createdId}
+                onClick={() => {
+                  setCard(unboundCard);
+                  setUnboundCard(null);
+                  setKeepBoundOverride(true);
+                }}
+              >
+                恢复绑定
+              </button>
+              <button
+                type="button"
+                aria-label="忽略提示"
+                disabled={busy}
+                onClick={() => setUnboundCard(null)}
+              >
+                ×
+              </button>
+            </div>
           </div>
         )}
         {files.length > 0 && (
@@ -306,6 +392,8 @@ export function StartConversation() {
         disabled={busy || !!createdId}
         onConfigured={(next, selectedFiles) => {
           setCard(next);
+          setUnboundCard(null);
+          setKeepBoundOverride(false);
           setPrompt((prev) => (prev.trim() ? prev : next.prompt));
           setFiles((prev) => [...new Set([...prev, ...selectedFiles])]);
           setError('');

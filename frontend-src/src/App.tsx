@@ -5,8 +5,6 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { AppShell } from './components/AppShell';
 import { LoginPage } from './pages/LoginPage';
-import { TasksPage } from './pages/TasksPage';
-import { CreateTaskPage } from './pages/CreateTaskPage';
 import { KbPage } from './pages/KbPage';
 import { SchedulesPage } from './pages/SchedulesPage';
 import { UsersPage } from './pages/UsersPage';
@@ -22,7 +20,7 @@ const WorkspaceRedirect: React.FC = () => {
       return <Navigate to={inner} replace />;
     }
   }
-  return <Navigate to="/task_list.html" replace />;
+  return <Navigate to="/work" replace />;
 };
 
 export const AppRoutes: React.FC = () => (
@@ -41,11 +39,10 @@ export const AppRoutes: React.FC = () => (
       <Route path="/work" element={<WorkHomePage />} />
       <Route path="/workspace.html" element={<WorkspaceRedirect />} />
 
-      <Route path="/task_list.html" element={<TasksPage />} />
-      <Route path="/tasks" element={<TasksPage />} />
-
-      <Route path="/create_task.html" element={<CreateTaskPage />} />
-      <Route path="/create" element={<CreateTaskPage />} />
+      <Route path="/task_list.html" element={<Navigate to="/work" replace />} />
+      <Route path="/tasks" element={<Navigate to="/work" replace />} />
+      <Route path="/create_task.html" element={<Navigate to="/work" replace />} />
+      <Route path="/create" element={<Navigate to="/work" replace />} />
 
       <Route path="/kb.html" element={<KbPage />} />
       <Route path="/kb" element={<KbPage />} />
@@ -74,7 +71,7 @@ export const AppRoutes: React.FC = () => (
       />
     </Route>
 
-    <Route path="*" element={<Navigate to="/task_list.html" replace />} />
+    <Route path="*" element={<Navigate to="/work" replace />} />
   </Routes>
 );
 

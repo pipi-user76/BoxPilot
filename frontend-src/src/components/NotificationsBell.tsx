@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { notificationsApi } from '../api';
+import { useNavigate } from 'react-router-dom';
+import { notificationsApi, workspaceApi } from '../api';
 import type { NotificationRecord } from '../types';
+import { notifySessionsChanged } from './ConversationHistory';
 import './NotificationsBell.css';
 
 const POLL_MS = 30_000;
@@ -15,11 +16,13 @@ function formatNotifyTime(value: string): string {
 }
 
 export const NotificationsBell: React.FC = () => {
+  const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<NotificationRecord[]>([]);
   const [unread, setUnread] = useState(0);
   const [loading, setLoading] = useState(false);
   const [markingAll, setMarkingAll] = useState(false);
+  const [openingId, setOpeningId] = useState<string | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
   const load = useCallback(async (force = false) => {
@@ -111,10 +114,24 @@ export const NotificationsBell: React.FC = () => {
     }
   };
 
-  const handleItemClick = (item: NotificationRecord) => {
-    setOpen(false);
+  const handleItemClick = async (item: NotificationRecord) => {
+    if (openingId) return;
     if (!item.read_at) {
       void markSingleRead(item);
+    }
+    setOpeningId(item.id);
+    try {
+      const res = await workspaceApi.openFromTask(item.task_id);
+      if (res.created) {
+        notifySessionsChanged();
+      }
+      setOpen(false);
+      navigate(`/agent?workspace=${encodeURIComponent(res.workspace_id)}`);
+    } catch {
+      setOpen(false);
+      navigate('/work');
+    } finally {
+      setOpeningId(null);
     }
   };
 
@@ -183,10 +200,11 @@ export const NotificationsBell: React.FC = () => {
                     key={item.id}
                     className={`bp-notify-item bp-notify-row ${item.read_at ? '' : 'is-unread'}`}
                   >
-                    <Link
-                      to={`/task_list.html?task=${encodeURIComponent(item.task_id)}`}
+                    <button
+                      type="button"
                       className="bp-notify-link"
-                      onClick={() => handleItemClick(item)}
+                      disabled={openingId === item.id}
+                      onClick={() => void handleItemClick(item)}
                     >
                       <span className={`bp-notify-kind ${isError ? 'is-error' : 'is-success'}`}>
                         {isError ? '报错' : '完成'}
@@ -196,7 +214,7 @@ export const NotificationsBell: React.FC = () => {
                         {item.body && <small>{item.body}</small>}
                         {timeLabel && <small>{timeLabel}</small>}
                       </span>
-                    </Link>
+                    </button>
                     {!item.read_at && (
                       <button
                         type="button"

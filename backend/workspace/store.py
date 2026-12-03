@@ -337,16 +337,26 @@ class SQLiteWorkspaceStore:
             ws_cols = {row[1] for row in db.execute("PRAGMA table_info(workspaces)").fetchall()}
             if "folder_id" not in ws_cols:
                 db.execute("ALTER TABLE workspaces ADD COLUMN folder_id TEXT")
+            if "schedule_id" not in ws_cols:
+                db.execute("ALTER TABLE workspaces ADD COLUMN schedule_id TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS ws_schedule ON workspaces(schedule_id)")
             db.execute("CREATE TABLE IF NOT EXISTS workspace_wiki_revisions (workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, slug TEXT NOT NULL, revision TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(workspace_id,slug,revision))")
 
     # ---------- Workspaces & Folders ----------
 
     def create_workspace(
-        self, owner_id: str, name: str, description: str = "", *, folder_id: str | None = None
+        self,
+        owner_id: str,
+        name: str,
+        description: str = "",
+        *,
+        folder_id: str | None = None,
+        schedule_id: str | None = None,
     ) -> WorkspaceRecord:
         ws_id = f"ws_{uuid.uuid4().hex[:12]}"
         now = _now_iso()
         clean_folder = (folder_id or "").strip() or None
+        clean_schedule = (schedule_id or "").strip() or None
         with self._connection(write=True) as db:
             if clean_folder:
                 exists = db.execute(
@@ -356,8 +366,8 @@ class SQLiteWorkspaceStore:
                 if exists is None:
                     raise WorkspaceError("FOLDER_NOT_FOUND", "会话文件夹不存在或无权访问", 404)
             db.execute(
-                "INSERT INTO workspaces (id, owner_id, name, description, folder_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (ws_id, owner_id, name.strip(), description.strip(), clean_folder, now, now),
+                "INSERT INTO workspaces (id, owner_id, name, description, folder_id, schedule_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (ws_id, owner_id, name.strip(), description.strip(), clean_folder, clean_schedule, now, now),
             )
         return WorkspaceRecord(
             id=ws_id,
@@ -365,6 +375,7 @@ class SQLiteWorkspaceStore:
             name=name.strip(),
             description=description.strip(),
             folder_id=clean_folder,
+            schedule_id=clean_schedule,
             resource_count=0,
             created_at=_parse_dt(now),
             updated_at=_parse_dt(now),
@@ -384,6 +395,7 @@ class SQLiteWorkspaceStore:
                 name=row["name"],
                 description=row["description"],
                 folder_id=row["folder_id"] if "folder_id" in row.keys() else None,
+                schedule_id=row["schedule_id"] if "schedule_id" in row.keys() else None,
                 resource_count=int(row["res_cnt"] or 0),
                 created_at=_parse_dt(row["created_at"]),
                 updated_at=_parse_dt(row["updated_at"]),
@@ -406,10 +418,62 @@ class SQLiteWorkspaceStore:
             name=row["name"],
             description=row["description"],
             folder_id=row["folder_id"] if "folder_id" in row.keys() else None,
+            schedule_id=row["schedule_id"] if "schedule_id" in row.keys() else None,
             resource_count=int(row["res_cnt"] or 0),
             created_at=_parse_dt(row["created_at"]),
             updated_at=_parse_dt(row["updated_at"]),
         )
+
+    def get_workspace_by_schedule(self, schedule_id: str) -> WorkspaceRecord | None:
+        with self._connection() as db:
+            row = db.execute(
+                """SELECT w.*, (SELECT COUNT(*) FROM workspace_resources r WHERE r.workspace_id = w.id) AS res_cnt
+                   FROM workspaces w WHERE w.schedule_id = ? ORDER BY w.updated_at DESC LIMIT 1""",
+                (schedule_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return WorkspaceRecord(
+            id=row["id"],
+            owner_id=row["owner_id"],
+            name=row["name"],
+            description=row["description"],
+            folder_id=row["folder_id"] if "folder_id" in row.keys() else None,
+            schedule_id=row["schedule_id"] if "schedule_id" in row.keys() else None,
+            resource_count=int(row["res_cnt"] or 0),
+            created_at=_parse_dt(row["created_at"]),
+            updated_at=_parse_dt(row["updated_at"]),
+        )
+
+    def ensure_unique_workspace_name(
+        self, owner_id: str, base_name: str, *, exclude_workspace_id: str | None = None
+    ) -> str:
+        """避免同一用户出现多个完全重名的历史会话：重名时自动追加 (2)、(3) 区分。"""
+        clean = (base_name or "").strip()[:80] or "新会话"
+        with self._connection() as db:
+            if exclude_workspace_id:
+                rows = db.execute(
+                    "SELECT name FROM workspaces WHERE owner_id = ? AND id != ?",
+                    (owner_id, exclude_workspace_id),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT name FROM workspaces WHERE owner_id = ?",
+                    (owner_id,),
+                ).fetchall()
+        existing = {str(r["name"]).strip() for r in rows}
+        if clean not in existing:
+            return clean
+        for idx in range(2, 100):
+            suffix = f" ({idx})"
+            candidate = f"{clean[: 80 - len(suffix)]}{suffix}"
+            if candidate not in existing:
+                return candidate
+        return f"{clean[:70]} ({uuid.uuid4().hex[:4]})"
+
+    def touch_workspace(self, workspace_id: str) -> None:
+        with self._connection(write=True) as db:
+            db.execute("UPDATE workspaces SET updated_at = ? WHERE id = ?", (_now_iso(), workspace_id))
 
     def rename_workspace(self, workspace_id: str, owner_id: str, name: str) -> WorkspaceRecord | None:
         cleaned = name.strip()
@@ -536,6 +600,26 @@ class SQLiteWorkspaceStore:
             return cur.rowcount > 0
 
     # ---------- Resources ----------
+
+    def find_workspace_by_source_task(
+        self, owner_id: str, task_id: str, *, allow_admin: bool = False
+    ) -> str | None:
+        with self._connection() as db:
+            if allow_admin:
+                row = db.execute(
+                    "SELECT r.workspace_id FROM workspace_resources r "
+                    "JOIN workspaces w ON w.id = r.workspace_id "
+                    "WHERE r.source_task_id = ? ORDER BY r.updated_at DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT r.workspace_id FROM workspace_resources r "
+                    "JOIN workspaces w ON w.id = r.workspace_id "
+                    "WHERE r.source_task_id = ? AND w.owner_id = ? ORDER BY r.updated_at DESC LIMIT 1",
+                    (task_id, owner_id),
+                ).fetchone()
+        return str(row["workspace_id"]) if row else None
 
     def find_resource_by_hash(
         self, workspace_id: str, content_hash: str, source_task_id: str | None = None
@@ -1060,9 +1144,17 @@ class WorkspaceService:
         return self.create_workspace(owner_id, "默认云端工作空间", "集中存放文档、任务快照与沙箱分析产物")
 
     def create_workspace(
-        self, owner_id: str, name: str, description: str = "", *, folder_id: str | None = None
+        self,
+        owner_id: str,
+        name: str,
+        description: str = "",
+        *,
+        folder_id: str | None = None,
+        schedule_id: str | None = None,
     ) -> WorkspaceRecord:
-        ws = self.store.create_workspace(owner_id, name, description, folder_id=folder_id)
+        ws = self.store.create_workspace(
+            owner_id, name, description, folder_id=folder_id, schedule_id=schedule_id
+        )
         ws_dir = self.workspace_dir(ws.id)
         (ws_dir / "objects").mkdir(parents=True, exist_ok=True)
         (ws_dir / "resources").mkdir(parents=True, exist_ok=True)
@@ -1382,6 +1474,235 @@ class WorkspaceService:
             source_task_id=task.id,
             brief_override=brief,
         )
+
+    @staticmethod
+    def _format_schedule_workspace_name(schedule_name: str) -> str:
+        clean = (schedule_name or "").strip() or "定时任务"
+        if clean.startswith("【定时】"):
+            return clean[:80]
+        return f"【定时】{clean}"[:80]
+
+    def ensure_schedule_workspace(
+        self, schedule_id: str, owner_id: str, schedule_name: str
+    ) -> WorkspaceRecord:
+        """为定时任务获取或创建专属的【定时】历史会话；同一 schedule_id 始终复用同一条会话。"""
+        target_name = self._format_schedule_workspace_name(schedule_name)
+        existing = self.store.get_workspace_by_schedule(schedule_id)
+        if existing is not None:
+            if existing.name != target_name:
+                renamed = self.store.rename_workspace(existing.id, existing.owner_id, target_name)
+                if renamed is not None:
+                    return renamed
+            return existing
+        return self.create_workspace(
+            owner_id,
+            name=target_name,
+            description=f"定时任务 #{schedule_id[:8]} 专属会话（每次执行自动叠放为新一轮成果）",
+            schedule_id=schedule_id,
+        )
+
+    def sync_schedule_run_by_task_id(self, task_id: str) -> WorkspaceRecord | None:
+        """定时任务执行完成后，将本次结果作为新一轮运行与成果叠放到其专属【定时】会话中。"""
+        if self.task_store is None or self.artifact_store is None:
+            return None
+        task = self.task_store.get_task(task_id)
+        if task is None:
+            return None
+        params = task.params or {}
+        schedule_id = str(params.get("_schedule_id") or "").strip()
+        if not schedule_id:
+            return None
+
+        status_val = task.status.value if hasattr(task.status, "value") else str(task.status)
+        if status_val not in {"SUCCESS", "FAILED", "TIMEOUT"}:
+            return None
+
+        schedule = self.task_store.get_schedule(schedule_id)
+        owner_id = task.owner_id or (schedule.owner_id if schedule else None) or "local"
+        sched_name = schedule.name if schedule else f"定时任务 {schedule_id[:8]}"
+        ws = self.ensure_schedule_workspace(schedule_id, owner_id, sched_name)
+
+        req_key = f"sched_task_{task.id}"
+        with self.store._connection() as db:
+            already = db.execute(
+                "SELECT run_id FROM agent_run_requests WHERE workspace_id = ? AND request_id = ?",
+                (ws.id, req_key),
+            ).fetchone()
+        if already is not None:
+            return ws
+
+        ts = (task.finished_at or task.created_at or datetime.now(timezone.utc)).astimezone().strftime("%m/%d %H:%M")
+        run = self.store.create_run(
+            ws.id,
+            ws.owner_id,
+            f"【定时】{sched_name}（{ts}）",
+            conversation_id="default",
+            request_id=req_key,
+        )
+
+        try:
+            self.import_from_task(
+                ws.id,
+                ws.owner_id,
+                task.id,
+                allow_admin=True,
+                include_chat=False,
+            )
+        except Exception:
+            pass
+
+        published_names: list[str] = []
+        run_dir = self.workspace_dir(ws.id) / "runs" / run.id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        published_exts = (".md", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".csv")
+        published_whitelist = {"summary.json", "acceptance.json"}
+        for art in list(task.artifacts or []):
+            fname = art.filename or ""
+            lower = fname.lower()
+            if not (lower.endswith(published_exts) or lower.endswith(".echarts.json") or lower in published_whitelist):
+                continue
+            try:
+                src = self.artifact_store.resolve(task.id, fname)
+                if not src.is_file():
+                    continue
+                staged = run_dir / _sanitize_filename(fname, fallback="artifact.txt")
+                staged.write_bytes(src.read_bytes())
+                rec = self.publish_artifact(
+                    workspace_id=ws.id,
+                    run_id=run.id,
+                    owner_id=ws.owner_id,
+                    source_path=staged,
+                    filename=fname,
+                )
+                published_names.append(rec.filename)
+            except Exception:
+                continue
+
+        ok = status_val == "SUCCESS"
+        summary = (task.result or {}).get("summary") if isinstance(task.result, dict) else {}
+        if not isinstance(summary, dict):
+            summary = {}
+        conclusion = str(summary.get("conclusion") or summary.get("message") or "").strip()
+        lines: list[str] = []
+        if ok:
+            lines.append(f"定时任务「{sched_name}」本轮执行完成（任务 `#{task.id[:8]}`）。")
+        else:
+            lines.append(
+                f"定时任务「{sched_name}」本轮执行失败（任务 `#{task.id[:8]}`）：{task.error_message or '请检查配置或网络后重试。'}"
+            )
+        if conclusion:
+            lines.append(f"\n> {conclusion[:400]}")
+        if published_names:
+            lines.append("\n本轮成果已自动交付至右侧面板：" + "、".join(f"`{n}`" for n in published_names))
+
+        self.store.finish_run(
+            run.id,
+            status="succeeded" if ok else "failed",
+            answer="\n".join(lines),
+            activated_skills=[],
+            steps_used=len(task.steps or []),
+            soft_budget_triggered=False,
+            model_used="",
+            token_usage={},
+            evidences=[],
+            error_code=None if ok else (task.error_code or "SCHEDULE_TASK_FAILED"),
+            error_message=None if ok else (task.error_message or "定时任务执行失败"),
+        )
+        self.store.touch_workspace(ws.id)
+        return ws
+
+    def open_workspace_for_task(
+        self,
+        owner_id: str,
+        task_id: str,
+        *,
+        allow_admin: bool = False,
+        include_chat: bool = False,
+    ) -> dict[str, Any]:
+        """定位任务所属的云端工作台会话；定时任务复用【定时】会话，独立历史任务自动导入并发布关键产物。"""
+        if self.task_store is not None:
+            task_probe = self.task_store.get_task(task_id)
+            if task_probe is not None and (task_probe.owner_id == owner_id or allow_admin):
+                sched_id = str((task_probe.params or {}).get("_schedule_id") or "").strip()
+                if sched_id:
+                    existing_sched_ws = self.store.get_workspace_by_schedule(sched_id)
+                    synced = self.sync_schedule_run_by_task_id(task_id)
+                    if synced is not None:
+                        return {"workspace_id": synced.id, "created": existing_sched_ws is None}
+                    if existing_sched_ws is not None:
+                        return {"workspace_id": existing_sched_ws.id, "created": False}
+
+        existing_ws_id = self.store.find_workspace_by_source_task(
+            owner_id, task_id, allow_admin=allow_admin
+        )
+        if existing_ws_id:
+            return {"workspace_id": existing_ws_id, "created": False}
+
+        if self.task_store is None or self.artifact_store is None:
+            raise WorkspaceError("TASK_IMPORT_UNAVAILABLE", "任务存储未初始化", 503)
+        task = self.task_store.get_task(task_id)
+        if task is None or (task.owner_id != owner_id and not allow_admin):
+            raise WorkspaceError("TASK_NOT_FOUND", "任务不存在或无权访问", 404)
+
+        task_type_val = task.task_type.value if hasattr(task.task_type, "value") else str(task.task_type)
+        type_labels = {
+            "WEB_DIGEST": "网页整理",
+            "WEB_COMPARE": "网页对比",
+            "CSV_ANALYSIS": "数据分析",
+            "REPO_CHECK": "代码仓库体检",
+            "WEB_ACCEPTANCE": "网页验收",
+            "MOCK": "任务结果",
+        }
+        params = task.params or {}
+        target = (
+            params.get("csv_filename")
+            or params.get("title")
+            or params.get("repo_url")
+            or params.get("url")
+            or task.id[:8]
+        )
+        if isinstance(params.get("files"), list) and params["files"]:
+            first_file = params["files"][0]
+            if isinstance(first_file, dict) and first_file.get("filename"):
+                target = first_file["filename"]
+        ws_name = f"{type_labels.get(task_type_val, task_type_val)} · {str(target)[:36]}"
+        ws = self.create_workspace(owner_id, name=ws_name, description=f"来源任务 #{task.id[:8]}")
+        self.import_from_task(
+            ws.id,
+            owner_id,
+            task.id,
+            allow_admin=allow_admin,
+            include_chat=include_chat,
+        )
+
+        # 将任务的主要可读产物同步发布到会话成果区，进入工作台后即可直接预览
+        publish_run_id = f"task_{task.id[:10]}"
+        run_dir = self.workspace_dir(ws.id) / "runs" / publish_run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        published_exts = (".md", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".csv")
+        published_names = {"summary.json", "acceptance.json"}
+        for art in list(task.artifacts or []):
+            fname = art.filename or ""
+            lower = fname.lower()
+            if not (lower.endswith(published_exts) or lower.endswith(".echarts.json") or lower in published_names):
+                continue
+            try:
+                src = self.artifact_store.resolve(task.id, fname)
+                if not src.is_file():
+                    continue
+                staged = run_dir / _sanitize_filename(fname, fallback="artifact.txt")
+                staged.write_bytes(src.read_bytes())
+                self.publish_artifact(
+                    workspace_id=ws.id,
+                    run_id=publish_run_id,
+                    owner_id=owner_id,
+                    source_path=staged,
+                    filename=fname,
+                )
+            except Exception:
+                continue
+
+        return {"workspace_id": ws.id, "created": True}
 
     def delete_resource(self, workspace_id: str, owner_id: str, resource_id: str) -> None:
         self.require_workspace(workspace_id, owner_id)

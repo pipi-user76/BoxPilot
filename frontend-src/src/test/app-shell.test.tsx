@@ -47,9 +47,8 @@ function renderShell(initialEntry: string) {
         <Routes>
           <Route path="/login.html" element={<div>Login Page Reached</div>} />
           <Route element={<AppShell />}>
-            <Route path="/task_list.html" element={<div>Tasks Body</div>} />
-            <Route path="/create" element={<div>Create Body</div>} />
-            <Route path="/create_task.html" element={<div>Create Legacy Body</div>} />
+            <Route path="/work" element={<div>Work Body</div>} />
+            <Route path="/agent" element={<div>Agent Body</div>} />
             <Route path="/kb.html" element={<div>KB Body</div>} />
             <Route path="/schedules.html" element={<div>Schedules Body</div>} />
             <Route path="/users.html" element={<div>Users Body</div>} />
@@ -67,13 +66,13 @@ describe('AppShell', () => {
 
   it('hides admin nav for regular members and shows it for admins', async () => {
     mockAuthFetch({ id: 'u2', username: 'bob', is_admin: false });
-    const { unmount } = renderShell('/task_list.html');
+    const { unmount } = renderShell('/work');
 
     expect(await screen.findByText('bob')).toBeInTheDocument();
     expect(screen.getByText('Boxpilot')).toBeInTheDocument();
     expect(await screen.findByRole('link', { name: '最近的数据分析' })).toHaveAttribute('href', '/agent?workspace=ws_recent');
     expect(screen.queryByRole('link', { name: '任务历史' })).not.toBeInTheDocument();
-    expect(screen.getByRole('link', { name: '云端工作台' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '云端工作台' })).toHaveClass('is-active');
     expect(screen.getByRole('link', { name: '知识库' })).toHaveTextContent('知识库');
     expect(screen.getByRole('link', { name: '定时任务' })).toHaveTextContent('定时任务');
     expect(screen.queryByRole('link', { name: '账号管理' })).not.toBeInTheDocument();
@@ -87,12 +86,13 @@ describe('AppShell', () => {
     expect(screen.getByRole('heading', { name: '账号管理' })).toBeInTheDocument();
   });
 
-  it('highlights Tasks rail link and renders "新建任务" title on clean /create path', async () => {
+  it('highlights Cloud Workbench rail link and renders "工作台" title on /agent path', async () => {
     mockAuthFetch({ id: 'u1', username: 'alice', is_admin: true });
-    renderShell('/create');
+    renderShell('/agent');
 
-    expect(await screen.findByText('Create Body')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '新建任务' })).toBeInTheDocument();
+    expect(await screen.findByText('Agent Body')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '工作台' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '云端工作台' })).toHaveClass('is-active');
     expect(screen.queryByRole('link', { name: '任务历史' })).not.toBeInTheDocument();
   });
 

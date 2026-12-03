@@ -13,6 +13,65 @@ export function notifySessionsChanged(
   window.dispatchEvent(new CustomEvent(SESSIONS_CHANGED_EVENT, { detail: session }));
 }
 
+function FolderIcon({ open = false, size = 15 }: { open?: boolean; size?: number }) {
+  return open ? (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3.5 7a2 2 0 0 1 2-2h4.1l2 2.2H18.5a2 2 0 0 1 2 2v1.3" />
+      <path
+        d="M3.5 10.5h17l-1.4 6.9a2 2 0 0 1-2 1.6H5.8a2 2 0 0 1-1.9-1.6l-0.4-6.9z"
+        fill="currentColor"
+        fillOpacity="0.12"
+      />
+    </svg>
+  ) : (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path
+        d="M3.5 7a2 2 0 0 1 2-2h4.1l2 2.2H18.5a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7z"
+        fill="currentColor"
+        fillOpacity="0.1"
+      />
+    </svg>
+  );
+}
+
+function ChevronIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="12"
+      height="12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M6 4l4 4-4 4" />
+    </svg>
+  );
+}
+
 export function ConversationHistory() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -463,11 +522,14 @@ export function ConversationHistory() {
                           }))
                         }
                       >
-                        <span className="bp-chat-folder-caret" aria-hidden="true">
-                          {isExpanded ? '▾' : '▸'}
+                        <span
+                          className={`bp-chat-folder-caret ${isExpanded ? 'is-open' : ''}`}
+                          aria-hidden="true"
+                        >
+                          <ChevronIcon />
                         </span>
                         <span className="bp-chat-folder-icon" aria-hidden="true">
-                          📁
+                          <FolderIcon open={isExpanded} />
                         </span>
                         <span className="bp-chat-folder-name" title={folder.name}>
                           {folder.name}
@@ -833,7 +895,12 @@ export function ConversationHistory() {
                       disabled={moveBusy}
                       onClick={() => void moveSessionToFolder(moveSessionTarget, folder.id)}
                     >
-                      <span>📁 {folder.name}</span>
+                      <span className="bp-folder-move-item-label">
+                        <span className="bp-chat-folder-icon" aria-hidden="true">
+                          <FolderIcon size={15} />
+                        </span>
+                        <span>{folder.name}</span>
+                      </span>
                       {isCurrent && <small>当前所在</small>}
                     </button>
                   );

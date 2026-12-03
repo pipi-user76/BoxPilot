@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { ApiError, schedulesApi } from '../api';
+import { notifySessionsChanged } from '../components/ConversationHistory';
 import type { ScheduleRecord, TaskRecord, TaskType } from '../types';
 import { formatCronRule } from '../features/schedules/cron';
 import { ScheduleHistoryModal } from '../features/schedules/ScheduleHistoryModal';
@@ -73,12 +74,13 @@ function renderStatus(record: ScheduleRecord, lastRun: TaskRecord | null | undef
 }
 
 export const SchedulesPage: React.FC = () => {
-  const navigate = useNavigate();
   const location = useLocation();
+  const navigate = useNavigate();
   const [items, setItems] = useState<ScheduleRecord[]>([]);
   const [lastRuns, setLastRuns] = useState<Record<string, TaskRecord | null>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [search, setSearch] = useState('');
 
   // Modals
@@ -165,11 +167,28 @@ export const SchedulesPage: React.FC = () => {
   const handleRunNow = async (record: ScheduleRecord) => {
     setBusyId(record.id);
     setError('');
+    setNotice('');
     try {
       const task = await schedulesApi.runNow(record.id);
-      navigate(`/task_list.html?task=${encodeURIComponent(task.id)}`);
+      setNotice(`已触发「${record.name}」立即执行（#${task.id.slice(0, 8)}），可在执行历史中查看进度与结果。`);
+      await load();
+      setHistoryTarget(record);
     } catch (err) {
       setError(err instanceof ApiError || err instanceof Error ? err.message : '立即执行失败');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleOpenWorkspace = async (record: ScheduleRecord) => {
+    setBusyId(record.id);
+    setError('');
+    try {
+      const res = await schedulesApi.openWorkspace(record.id);
+      notifySessionsChanged();
+      navigate(`/agent?workspace=${encodeURIComponent(res.workspace_id)}`);
+    } catch (err) {
+      setError(err instanceof ApiError || err instanceof Error ? err.message : '打开定时会话失败');
     } finally {
       setBusyId(null);
     }
@@ -217,6 +236,20 @@ export const SchedulesPage: React.FC = () => {
         {error && (
           <div className="bp-users-banner is-error" role="alert">
             <span>{error}</span>
+          </div>
+        )}
+
+        {notice && (
+          <div className="bp-users-banner is-success" role="status">
+            <span>{notice}</span>
+            <button
+              type="button"
+              className="bp-btn small"
+              aria-label="关闭提示"
+              onClick={() => setNotice('')}
+            >
+              关闭
+            </button>
           </div>
         )}
 
@@ -299,6 +332,14 @@ export const SchedulesPage: React.FC = () => {
                     <button
                       type="button"
                       className="bp-link-btn"
+                      disabled={isBusy}
+                      onClick={() => void handleOpenWorkspace(record)}
+                    >
+                      进入会话
+                    </button>
+                    <button
+                      type="button"
+                      className="bp-link-btn"
                       onClick={() => setHistoryTarget(record)}
                     >
                       历史
@@ -335,6 +376,7 @@ export const SchedulesPage: React.FC = () => {
           onClose={() => setModalOpen(false)}
           onSaved={() => {
             setModalOpen(false);
+            notifySessionsChanged();
             void load();
           }}
         />

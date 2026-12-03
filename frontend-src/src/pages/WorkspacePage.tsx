@@ -38,6 +38,7 @@ type Bundle = {
 type Live = {
   prompt: string;
   runId?: string;
+  replacingRunId?: string;
   events: WorkspaceStreamEvent[];
   error?: string;
   startedAt: number;
@@ -187,7 +188,13 @@ export function WorkspacePage() {
       controllers.current.set(id, controller);
       setLives((prev) => ({
         ...prev,
-        [id]: { prompt, runId: replaceRunId, events: [], startedAt: Date.now() },
+        [id]: {
+          prompt,
+          runId: replaceRunId,
+          replacingRunId: replaceRunId,
+          events: [],
+          startedAt: Date.now(),
+        },
       }));
       if (replaceRunId) {
         setBundles((prev) => {
@@ -503,7 +510,7 @@ export function WorkspacePage() {
           </div>
         )}
         {sortedRuns.map((run) =>
-          live?.runId === run.id ? (
+          live && (live.runId === run.id || live.replacingRunId === run.id) ? (
             <article key={run.id} className="conversation-turn">
               <div className="conversation-user">{live.prompt}</div>
               <RunProgress events={live.events} running startedAt={live.startedAt} />
@@ -565,6 +572,7 @@ export function WorkspacePage() {
                             run.question,
                             crypto.randomUUID(),
                             lastDraftByWorkspace.current.get(activeId),
+                            run.id,
                           )
                         }
                       >
@@ -610,7 +618,7 @@ export function WorkspacePage() {
             </article>
           ),
         )}
-        {live && !sortedRuns.some((r) => r.id === live.runId) && (
+        {live && !sortedRuns.some((r) => r.id === live.runId || r.id === live.replacingRunId) && (
           <article className="conversation-turn">
             <div className="conversation-user">{live.prompt}</div>
             <RunProgress events={live.events} running startedAt={live.startedAt} />

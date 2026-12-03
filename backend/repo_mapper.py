@@ -175,34 +175,103 @@ def _extract_readme_headings(path: Path) -> list[str]:
     return headings
 
 
-def _extract_dependencies(root: Path) -> tuple[str, list[str]]:
-    pyproject = root / "pyproject.toml"
+_SUBPROJECT_PRIORITY = ("backend", "server", "api", "app", "src", "python", "frontend", "frontend-src", "web", "client", "ui")
+
+
+def _parse_pyproject_deps(text: str) -> list[str]:
+    """解析 pyproject.toml 中的依赖清单，兼容含方括号可选扩展如 uvicorn[standard]。"""
+    try:
+        import tomllib
+        data = tomllib.loads(text)
+        out: list[str] = []
+        if isinstance(data, dict):
+            proj = data.get("project")
+            if isinstance(proj, dict) and isinstance(proj.get("dependencies"), list):
+                out.extend(str(item).strip() for item in proj["dependencies"] if isinstance(item, str) and item.strip())
+            poetry = (data.get("tool") or {}).get("poetry") if isinstance(data.get("tool"), dict) else None
+            if not out and isinstance(poetry, dict) and isinstance(poetry.get("dependencies"), dict):
+                out.extend(str(k).strip() for k in poetry["dependencies"].keys() if str(k).lower() != "python")
+        if out:
+            return out
+    except Exception:  # noqa: BLE001
+        pass
+    m = re.search(r'dependencies\s*=\s*\[((?:[^\]"\']|"[^"]*"|\'[^\']*\')*)\]', text, re.S)
+    return re.findall(r'["\']([^"\']+)["\']', m.group(1)) if m else []
+
+
+def _extract_deps_in_dir(target: Path, prefix: str = "") -> tuple[list[str], list[str]]:
+    sources: list[str] = []
+    deps: list[str] = []
+    pyproject = target / "pyproject.toml"
     if pyproject.is_file():
         text = pyproject.read_text(encoding="utf-8", errors="ignore")
-        m = re.search(r"dependencies\s*=\s*\[(.*?)\]", text, re.S)
-        deps = re.findall(r'"([^"]+)"', m.group(1)) if m else []
-        return "pyproject.toml", deps[:40]
-    req = root / "requirements.txt"
+        found = _parse_pyproject_deps(text)
+        sources.append(f"{prefix}pyproject.toml")
+        deps.extend(found)
+    req = target / "requirements.txt"
     if req.is_file():
-        deps = [
+        found = [
             ln.strip()
             for ln in req.read_text(encoding="utf-8", errors="ignore").splitlines()
             if ln.strip() and not ln.strip().startswith(("#", "-"))
         ]
-        return "requirements.txt", deps[:40]
-    pkg = root / "package.json"
+        sources.append(f"{prefix}requirements.txt")
+        deps.extend(found)
+    pkg = target / "package.json"
     if pkg.is_file():
         try:
             data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
         except ValueError:
             data = {}
-        deps = []
         if isinstance(data, dict):
+            found = []
             for k in ("dependencies", "devDependencies"):
                 if isinstance(data.get(k), dict):
-                    deps.extend(str(name) for name in data[k].keys())
-        return "package.json", deps[:40]
-    return "", []
+                    found.extend(str(name) for name in data[k].keys())
+            sources.append(f"{prefix}package.json")
+            deps.extend(found)
+    return sources, deps
+
+
+def _extract_dependencies(root: Path) -> tuple[str, list[str]]:
+    all_sources: list[str] = []
+    all_deps: list[str] = []
+    seen_deps: set[str] = set()
+
+    def _absorb(srcs: list[str], items: list[str]) -> None:
+        for s in srcs:
+            if s not in all_sources:
+                all_sources.append(s)
+        for d in items:
+            if d and d not in seen_deps:
+                seen_deps.add(d)
+                all_deps.append(d)
+
+    root_srcs, root_deps = _extract_deps_in_dir(root, "")
+    _absorb(root_srcs, root_deps)
+
+    # 兼容前后端分离 / Monorepo：自动探测一级子目录中的依赖清单
+    candidates: list[Path] = []
+    seen_dirs: set[str] = set()
+    for name in _SUBPROJECT_PRIORITY:
+        sub = root / name
+        if sub.is_dir() and name not in seen_dirs:
+            seen_dirs.add(name)
+            candidates.append(sub)
+    try:
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and child.name not in seen_dirs and child.name not in IGNORED_DIRS and not child.name.startswith("."):
+                seen_dirs.add(child.name)
+                candidates.append(child)
+    except OSError:
+        pass
+    for sub in candidates:
+        sub_srcs, sub_deps = _extract_deps_in_dir(sub, f"{sub.name}/")
+        _absorb(sub_srcs, sub_deps)
+
+    if not all_sources:
+        return "", []
+    return ", ".join(all_sources[:3]), all_deps[:40]
 
 
 def scan_repository_directory(root: Path, *, max_files: int = 800) -> dict[str, Any]:
@@ -397,25 +466,61 @@ for p in sorted(root.rglob("*")):
     if not noisy and any(m in lr for m in MODELS) and ext in {".py",".ts",".tsx",".js",".go"} and len(core_files) < 40:
         core_files.append(rel)
 
-dep_src, deps = "", []
-if (root / "pyproject.toml").is_file():
-    dep_src = "pyproject.toml"
-    t = (root / "pyproject.toml").read_text(encoding="utf-8", errors="ignore")
-    m = re.search(r"dependencies\s*=\s*\[(.*?)\]", t, re.S)
-    deps = re.findall(r'"([^"]+)"', m.group(1))[:40] if m else []
-elif (root / "requirements.txt").is_file():
-    dep_src = "requirements.txt"
-    deps = [l.strip() for l in (root / "requirements.txt").read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip() and not l.strip().startswith(("#","-"))][:40]
-elif (root / "package.json").is_file():
-    dep_src = "package.json"
-    try:
-        d = json.loads((root / "package.json").read_text(encoding="utf-8", errors="ignore"))
-        for k in ("dependencies","devDependencies"):
-            if isinstance(d.get(k), dict):
-                deps.extend(list(d[k].keys()))
-        deps = deps[:40]
-    except Exception:
-        pass
+def scan_deps_dir(target, prefix=""):
+    srcs, out = [], []
+    if (target / "pyproject.toml").is_file():
+        t = (target / "pyproject.toml").read_text(encoding="utf-8", errors="ignore")
+        srcs.append(prefix + "pyproject.toml")
+        parsed_d = []
+        try:
+            import tomllib
+            data = tomllib.loads(t)
+            proj = data.get("project") if isinstance(data, dict) else None
+            if isinstance(proj, dict) and isinstance(proj.get("dependencies"), list):
+                parsed_d = [str(x).strip() for x in proj["dependencies"] if isinstance(x, str) and x.strip()]
+        except Exception:
+            parsed_d = []
+        if not parsed_d:
+            m = re.search(r'dependencies\s*=\s*\[((?:[^\]"\x27]|"[^"]*"|\x27[^\x27]*\x27)*)\]', t, re.S)
+            parsed_d = re.findall(r'["\x27]([^"\x27]+)["\x27]', m.group(1)) if m else []
+        out.extend(parsed_d)
+    if (target / "requirements.txt").is_file():
+        srcs.append(prefix + "requirements.txt")
+        out.extend([l.strip() for l in (target / "requirements.txt").read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip() and not l.strip().startswith(("#","-"))])
+    if (target / "package.json").is_file():
+        try:
+            d = json.loads((target / "package.json").read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                srcs.append(prefix + "package.json")
+                for k in ("dependencies","devDependencies"):
+                    if isinstance(d.get(k), dict):
+                        out.extend(list(d[k].keys()))
+        except Exception:
+            pass
+    return srcs, out
+
+dep_srcs, deps, seen_d = [], [], set()
+def absorb(ss, dd):
+    for s in ss:
+        if s not in dep_srcs: dep_srcs.append(s)
+    for d in dd:
+        if d and d not in seen_d: seen_d.add(d); deps.append(d)
+
+absorb(*scan_deps_dir(root, ""))
+prio = ("backend","server","api","app","src","python","frontend","frontend-src","web","client","ui")
+cands, seen_c = [], set()
+for nm in prio:
+    p = root / nm
+    if p.is_dir() and nm not in seen_c: seen_c.add(nm); cands.append(p)
+try:
+    for ch in sorted(root.iterdir()):
+        if ch.is_dir() and ch.name not in seen_c and ch.name not in IGNORED and not ch.name.startswith("."):
+            seen_c.add(ch.name); cands.append(ch)
+except Exception:
+    pass
+for sub in cands:
+    absorb(*scan_deps_dir(sub, sub.name + "/"))
+dep_src, deps = ", ".join(dep_srcs[:3]), deps[:40]
 
 payload = {
     "schema_version": 1, "exists": True, "total_files": len(files), "truncated": visited > 800,

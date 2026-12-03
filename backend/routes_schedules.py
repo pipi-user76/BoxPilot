@@ -118,15 +118,22 @@ def create_schedule(payload: ScheduleCreate, request: Request) -> ScheduleRecord
     user = _user(request)
     runner = _runner(request)
     if runner is not None:
-        return runner.create(payload, owner_id=user.id)
-    record = _store(request).create_schedule(
-        payload.task_type,
-        payload.params,
-        payload.cron.strip(),
-        next_run_for(payload.cron, utc_now()),
-        owner_id=user.id,
-        name=payload.name.strip(),
-    )
+        record = runner.create(payload, owner_id=user.id)
+    else:
+        record = _store(request).create_schedule(
+            payload.task_type,
+            payload.params,
+            payload.cron.strip(),
+            next_run_for(payload.cron, utc_now()),
+            owner_id=user.id,
+            name=payload.name.strip(),
+        )
+    ws_service = getattr(request.app.state, "workspace_service", None)
+    if ws_service is not None:
+        try:
+            ws_service.ensure_schedule_workspace(record.id, record.owner_id or user.id, record.name)
+        except Exception:
+            pass
     return record
 
 
@@ -149,6 +156,14 @@ def update_schedule(
     runner = _runner(request)
     if runner is not None:
         runner.sync(updated)
+    ws_service = getattr(request.app.state, "workspace_service", None)
+    if ws_service is not None:
+        try:
+            ws_service.ensure_schedule_workspace(
+                updated.id, updated.owner_id or _user(request).id, updated.name
+            )
+        except Exception:
+            pass
     return updated
 
 
@@ -181,6 +196,14 @@ def edit_schedule(
     runner = _runner(request)
     if runner is not None:
         runner.sync(updated)
+    ws_service = getattr(request.app.state, "workspace_service", None)
+    if ws_service is not None:
+        try:
+            ws_service.ensure_schedule_workspace(
+                updated.id, updated.owner_id or _user(request).id, updated.name
+            )
+        except Exception:
+            pass
     return updated
 
 
@@ -224,3 +247,27 @@ def run_schedule(schedule_id: str, request: Request) -> TaskRecord:
 def schedule_runs(schedule_id: str, request: Request, limit: int = 20) -> list[TaskRecord]:
     _scoped(request, schedule_id)
     return _store(request).schedule_runs(schedule_id, limit=min(max(limit, 1), 100))
+
+
+@router.post("/{schedule_id}/workspace")
+def open_schedule_workspace(schedule_id: str, request: Request) -> dict:
+    """获取或创建该定时任务专属的【定时】历史会话，并补齐近期已完成记录。"""
+    record = _scoped(request, schedule_id)
+    ws_service = getattr(request.app.state, "workspace_service", None)
+    if ws_service is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "WORKSPACE_UNAVAILABLE", "message": "工作空间服务未就绪"},
+        )
+    user = _user(request)
+    ws = ws_service.ensure_schedule_workspace(record.id, record.owner_id or user.id, record.name)
+    # 兼容升级前的历史定时任务执行记录：若最近几次执行尚未入轮次，按时间正序补齐
+    recent_runs = _store(request).schedule_runs(record.id, limit=10)
+    for task in reversed(recent_runs):
+        status_val = task.status.value if hasattr(task.status, "value") else str(task.status)
+        if status_val in {"SUCCESS", "FAILED", "TIMEOUT"}:
+            try:
+                ws_service.sync_schedule_run_by_task_id(task.id)
+            except Exception:
+                continue
+    return {"workspace_id": ws.id, "name": ws.name}

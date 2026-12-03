@@ -6,28 +6,28 @@ BoxPilot 是基于 AIO Sandbox 的轻量任务执行与云端 Agent 协作工作
 
 ## 当前进度
 
-更新日期：**2026-12-03**（V3.3 统一对话工作台与知识闭环版）。
+更新日期：**2026-12-03**（V3.3 统一对话工作台与稳定化升级版）。
 
 近期核心更新：
-- **统一对话工作台与 Skill 确定性快路径**：主入口收敛至多会话对话工作台（`/ui/work` 与 `/ui/agent`），六类能力卡片彻底解耦（网页整理 / 多网页对比 / 深度研究 / 数据分析 / 代码仓库 / 网页验收）；新增自然语言与资料直连确定性快路径（标准 CSV 秒级 0-LLM 出图与结论，其余四类直连确定性执行器），放宽 `AGENT_MAX_OUTPUT_TOKENS=8192` 并修复截断参数识别、Windows `-X utf8` 与 `sources_ro` 扁平映射，彻底解决 ReAct 空转与 Token 超额；支持运行时命令行与工具轨迹、原子立即停止（`■ 停止`）与停止后「▶ 继续执行」、原地「↻ 重新生成」（复用原轮次并清理旧产物与 checkpoint）及操作二次确认弹窗。
-- **单会话成果编排与会话文件夹管理**：右侧成果面板升级为「按轮次 / 按类型」双视图（默认聚焦最新交付），区分主交付物与过程产物，支持同名产物版本叠放、持久化置顶（`★`）与中文化产物命名；左侧历史会话新增即时搜索、AI 自动生成会话标题、置顶「新建会话文件夹」多选分组与单条 `⋯` 菜单（重命名 / 加入文件夹 / 删除）。
-- **知识库 ↔ 工作台双向知识闭环**：新增「默认常驻知识库」（`GET/PUT /kb/defaults`，新建会话自动挂载）、首页提问意图零模型推荐知识库（`GET /kb/recommend`）、工作台置顶定稿一键沉淀入库、已绑定知识库专题 Wiki 总纲自动注入 Agent 系统提示词，以及新增文档自动触发专题 `待更新` 徽标、增量融合 Diff 提案与「去工作台深入分析」直达入口。
-- **代码仓库架构 Wiki 与深度研究稳定性升级**：前端基于内置 ECharts 5.6 矢量 SVG 接管 `mermaid mindmap`，实现水平正交交互式思维导图（`MindmapChart`，支持折叠/缩放/重置/全屏）及暖纸青瓷主题 Mermaid 分层架构图；后端 `repo_mapper.py` 提取源码职责摘要并过滤 `__init__.py` 等噪音，产出精简表格化架构导读；`repo_check.py` 接入沙箱 `UV_CACHE_DIR` 持久化缓存与克隆超时拦截；`deep_research_graph.py` 修复单浏览器标签页并发抓取冲突与空壳正文误判并透出清晰错误诊断。
-- **V3.1 底座与运行加固**：延续 `LangGraph StateGraph + SqliteSaver`（复用 `boxpilot.db`，零新增数据库容器）与 6 项 Agent Harness 防线、L0–L3 四层统一知识空间、6 个内置平台 Skill；React 19 + TypeScript 5.8 + Vite 6 + ECharts 5.6 生产产物构建至 `frontend/dist/` 并由 FastAPI `/ui/` 统一托管；将本地 `data/chroma/` 移出 Git 跟踪以严格贯彻数据隔离规范。
+- **统一入口收敛与界面体验升级**：正式下线旧版独立任务页（`/ui/tasks`、`/ui/create`、`/ui/task_list.html` 等旧路径平滑重定向至统一对话工作台 `/ui/work`），新增 `POST /workspaces/from-task` 接口；侧边栏文件夹图标更换为与青瓷主题一致的线性 SVG 图标并修复超长会话名弹窗错位；6 类能力卡片非必填项清晰标注“选填”；点击「▶ 继续执行」原地复用原轮次；多会话排队等待沙箱时页面实时显示排队提示。
+- **多网页对称命名与定时任务 `【定时】` 会话复用**：批量网页整理统一按 `digest--<标题/域名>.md` / `screenshot--<标题/域名>.png` 对称命名（前端展示 `网页导读 · <标题/域名>`）；定时任务自动创建并复用专属 `【定时】<任务名>` 历史会话，每次执行结果按轮次叠放，并支持从定时任务页和历史弹窗一键跳转。
+- **2C4G60G 轻量网页抓取与沙箱治理**：新增 [backend/web_fetch.py](backend/web_fetch.py)（`httpx` + `trafilatura` + 原始/302 二次 SSRF 校验，`WEB_LIGHTWEIGHT_FETCH=True`），深度研究与多网页对比优先无锁并发直连抓取，仅动态/反爬页按需回退沙箱浏览器，同时释放 LLM 规划与合成阶段的全局沙箱锁；[deploy/bootstrap.sh](deploy/bootstrap.sh) 补齐 `2G Swap`、容器 CPU/内存硬限额与日志轮转，新增 [scripts/cleanup_sandbox.sh](scripts/cleanup_sandbox.sh) 每周自动清理 7 天前沙箱临时目录。
+- **深度研究免密钥公网检索与报告精简排版**：`web_search.py` 未配置商业搜索密钥时自动降级至免密钥公网检索（DuckDuckGo / Bing / Wikipedia，自动避开强登录墙域名并强制 SSRF 校验），无种子 URL 也可按主题直接深研；深度研究报告精简为 900–1600 字高密度结构化排版，配套升级 `markdown.css` 阅读样式。
+- **代码仓库体检全链路稳定化与 LLM 连接加固**：支持前后端分离/Monorepo 一级子目录依赖与测试探测，改用标准库 `tomllib` 解析 `pyproject.toml`（修复可选扩展依赖截断）；无测试仓库自动执行沙箱静态与冒烟体检（Python `ast.parse` 全量语法校验、依赖导入探测、`package.json` 校验与安全扫描）并在对话框显式提醒；接入全栈国内镜像（阿里云 + 清华源 + `registry.npmmirror.com`）、30 分钟沙箱克隆缓存、0.1 秒无测试预检与重型 AI/GPU 依赖熔断（自动跳过 `docling`/`torch`/`transformers` 等 GB 级包），收紧 `REPO_WIKI_MAX_TRACE_STEPS=3`；`llm.py` 升级为 `httpx.Client` 长连接池并支持 `LLM_TRUST_ENV_PROXY` 代理开关。
+- **单会话成果编排与知识库双向闭环**：保留 Skill 确定性快路径（标准 CSV 秒级 0-LLM 出图）、原子停止与原地重新生成（`replace_run_id`）、右侧成果双视图/分层/版本叠放/持久化置顶、AI 智能会话标题与会话文件夹分组、ECharts SVG 交互式思维导图，以及默认常驻知识库、零模型意图推荐、专题 Wiki 总纲自动注入与新增资料过时检测/增量更新提案。
 
 | 模块 | 当前实现 |
 |---|---|
-| 统一对话工作台 `/ui/work`、`/ui/agent` | 自然语言与 6 类解耦能力卡片入口、Skill 确定性快路径、SSE 实时命令行与工具轨迹、立即停止与继续执行、原地重新生成、右侧成果双视图（按轮次/按类型、主/过程分层、版本叠放与持久化置顶）、L0–L3 知识空间与专题 Wiki、左侧会话搜索/AI 智能标题/会话文件夹与 `⋯` 菜单 |
-| 全部任务 `/ui/tasks` | 历史任务列表、状态筛选、服务端搜索与分页、批次筛选、标签、取消、重试、批量删除、产物打包下载及一键转入云端工作空间 |
-| 网页资料整理 `WEB_DIGEST` | 三档模式：① 标准单页导读（去噪正文、截图、导读/目标精读）；② 结构化字段提取；③ 有界深度研究（子问题拆解、串行安全抓取 ≤2 跳/≤8 源、空壳过滤与清晰错误诊断、观点级 `[1][2]` 引用报告；配置 `SEARCH_PROVIDER` 后可免填种子 URL 自动搜索） |
-| 多网页对比 `WEB_COMPARE` | 对 2–10 个地址按维度分析（未填维度可自动建议），报告标注来源并做引用核验，保留各来源正文、截图与结构化条目 |
+| 统一对话工作台 `/ui/work`、`/ui/agent` | 唯一主入口（旧版 `/ui/tasks`、`/ui/create` 自动重定向至 `/ui/work`）；自然语言与 6 类解耦能力卡片、Skill 确定性快路径、SSE 实时命令行/工具轨迹与多会话排队提示、立即停止与原地继续/重生成、右侧成果双视图（按轮次/按类型、主/过程分层、多网页可读命名、版本叠放与持久化置顶）、L0–L3 知识空间与专题 Wiki、左侧会话搜索/AI 智能标题/线性图标会话文件夹与 `⋯` 菜单 |
+| 网页资料整理 `WEB_DIGEST` | 三档模式：① 标准单页导读（去噪正文、截图、多页对称命名）；② 结构化字段提取；③ 有界深度研究（免密钥公网检索兜底或 `SEARCH_PROVIDER` 商业搜索、轻量无锁直连抓取 + 动态页沙箱回退、900–1600 字结构化引用报告） |
+| 多网页对比 `WEB_COMPARE` | 对 2–10 个地址按维度分析（未填维度可自动建议），优先轻量直连抓取并做引用核验，保留各来源正文、截图与结构化条目 |
 | CSV 数据分析 `CSV_ANALYSIS` | 上传 1–5 个 CSV，毫秒级完成确定性全量分析，核心数据结论置顶报告第一点；支持多数据集切换、交互式 ECharts 图表看板、放大与 SVG/PNG 下载、AI 解读与自定义 Python 深入探索 |
-| 代码仓库体检 `REPO_CHECK` | 对允许的仓库主机执行克隆、沙箱持久化依赖缓存（`UV_CACHE_DIR`）安装和预设测试命令，保存报告及失败日志；可选生成轻量 DeepWiki 架构导读（`repo-map.json` + `repo-wiki.md` + `wiki-citations.json`），前端渲染 ECharts 交互式思维导图与分层架构图；支持离线演示 `demo://python` |
+| 代码仓库体检 `REPO_CHECK` | 支持根目录与一级子目录探测、30 分钟沙箱克隆缓存、全栈国内镜像（PyPI 双源 + npmmirror）、0.1 秒无测试预检与重型 AI/GPU 依赖熔断；无测试仓库自动运行沙箱静态与冒烟体检；可选生成轻量 DeepWiki 架构导读（`repo-map.json` + `repo-wiki.md` + `wiki-citations.json`）及 ECharts SVG 交互式思维导图；支持离线演示 `demo://python` |
 | 网页检查与验收 `WEB_ACCEPTANCE` | 支持七类基础检查及可选标题检查、单选或多选目标、批量检查、证据报告、截图与任务 AI 助手；保留旧请求和旧产物兼容 |
 | 知识库 `/ui/kb` | 任务与定稿归档、PDF/TXT/Markdown 上传、文档管理、Chroma 向量与 SQLite FTS5 混合检索、带引用流式问答与导出；支持默认常驻知识库、首页意图推荐、专题 Wiki 总纲自动注入工作台与新增资料过时检测/增量更新提案 |
-| 定时任务与通知 | 五段 cron 规则、立即执行、执行历史和站内通知，调度记录保存在 SQLite |
-| 账号与登录 | 首次创建管理员、账号管理、签名 Cookie、scrypt 密码哈希、任务与工作空间按用户隔离；管理员可查看全部任务 |
-| 执行底座 | 固定步骤、状态流转、串行执行、超时、步骤边界取消、失败重试、产物持久化及 JSON Lines 结构化日志 |
+| 定时任务与通知 `/ui/schedules` | 五段 cron 规则、立即执行、执行历史与站内通知；自动创建并复用 `【定时】<任务名>` 历史会话按轮次叠放成果，支持一键跳转会话 |
+| 账号与登录 `/ui/users`、`/ui/login` | 首次创建管理员、账号管理、签名 Cookie、scrypt 密码哈希、任务与工作空间按用户隔离；管理员可查看全部任务 |
+| 执行底座 | 固定步骤、状态流转、细粒度沙箱锁（释放 LLM 阶段独占锁）、超时、步骤边界取消、失败重试、产物持久化、JSON Lines 结构化日志及每周沙箱目录清理 |
 
 ### 统一分栏与详情关闭
 
@@ -148,14 +148,14 @@ docker exec boxpilot-sandbox sh /home/gem/setup-inspection.sh
 uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-- 统一对话工作台：[http://127.0.0.1:8000/ui/work](http://127.0.0.1:8000/ui/work)（会话页 `/ui/agent`，兼容 `/ui/agent.html`）
-- 历史任务列表：[http://127.0.0.1:8000/ui/tasks](http://127.0.0.1:8000/ui/tasks)（兼容旧路径 `/ui/task_list.html`）
+- 统一对话工作台：[http://127.0.0.1:8000/ui/work](http://127.0.0.1:8000/ui/work)（会话页 `/ui/agent`，旧路径 `/ui/tasks`、`/ui/task_list.html`、`/ui/create` 自动重定向至 `/ui/work`）
 - 知识库：[http://127.0.0.1:8000/ui/kb](http://127.0.0.1:8000/ui/kb)（兼容旧路径 `/ui/kb.html`）
+- 定时任务：[http://127.0.0.1:8000/ui/schedules](http://127.0.0.1:8000/ui/schedules)（兼容旧路径 `/ui/schedules.html`）
 - 登录页：[http://127.0.0.1:8000/ui/login](http://127.0.0.1:8000/ui/login)（兼容旧路径 `/ui/login.html`）
 - API 文档：[http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
 - 健康检查：[http://127.0.0.1:8000/health](http://127.0.0.1:8000/health)
 
-单个功能页使用 `/ui/tasks?type=WEB_DIGEST`（兼容 `/ui/task_list.html?type=WEB_DIGEST`），类型可换成 `CSV_ANALYSIS`、`REPO_CHECK` 或 `WEB_ACCEPTANCE`。仓库已附带最新构建产物 `frontend/dist/`，由后端直接提供托管，日常运行无需额外启动前端服务。
+仓库已附带最新构建产物 `frontend/dist/`，由后端直接提供托管，日常运行无需额外启动前端服务。
 
 ### 6. 前端开发与构建（仅修改 `frontend-src/` 时需要）
 
@@ -193,14 +193,16 @@ uv run python scripts/version_frontend.py
 | `LLM_EMBEDDING_MODEL` | 知识库嵌入模型，必须由当前接口支持 |
 | `KB_LLM_MODEL` | 知识库回答模型，代码默认 `qwen-plus`；使用其他服务商时需改为可用模型或留空复用主模型 |
 | `LLM_TIMEOUT_SECONDS` / `LLM_MAX_RETRIES` | 网关超时与重试；具体功能可能设置更短的请求预算 |
-| `LLM_TEMPERATURE` | 可选，留空时不携带；部分推理模型不接受此参数 |
+| `LLM_TEMPERATURE` / `LLM_TRUST_ENV_PROXY` | 温度可选留空；`LLM_TRUST_ENV_PROXY` 默认 `true`，国内模型受本机系统代理干扰时可设为 `false` 走直连 |
 | `CHROMA_PATH` | 知识库向量持久化目录 |
 | `WORKSPACE_ROOT` / `SKILL_ROOT` | 云端 Agent 工作空间持久化目录（生产建议使用 `/var/lib/boxpilot/data/workspaces`）与内置平台 Skill 目录（默认 `skills/platform`） |
 | `AGENT_USE_LANGGRAPH` / `AGENT_USE_SANDBOX` | 是否启用 LangGraph StateGraph 编排（默认 `true`）及是否将 Agent `exec_python` 切至 AIO Sandbox 容器执行（生产建议 `true`） |
 | `AGENT_LLM_BASE_URL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_MODEL` / `AGENT_FAST_MODEL` | 可选，云端 Agent 独立大小模型路由配置（留空自动复用主 `LLM_*`；仓库架构导读也会自动复用） |
 | `AGENT_MAX_OUTPUT_TOKENS` / `AGENT_RUN_TIMEOUT_SECONDS` | Agent 单轮最大输出 Token（默认 `8192`，避免推理模型截断脚本）与单次运行超时（默认 `240` 秒） |
-| `REPO_CLONE_TIMEOUT_SECONDS` | 代码仓库浅克隆超时时间（默认 `120` 秒，配合沙箱 `UV_CACHE_DIR` 持久化缓存） |
-| `SEARCH_PROVIDER` / `SEARCH_API_KEY` | 可选，有界深度研究外接搜索适配器（`tavily` / `serper` / `brave`；配置后可不填种子 URL 自动搜索，留空则使用种子 URL 拓展） |
+| `REPO_CLONE_TIMEOUT_SECONDS` / `REPO_GITHUB_MIRROR_PREFIX` | 仓库浅克隆超时（默认 `55` 秒，配 30 分钟沙箱缓存）与可选 GitHub 镜像前缀 |
+| `UV_INDEX_URL` / `UV_EXTRA_INDEX_URL` / `NPM_REGISTRY_URL` | 沙箱全栈国内镜像（默认阿里云 + 清华 PyPI 源 + 淘宝 npmmirror，避免海外依赖下载超时） |
+| `WEB_LIGHTWEIGHT_FETCH` / `WEB_LIGHTWEIGHT_TIMEOUT_SECONDS` | 2C4G 轻量抓取开关（默认 `true` / `12` 秒）：静态页直连 `httpx+trafilatura` 无锁抓取，动态/反爬页回退沙箱浏览器 |
+| `SEARCH_PROVIDER` / `SEARCH_API_KEY` | 可选，有界深度研究外接搜索适配器（`tavily` / `serper` / `brave`；留空自动降级免密钥公网检索 DuckDuckGo / Bing / Wikipedia） |
 
 修改 `.env` 或服务器环境文件后重启后端。不要把本机密钥提交到 GitHub；队友部署时需要单独配置同等可用的对话、嵌入模型及权限。
 
@@ -312,8 +314,8 @@ npm.cmd test
 ```
 
 2026-12-03 最新回归记录：
-- **后端**：**249 项测试，248 项通过、1 项真实沙箱集成测试默认跳过**（涵盖 Skill 确定性快路径、Agent 工具截断豁免、原地重生成 `replace_run_id`、原子取消防覆盖、产物置顶、会话文件夹与 AI 智能标题、知识库↔工作台双向联动、LangGraph `SqliteSaver` 持久化、DeepWiki 职责摘要与分层架构图校验、有界 Deep Research 串行安全抓取与空壳过滤、前端资源版本与缓存回归）。默认套件以替身验证业务与接口，不等同于所有外部网站、模型及公网部署均已验证。
-- **前端**：**22 个测试文件、91 项测试全部通过**，覆盖路由与鉴权守卫、统一对话工作台首页与意图推荐、会话文件夹与 `⋯` 菜单、原子停止与继续执行、单会话成果双视图/分层/置顶编排、ECharts SVG 思维导图与 Mermaid 渲染、CSV 看板与网页验收详情、知识库默认设置与专题 Wiki 增量更新、定时任务、账号管理及错误边界。
+- **后端**：**253 项测试，252 项通过、1 项真实沙箱集成测试默认跳过**（涵盖 Skill 确定性快路径、Agent 工具截断豁免、原地重生成 `replace_run_id`、原子取消防覆盖、产物置顶、多网页对称命名、定时任务 `【定时】` 会话复用、会话文件夹与 AI 智能标题、知识库↔工作台双向联动、LangGraph `SqliteSaver` 持久化、仓库一级子目录探测/沙箱静态冒烟/重型 AI 依赖熔断与全栈国内镜像、DeepWiki 职责摘要与分层架构图校验、有界 Deep Research 免密钥公网检索与轻量抓取、前端资源版本与缓存回归）。默认套件以替身验证业务与接口，不等同于所有外部网站、模型及公网部署均已验证。
+- **前端**：**19 个测试文件、73 项测试全部通过**（已清理下线的旧版独立任务页及其 3 个旧测试文件），覆盖路由收敛与鉴权守卫、统一对话工作台首页与意图推荐、多会话排队提示、会话文件夹与 `⋯` 菜单、原子停止与原地继续执行、单会话成果双视图/分层/置顶编排、ECharts SVG 思维导图与 Mermaid 渲染、CSV 看板与网页验收详情、知识库默认设置与专题 Wiki 增量更新、定时任务直达会话、账号管理及错误边界。
 
 真实沙箱冒烟检查：
 
@@ -348,7 +350,7 @@ Remove-Item Env:BOXPILOT_RUN_SANDBOX_TESTS
 | `GET /tasks/artifacts/archive` | 按 `task_ids` 批量打包，最多 50 个任务 |
 | `GET /artifacts/{id}/preview` / `download` | 产物预览与下载 |
 | `/kb`、`/kb/defaults`、`/kb/recommend`、`/kb/{id}/documents`、`/kb/{id}/ask` | 知识库管理、默认常驻知识库配置、零模型意图推荐、文档/专题 Wiki 管理与检索问答 |
-| `/workspaces`、`/workspaces/{id}`、`/auto-title`、`/artifacts/{id}/pin`、`/runs/stream` | 云端 Agent 工作空间、会话重命名/AI 智能标题、产物置顶、原地重生成（`replace_run_id`）、L0 记忆、L2 专题 Wiki 与 LangGraph SSE 运行 |
+| `/workspaces`、`/workspaces/from-task`、`/workspaces/{id}`、`/auto-title`、`/artifacts/{id}/pin`、`/runs/stream` | 云端 Agent 工作空间、历史任务一键转入会话、会话重命名/AI 智能标题、产物置顶、原地重生成（`replace_run_id`）、L0 记忆、L2 专题 Wiki 与 LangGraph SSE 运行 |
 | `/workspace-folders` | 会话文件夹 CRUD（新建分组、添加/移出会话；删除文件夹仅解散分组，不删除对话） |
 | `/schedules`、`/notifications` | 定时任务与站内通知 |
 
@@ -384,7 +386,8 @@ backend/                 FastAPI、配置、存储、任务调度、AI 与 RAG
   knowledge_bridge.py    知识库↔工作台双向桥接（默认库、意图推荐、专题 Wiki 总纲与过时检测）
   repo_mapper.py         代码仓库 0-Token 静态骨架/职责摘要扫描器与引用校验器
   reporting.py           工作台报告与交付封装
-  web_search.py          可插拔外部搜索适配器（Tavily / Serper / Brave）
+  web_fetch.py           轻量静态网页直连抓取器（httpx + trafilatura + 二次 SSRF 校验）
+  web_search.py          可插拔外部搜索适配器（Tavily / Serper / Brave + 免密钥公网检索兜底）
   inspection.py          检查配置、规则判定与报告生成
   inspection_worker.py   沙箱内浏览器观测执行器
 skills/platform/         6 个内置平台 Skill（版本锁定 + SKILL.md）
@@ -392,12 +395,13 @@ frontend-src/            React + TypeScript + Vite 前端源码
   src/api/               类型化后端 API 客户端
   src/components/        AppShell、SplitPane、ConversationHistory、MarkdownContent、MindmapChart、ConfirmDialog、FloatingPanel
   src/features/          workspace（含 ArtifactOrganizer/ArtifactViewer/WorkspaceCsvDashboard）/ tasks / kb / schedules / users
-  src/pages/             页面容器与路由入口（WorkHomePage、WorkspacePage、TasksPage、KbPage 等）
+  src/pages/             页面容器与路由入口（WorkHomePage、WorkspacePage、KbPage、SchedulesPage、UsersPage、LoginPage）
   src/test/              Vitest 前端单元测试
 frontend/                后端托管的前端构建产物目录
   dist/                  Vite 生产构建产物（含 index.html、assets/ 与 version.json）
 scripts/                 初始化、账号、沙箱验证与发布辅助脚本
   setup_inspection_sandbox.sh  新版网页检查运行环境安装
+  cleanup_sandbox.sh          定期清理 7 天前沙箱临时目录（保护磁盘）
   version_frontend.py         生成 frontend/dist/version.json 资源版本
   check_frontend_release.py   校验已部署前端资源一致性
 deploy/                  systemd、初始化脚本与反向代理示例

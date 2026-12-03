@@ -293,6 +293,33 @@ class WorkspaceAgentTest(unittest.TestCase):
             self.assertEqual(imp.status_code, 201)
             self.assertEqual(imp.json()["source_task_id"], task.id)
 
+            # 按任务 ID 定位已有会话（不重复新建）
+            opened_existing = client.post("/workspaces/from-task", json={"task_id": task.id})
+            self.assertEqual(opened_existing.status_code, 200)
+            self.assertEqual(opened_existing.json()["workspace_id"], ws_id)
+            self.assertFalse(opened_existing.json()["created"])
+
+            # 独立/定时任务首次打开时自动创建会话并发布可读产物
+            task2 = store.create_task(TaskType.CSV_ANALYSIS, {"csv_filename": "sales.csv"}, owner_id="local")
+            store.finish_task(task2.id, TaskStatus.SUCCESS, {"summary": {"conclusion": "分析完成"}}, None, None)
+            spec2 = artifacts.write_text(task2.id, "report.md", "# 销售分析\n核心结论\n")
+            store.add_artifact(
+                Artifact(
+                    task_id=task2.id,
+                    filename=spec2.filename,
+                    relative_path=spec2.filename,
+                    content_type=spec2.content_type,
+                    size_bytes=spec2.size_bytes,
+                )
+            )
+            opened_new = client.post("/workspaces/from-task", json={"task_id": task2.id})
+            self.assertEqual(opened_new.status_code, 200)
+            self.assertTrue(opened_new.json()["created"])
+            new_ws_id = opened_new.json()["workspace_id"]
+            self.assertNotEqual(new_ws_id, ws_id)
+            published = client.get(f"/workspaces/{new_ws_id}/artifacts").json()
+            self.assertTrue(any(item["filename"] == "report.md" for item in published))
+
             # 验证 SSE 流式接口
             with client.stream("POST", f"/workspaces/{ws_id}/runs/stream", json={"question": "总结导入的文章"}) as resp:
                 self.assertEqual(resp.status_code, 200)

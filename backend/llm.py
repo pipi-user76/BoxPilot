@@ -11,14 +11,16 @@
 from __future__ import annotations
 
 import http.client
-
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Callable
+
+import httpx
 
 from backend.config import settings
 
@@ -58,16 +60,13 @@ class ChatResult:
 
 
 
-def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
-    """提取模型接口 HTTP 错误响应中的简短原因，方便定位模型名或鉴权问题。"""
-    try:
-        raw = exc.read().decode("utf-8", errors="ignore").strip()
-    except Exception:  # noqa: BLE001
-        return ""
-    if not raw:
+def _extract_error_text(raw: str) -> str:
+    """从错误响应文本中提取简短的 JSON error.message 或摘要。"""
+    text = (raw or "").strip()
+    if not text:
         return ""
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(text)
         if isinstance(parsed, dict):
             err = parsed.get("error")
             if isinstance(err, dict):
@@ -79,7 +78,16 @@ def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
                 return msg[:220]
     except json.JSONDecodeError:
         pass
-    return " ".join(raw.split())[:220]
+    return " ".join(text.split())[:220]
+
+
+def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
+    """提取模型接口 HTTP 错误响应中的简短原因，方便定位模型名或鉴权问题。"""
+    try:
+        raw = exc.read().decode("utf-8", errors="ignore").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    return _extract_error_text(raw)
 
 
 def _loads_json_object(text: str) -> dict[str, Any] | None:
@@ -127,6 +135,28 @@ class LLMClient:
         self.max_retries = settings.LLM_MAX_RETRIES if max_retries is None else max_retries
         self._transport = transport
         self._sleep = sleep
+        self._http_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
+        self._http_trust_env: bool | None = None
+
+    def _get_http_client(self) -> httpx.Client:
+        """懒加载复用的长连接池客户端（HTTP Keep-Alive），显著减少重复 TLS 握手与连接抖动。"""
+        trust_env = bool(getattr(settings, "LLM_TRUST_ENV_PROXY", True))
+        with self._http_lock:
+            if self._http_client is not None and self._http_trust_env == trust_env and not self._http_client.is_closed:
+                return self._http_client
+            if self._http_client is not None:
+                try:
+                    self._http_client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._http_client = httpx.Client(
+                trust_env=trust_env,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60.0),
+                follow_redirects=True,
+            )
+            self._http_trust_env = trust_env
+            return self._http_client
 
     def available(self) -> bool:
         return bool(self.api_key)
@@ -352,6 +382,34 @@ class LLMClient:
         if isinstance(prompt_details, dict) and isinstance(prompt_details.get("cached_tokens"), int):
             usage["cached_tokens"] = int(prompt_details["cached_tokens"])
 
+        # 主模型既没返回正文也没返回工具调用（常见于推理模型思考链耗尽 max_tokens 或聚合网关空包），自动回退备用模型
+        if not content and not parsed_calls:
+            fallback = (settings.LLM_FALLBACK_MODEL or "").strip()
+            if self._transport is None and fallback and fallback != self.model:
+                logger.warning(
+                    "llm_tools_fallback model=%s from=%s reason=empty finish_reason=%s",
+                    fallback,
+                    self.model,
+                    finish_reason or "unknown",
+                )
+                return LLMClient(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    model=fallback,
+                    embedding_model=self.embedding_model,
+                    timeout=self.timeout,
+                    max_retries=self.max_retries,
+                    sleep=self._sleep,
+                ).chat_with_tools(
+                    messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                    retries=retries,
+                )
+
         result = ChatResult(
             text=content,
             model=str(body.get("model") or self.model),
@@ -413,17 +471,36 @@ class LLMClient:
         }
         if settings.LLM_TEMPERATURE is not None:
             payload["temperature"] = settings.LLM_TEMPERATURE
-        request = urllib.request.Request(
-            f"{self.base_url}/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-            method="POST",
-        )
         yielded_any = False
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                for raw in response:
-                    line = raw.decode("utf-8", "ignore").strip()
+            client = self._get_http_client()
+            with client.stream(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                json=payload,
+                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                timeout=self.timeout,
+            ) as response:
+                if response.status_code >= 400:
+                    detail = _extract_error_text(response.read().decode("utf-8", errors="ignore"))
+                    code = "LLM_RATE_LIMITED" if response.status_code == 429 else "LLM_HTTP_ERROR"
+                    fallback = (settings.LLM_FALLBACK_MODEL or "").strip()
+                    if not yielded_any and fallback and fallback != self.model and code == "LLM_HTTP_ERROR":
+                        logger.warning("llm_stream_fallback model=%s from=%s status=%s", fallback, self.model, response.status_code)
+                        yield from LLMClient(
+                            base_url=self.base_url,
+                            api_key=self.api_key,
+                            model=fallback,
+                            embedding_model=self.embedding_model,
+                            timeout=self.timeout,
+                            max_retries=self.max_retries,
+                            sleep=self._sleep,
+                        ).chat_stream_events(messages, max_tokens=max_tokens)
+                        return
+                    suffix = f"（{detail}）" if detail else ""
+                    raise LLMError(code, f"模型服务返回 {response.status_code}{suffix}", status=response.status_code)
+                for raw_line in response.iter_lines():
+                    line = (raw_line or "").strip()
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
@@ -443,32 +520,18 @@ class LLMClient:
                     if piece.get("content"):
                         yielded_any = True
                         yield {"type": "content", "text": piece["content"]}
-        except urllib.error.HTTPError as exc:
-            code = "LLM_RATE_LIMITED" if exc.code == 429 else "LLM_HTTP_ERROR"
-            detail = _extract_http_error_detail(exc)
-            fallback = (settings.LLM_FALLBACK_MODEL or "").strip()
-            if not yielded_any and fallback and fallback != self.model and code == "LLM_HTTP_ERROR":
-                logger.warning("llm_stream_fallback model=%s from=%s status=%s", fallback, self.model, exc.code)
-                yield from LLMClient(
-                    base_url=self.base_url,
-                    api_key=self.api_key,
-                    model=fallback,
-                    embedding_model=self.embedding_model,
-                    timeout=self.timeout,
-                    max_retries=self.max_retries,
-                    sleep=self._sleep,
-                ).chat_stream_events(messages, max_tokens=max_tokens)
-                return
-            suffix = f"（{detail}）" if detail else ""
-            raise LLMError(code, f"模型服务返回 {exc.code}{suffix}", status=exc.code) from exc
-        except TimeoutError as exc:
+        except LLMError:
+            raise
+        except (TimeoutError, httpx.TimeoutException) as exc:
             raise LLMError("LLM_TIMEOUT", "模型调用超时") from exc
-        except urllib.error.URLError as exc:
-            raise LLMError("LLM_UNAVAILABLE", f"无法连接模型服务：{exc.reason}") from exc
-        except (http.client.RemoteDisconnected, ConnectionError) as exc:
-            raise LLMError("LLM_UNAVAILABLE", f"模型连接被中断：{exc}") from exc
-        except (ConnectionError, OSError) as exc:
-            raise LLMError("LLM_UNAVAILABLE", f"模型连接被中断：{exc}") from exc
+        except (httpx.HTTPError, urllib.error.URLError, http.client.RemoteDisconnected, ConnectionError, OSError) as exc:
+            reason = str(exc)
+            if "UNEXPECTED_EOF" in reason or "SSL" in reason.upper():
+                raise LLMError(
+                    "LLM_UNAVAILABLE",
+                    f"无法连接模型服务（TLS 握手被中断：{reason}；若开启了系统代理，可在 .env 设置 LLM_TRUST_ENV_PROXY=false 或将模型域名加入直连规则）",
+                ) from exc
+            raise LLMError("LLM_UNAVAILABLE", f"模型连接被中断：{reason}") from exc
 
     # ---------- 传输与重试 ----------
 
@@ -503,34 +566,36 @@ class LLMClient:
                 return self._transport(path, payload, effective)
             except TimeoutError as exc:
                 raise LLMError("LLM_TIMEOUT", "模型调用超时") from exc
-        request = urllib.request.Request(
-            f"{self.base_url}{path}",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(request, timeout=effective) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            code = "LLM_RATE_LIMITED" if exc.code == 429 else "LLM_HTTP_ERROR"
-            detail = _extract_http_error_detail(exc)
-            suffix = f"（{detail}）" if detail else ""
-            raise LLMError(code, f"模型服务返回 {exc.code}{suffix}", status=exc.code) from exc
-        except TimeoutError as exc:
+            client = self._get_http_client()
+            response = client.post(
+                f"{self.base_url}{path}",
+                json=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                timeout=effective,
+            )
+            if response.status_code >= 400:
+                code = "LLM_RATE_LIMITED" if response.status_code == 429 else "LLM_HTTP_ERROR"
+                detail = _extract_error_text(response.text)
+                suffix = f"（{detail}）" if detail else ""
+                raise LLMError(code, f"模型服务返回 {response.status_code}{suffix}", status=response.status_code)
+            return response.json()
+        except LLMError:
+            raise
+        except (TimeoutError, httpx.TimeoutException) as exc:
             raise LLMError("LLM_TIMEOUT", "模型调用超时，请稍后重试或检查模型服务响应速度") from exc
-        except urllib.error.URLError as exc:
-            reason = str(exc.reason)
+        except (httpx.HTTPError, urllib.error.URLError, OSError) as exc:
+            reason = str(exc)
             if "UNEXPECTED_EOF" in reason or "SSL" in reason.upper():
                 raise LLMError(
                     "LLM_UNAVAILABLE",
-                    f"无法连接模型服务（TLS 握手被中断：{reason}；若开启了系统代理或 TUN 模式，请将模型域名加入直连规则或检查代理节点）",
+                    f"无法连接模型服务（TLS 握手被中断：{reason}；若开启了系统代理，可在 .env 设置 LLM_TRUST_ENV_PROXY=false 或将模型域名加入直连规则）",
                 ) from exc
             raise LLMError("LLM_UNAVAILABLE", f"无法连接模型服务：{reason}") from exc
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError) as exc:
             raise LLMError("LLM_BAD_RESPONSE", "模型服务返回的不是 JSON") from exc
 
 

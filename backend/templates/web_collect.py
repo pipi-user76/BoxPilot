@@ -224,15 +224,16 @@ class WebDigestTemplate:
             except ValidationFailure as exc:
                 raise StepExecutionError("VALIDATION_ERROR", f"种子网页地址不可用：{exc}") from exc
 
-        if not safe_urls and not self.search_provider.available():
-            raise StepExecutionError(
-                "VALIDATION_ERROR",
-                "当前未配置外部搜索接口，深度研究模式请至少提供 1 个公网种子 URL（1–5 个）。",
-            )
         context.state["research_goal"] = goal
         context.state["seed_urls"] = safe_urls
         context.state["url"] = safe_urls[0] if safe_urls else ""
-        return StepOutcome(output=f"深度研究参数校验通过：目标已确认，种子来源 {len(safe_urls)} 个")
+        if safe_urls:
+            msg = f"深度研究参数校验通过：目标已确认，种子来源 {len(safe_urls)} 个"
+        elif self.search_provider.available() or callable(getattr(self.search_provider, "search_public", None)):
+            msg = "深度研究参数校验通过：未填种子链接，将自动通过公网检索发现候选来源"
+        else:
+            msg = "深度研究参数校验通过：未填种子链接且检索不可用，将降级输出研究框架报告"
+        return StepOutcome(output=msg)
 
     def _validate_url(self, context: TaskContext) -> StepOutcome:
         """保留旧方法名，实际委托给共用的公网地址校验。"""
@@ -440,7 +441,25 @@ class WebDigestTemplate:
             return cleaned if len(re.sub(r"\s+", "", stripped)) >= 40 else ""
 
         def _fetch_one(target_url: str) -> dict:
-            with browser_lock:
+            # 轻量化优先：真实沙箱环境下先尝试直连 HTTP + trafilatura（不占浏览器锁，多页真并行）
+            if settings.WEB_LIGHTWEIGHT_FETCH and isinstance(self.sandbox, SandboxAdapter):
+                from backend.web_fetch import fetch_public_html
+
+                light = fetch_public_html(target_url, timeout_s=settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS)
+                if light.get("ok"):
+                    md = _clean_stub_markdown(str(light.get("markdown") or ""))
+                    if md:
+                        return {
+                            "title": str(light.get("title") or target_url).strip(),
+                            "markdown": md,
+                            "links": list(light.get("links") or [])[:12],
+                            "error": "",
+                        }
+                elif light.get("ssrf_blocked"):
+                    return {"title": target_url, "markdown": "", "links": [], "error": f"SSRF_BLOCKED: {light.get('reason')}"}
+
+            sandbox_lock = context.state.get("_sandbox_lock") or browser_lock
+            with sandbox_lock:
                 nav = self.sandbox.navigate(target_url, timeout_s=min(45, self.timeout_s))
                 if not nav.get("success"):
                     err = (nav.get("error") or {}).get("message") or "页面打开失败"

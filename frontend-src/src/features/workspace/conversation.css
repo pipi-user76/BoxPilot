@@ -125,6 +125,20 @@
   font-size: 13px;
 }
 
+.conversation-bound-card.is-unbound {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+  font-size: 12.5px;
+}
+
+.conversation-bound-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
 .conversation-confirm {
   display: flex;
   align-items: center;
@@ -372,6 +386,33 @@
   padding: 10px 14px;
   margin: 12px 0;
   font-size: 13px;
+}
+
+.conversation-progress.is-queued {
+  border-left-color: var(--warn);
+}
+
+.conversation-queue-banner {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.conversation-queue-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--warn);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .conversation-progress-heading {

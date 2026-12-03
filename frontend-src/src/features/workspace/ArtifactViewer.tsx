@@ -183,6 +183,17 @@ export function artifactDisplayTitle(art: AgentArtifactRecord): string {
     fields: '结构化字段表',
     items: '提取条目表',
   };
+  const tagged = base.match(/^(.+?)--(.+)$/);
+  if (tagged) {
+    const leftKey = tagged[1].toLowerCase();
+    const rightLabel = tagged[2].replace(/--+/g, ' · ').replace(/_/g, ' ').trim();
+    const leftLabel = map[leftKey] || humanizeEnglishStem(tagged[1], art.kind);
+    return rightLabel ? `${leftLabel} · ${rightLabel}` : leftLabel;
+  }
+  const legacyPrefixed = base.match(/^([0-9a-f]{8})-(.+)$/i);
+  if (legacyPrefixed && map[legacyPrefixed[2].toLowerCase()]) {
+    return `${map[legacyPrefixed[2].toLowerCase()]} · #${legacyPrefixed[1]}`;
+  }
   return map[base.toLowerCase()] || humanizeEnglishStem(base, art.kind) || art.filename;
 }
 

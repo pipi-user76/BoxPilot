@@ -28,7 +28,7 @@ function renderUsersPage() {
       <AuthProvider>
         <Routes>
           <Route path="/users.html" element={<UsersPage />} />
-          <Route path="/task_list.html" element={<div>Tasks Home</div>} />
+          <Route path="/work" element={<div>Work Home</div>} />
         </Routes>
       </AuthProvider>
     </MemoryRouter>,

@@ -10,14 +10,17 @@
 }
 
 .bp-confirm-modal {
-  width: min(420px, 100%);
+  width: min(420px, calc(100vw - 32px));
+  max-width: 100%;
   background: var(--surface);
   border: 1px solid var(--line-strong);
   border-radius: 14px;
   box-shadow: 0 22px 54px rgba(34, 48, 60, 0.22);
   padding: 20px 22px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
+  overflow: hidden;
 }
 
 .bp-confirm-head {
@@ -25,16 +28,22 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
 }
 
 .bp-confirm-head h3 {
   margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 16px;
   font-weight: 600;
   color: var(--ink);
 }
 
 .bp-confirm-close {
+  flex: none;
   width: 28px;
   height: 28px;
   border-radius: 7px;

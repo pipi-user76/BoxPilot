@@ -29,4 +29,57 @@ describe('public execution progress', () => {
     expect(screen.getByText('read_file report.md:1-40')).toBeInTheDocument();
     expect(screen.getAllByLabelText('步骤运行中').length).toBeGreaterThanOrEqual(2);
   });
+
+  it('shows a queued banner while waiting for the shared sandbox lock and clears it once acquired', () => {
+    const { rerender } = render(
+      <RunProgress
+        running
+        startedAt={Date.now()}
+        events={[
+          {
+            event: 'execution_progress',
+            data: {
+              task_id: 't2',
+              step_id: 'sandbox-queue',
+              stage: 'queue',
+              status: 'QUEUED',
+              message: '其他会话正在使用沙箱，当前已进入排队（前方 1 个任务），轮到后将自动执行…',
+            },
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('排队中');
+    expect(screen.getByRole('status')).toHaveTextContent('前方 1 个任务');
+
+    rerender(
+      <RunProgress
+        running
+        startedAt={Date.now()}
+        events={[
+          {
+            event: 'execution_progress',
+            data: {
+              task_id: 't2',
+              step_id: 'sandbox-queue',
+              stage: 'queue',
+              status: 'QUEUED',
+              message: '其他会话正在使用沙箱，当前已进入排队（前方 1 个任务），轮到后将自动执行…',
+            },
+          },
+          {
+            event: 'execution_progress',
+            data: {
+              task_id: 't2',
+              step_id: 'sandbox-queue',
+              stage: 'queue',
+              status: 'SUCCESS',
+              message: '已获取沙箱执行资源，开始执行任务',
+            },
+          },
+        ]}
+      />,
+    );
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
 });

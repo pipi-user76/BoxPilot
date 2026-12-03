@@ -37,30 +37,30 @@ describe('ProtectedRoute', () => {
 
   it('shows loading status while auth state is pending', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(() => {}));
-    renderWithAuth('/task_list.html');
+    renderWithAuth('/work');
     expect(screen.getByRole('status')).toHaveTextContent('正在验证登录状态');
   });
 
   it('redirects unauthenticated plain home to /login.html without redundant next param', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 401 }));
-    renderWithAuth('/task_list.html');
+    renderWithAuth('/work');
     expect(await screen.findByTestId('login-probe')).toHaveTextContent('/login.html');
     expect(screen.getByTestId('login-probe').textContent).toBe('/login.html');
   });
 
   it('preserves query string when redirecting unauthenticated deep links to /login.html?next=...', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 401 }));
-    renderWithAuth('/task_list.html?task=t-42');
+    renderWithAuth('/agent?workspace=ws-42');
     expect(await screen.findByTestId('login-probe')).toHaveTextContent(
-      `/login.html?next=${encodeURIComponent('/ui/task_list.html?task=t-42')}`,
+      `/login.html?next=${encodeURIComponent('/ui/agent?workspace=ws-42')}`,
     );
   });
 
   it('preserves query string on clean SPA routes when unauthenticated', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 401 }));
-    renderWithAuth('/tasks?type=WEB_DIGEST');
+    renderWithAuth('/kb?tab=topics');
     expect(await screen.findByTestId('login-probe')).toHaveTextContent(
-      `/login.html?next=${encodeURIComponent('/ui/tasks?type=WEB_DIGEST')}`,
+      `/login.html?next=${encodeURIComponent('/ui/kb?tab=topics')}`,
     );
   });
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -74,7 +75,22 @@ def _merge_usage(acc: dict[str, int], delta: dict[str, int]) -> dict[str, int]:
     return out
 
 
-def _compact_repo_map_prompt(repo_map: dict[str, Any]) -> str:
+def _compact_repo_map_prompt(repo_map: dict[str, Any], *, max_chars: int = 6200) -> str:
+    fmap = _file_info_map(repo_map)
+    key_paths: list[str] = []
+    for bucket in ("entrypoints", "route_files", "core_files"):
+        for p in repo_map.get(bucket) or []:
+            if p not in key_paths and not _is_noise_path(p):
+                key_paths.append(p)
+    file_summaries = []
+    for p in key_paths[:24]:
+        info = fmap.get(p) or {}
+        summary = str(info.get("summary") or "").strip()
+        lines = int(info.get("lines") or 0)
+        entry = {"path": p, "lines": lines}
+        if summary:
+            entry["summary"] = summary[:90]
+        file_summaries.append(entry)
     compact = {
         "total_files": repo_map.get("total_files", 0),
         "languages": repo_map.get("languages", {}),
@@ -82,12 +98,58 @@ def _compact_repo_map_prompt(repo_map: dict[str, Any]) -> str:
         "entrypoints": (repo_map.get("entrypoints") or [])[:12],
         "route_files": (repo_map.get("route_files") or [])[:15],
         "core_files": (repo_map.get("core_files") or [])[:20],
+        "file_summaries": file_summaries,
         "dependency_source": repo_map.get("dependency_source", ""),
-        "dependencies": (repo_map.get("dependencies") or [])[:20],
+        "dependencies": (repo_map.get("dependencies") or [])[:24],
         "readmes": (repo_map.get("readmes") or [])[:2],
-        "directory_tree": (repo_map.get("directory_tree") or [])[:65],
+        "directory_tree": (repo_map.get("directory_tree") or [])[:55],
     }
-    return json.dumps(compact, ensure_ascii=False, indent=2)[:5500]
+    return json.dumps(compact, ensure_ascii=False, indent=2)[:max_chars]
+
+
+def _unwrap_markdown_fence(text: str) -> str:
+    """剥离大模型误包在整篇报告外层的 ```markdown ... ``` 代码围栏，避免整篇文档被渲染成代码块。"""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    m_open = re.match(r"^```(?:markdown|md)?[ \t]*\r?\n", s, re.I)
+    if m_open:
+        inner = s[m_open.end():]
+        m_close = re.search(r"\r?\n```[ \t]*$", inner)
+        if m_close:
+            candidate = inner[:m_close.start()].strip()
+            # 确认内部像完整 Markdown 文档，而不是普通单段代码片段
+            if re.search(r"(?m)^#{1,3}\s+", candidate) or len(candidate) >= 200:
+                return candidate
+        elif re.match(r"^```(?:markdown|md)[ \t]*\r?\n", s, re.I):
+            return inner.strip()
+    return s
+
+
+def _describe_empty_llm_reason(res: ChatResult | None) -> str:
+    """将空内容响应翻译为可排查的中文原因，避免只看到笼统的 EMPTY_WIKI。"""
+    if res is None:
+        return "模型未返回响应"
+    finish = str(getattr(res, "finish_reason", "") or "").strip().lower()
+    raw = getattr(res, "raw", None)
+    has_reasoning = False
+    if isinstance(raw, dict):
+        choices = raw.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            if isinstance(msg, dict):
+                has_reasoning = bool(str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip())
+            if not finish:
+                finish = str(choices[0].get("finish_reason") or "").strip().lower()
+    if finish == "length" and has_reasoning:
+        return "推理模型思考链耗尽输出预算（finish_reason=length），建议调大 AGENT_MAX_OUTPUT_TOKENS 或改用非推理模型"
+    if finish == "length":
+        return "模型输出触及长度上限被截断（finish_reason=length）"
+    if finish in {"content_filter", "safety", "recitation"}:
+        return f"模型响应被安全策略拦截（finish_reason={finish}）"
+    if finish:
+        return f"模型返回空导读（finish_reason={finish}）"
+    return "模型返回空导读（网关返回空正文）"
 
 
 def _mm_label(text: str, limit: int = 36) -> str:
@@ -434,8 +496,12 @@ def run_repo_wiki_graph(
     assert llm_fast is not None
 
     def _call_tools_llm(client: LLMClient, msgs: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> ChatResult:
-        max_out = max(4096, int(getattr(settings, "AGENT_MAX_OUTPUT_TOKENS", 8192)))
-        req_timeout = max(120, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 240)))
+        if tools:
+            max_out = 1600
+            req_timeout = min(60, max(30, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 120))))
+        else:
+            max_out = max(4096, int(getattr(settings, "AGENT_MAX_OUTPUT_TOKENS", 8192)))
+            req_timeout = max(90, min(180, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 180))))
         if hasattr(client, "chat_with_tools"):
             return client.chat_with_tools(msgs, tools=tools, max_tokens=max_out, timeout=req_timeout)
         return client.chat(msgs, max_tokens=max_out, timeout=req_timeout)
@@ -546,7 +612,7 @@ def run_repo_wiki_graph(
 
     def write_wiki_node(state: RepoWikiState) -> RepoWikiState:
         map_text = _compact_repo_map_prompt(state["repo_map"])
-        notes_text = json.dumps(state.get("trace_notes") or [], ensure_ascii=False, indent=2)[:7000]
+        notes_text = json.dumps(state.get("trace_notes") or [], ensure_ascii=False, indent=2)[:6000]
         retry_note = ""
         prev_cite = state.get("citation_report") or {}
         if prev_cite.get("invalid"):
@@ -570,23 +636,69 @@ def run_repo_wiki_graph(
             f"### 静态骨架\n{map_text}\n\n"
             f"### 真实源码追踪笔记\n{notes_text}"
         )
+
+        concise_map = _compact_repo_map_prompt(state["repo_map"], max_chars=3200)
+        concise_notes = notes_text[:2400]
+        concise_prompt = (
+            "请直接输出一份简洁清晰的中文项目架构导读（Markdown 格式，不要输出额外开场白），"
+            "严格基于下方仓库骨架与追踪笔记写作，包含以下 5 个二级标题：\n"
+            "## 一、项目定位与核心技术栈\n"
+            "## 二、启动入口与主运行链路\n"
+            "## 三、核心模块职责与数据流转（使用 Markdown 表格）\n"
+            "## 四、二次开发修改指南\n"
+            "## 五、本次体检结论与风险提示\n\n"
+            "约束：所有文件路径用反引号包裹且必须来自下方静态骨架；无法确认的细节写“待核查”。\n"
+            f"{retry_note}\n\n"
+            f"仓库：{state['repo_url']} | 体检结论：{state['test_status']}（{state['test_message']}）\n"
+            f"静态骨架：\n{concise_map}\n\n"
+            f"源码追踪笔记：\n{concise_notes}"
+        )
+
+        sys_msg = {"role": "system", "content": "你是严谨的中文技术文档与代码架构导读专家，严格基于真实源码证据写作，零编造。"}
+        usage = dict(state.get("token_usage") or {})
+        md = ""
+        first_err: Exception | None = None
+        last_res: ChatResult | None = None
+
         try:
-            res = _call_tools_llm(
-                llm_strong,
-                [
-                    {"role": "system", "content": "你是严谨的中文技术文档与代码架构导读专家，严格基于真实源码证据写作，零编造。"},
-                    {"role": "user", "content": prompt},
-                ],
-                None,
-            )
-            usage = _merge_usage(state.get("token_usage") or {}, res.usage)
+            res = _call_tools_llm(llm_strong, [sys_msg, {"role": "user", "content": prompt}], None)
+            last_res = res
+            usage = _merge_usage(usage, res.usage)
             md = (res.text or "").strip()
+        except (LLMError, Exception) as exc:  # noqa: BLE001
+            first_err = exc
+
+        # 首次调用失败或返回空正文（常见于推理模型思考链耗尽 max_tokens 或长提示词触发网关空包）：
+        # 使用精简提示词自动补救一次（优先切换备用/快模型，否则原地精简重试一次）。
+        if not md and getattr(first_err, "code", None) != "LLM_NOT_CONFIGURED":
+            recovery_client = (
+                llm_fast
+                if (llm_fast is not llm_strong and getattr(llm_fast, "available", lambda: True)())
+                else llm_strong
+            )
+            try:
+                res2 = _call_tools_llm(recovery_client, [sys_msg, {"role": "user", "content": concise_prompt}], None)
+                last_res = res2
+                usage = _merge_usage(usage, res2.usage)
+                md = (res2.text or "").strip()
+            except (LLMError, Exception) as exc2:  # noqa: BLE001
+                if first_err is None:
+                    first_err = exc2
+
+        try:
+            md = _unwrap_markdown_fence(md)
             if not md:
-                raise LLMError("EMPTY_WIKI", "模型返回空导读")
-            # 确保 Wiki 始终包含可渲染的全景思维导图（若模型漏写则自动注入确定性 mindmap）
-            if "mindmap" not in md and (state.get("repo_map") or {}).get("total_files", 0) > 0:
-                mm = _build_repo_mindmap(state.get("project_name") or "", state["repo_map"])
-                md = f"{md}\n\n## 附：项目全景思维导图\n\n{mm}\n"
+                if first_err is not None:
+                    raise first_err
+                raise LLMError("EMPTY_WIKI", _describe_empty_llm_reason(last_res))
+            # 确保 Wiki 始终包含可渲染的全景思维导图与分层架构图（若模型漏写则自动注入确定性图表）
+            if (state.get("repo_map") or {}).get("total_files", 0) > 0:
+                if "mindmap" not in md:
+                    mm = _build_repo_mindmap(state.get("project_name") or "", state["repo_map"])
+                    md = f"{md}\n\n## 附：项目全景思维导图\n\n{mm}\n"
+                if "flowchart" not in md and "graph " not in md:
+                    fc = _build_repo_flowchart(state.get("project_name") or "", state["repo_map"])
+                    md = f"{md}\n\n## 附：系统分层架构图\n\n{fc}\n"
             return {"wiki_markdown": md, "token_usage": usage, "wiki_status": "ready", "wiki_error": ""}
         except (LLMError, Exception) as exc:  # noqa: BLE001
             err_code = getattr(exc, "code", None) or type(exc).__name__

@@ -668,8 +668,11 @@
 .bp-chat-folder-row { display: flex; align-items: center; gap: 2px; border-radius: 8px; }
 .bp-chat-folder-row:hover, .bp-chat-folder-row.is-menu-open { background: var(--surface); }
 .bp-chat-folder-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; border: 0; background: transparent; padding: 7px 8px; border-radius: 8px; cursor: pointer; text-align: left; font-size: 13px; color: var(--ink); font-weight: 500; }
-.bp-chat-folder-caret { font-size: 11px; color: var(--muted); width: 10px; flex: none; }
-.bp-chat-folder-icon { font-size: 13px; flex: none; }
+.bp-chat-folder-caret { display: inline-flex; align-items: center; justify-content: center; width: 12px; height: 12px; color: var(--muted); flex: none; }
+.bp-chat-folder-caret svg { transition: transform 0.14s ease; }
+.bp-chat-folder-caret.is-open svg { transform: rotate(90deg); }
+.bp-chat-folder-icon { display: inline-flex; align-items: center; justify-content: center; color: var(--ink-secondary); opacity: 0.88; flex: none; transition: color 0.15s ease, opacity 0.15s ease; }
+.bp-chat-folder-toggle:hover .bp-chat-folder-icon, .bp-chat-folder-toggle[aria-expanded="true"] .bp-chat-folder-icon { color: var(--primary); opacity: 1; }
 .bp-chat-folder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bp-chat-folder-count { font-size: 11px; color: var(--muted); flex: none; }
 .bp-chat-folder-items { padding-left: 14px; margin-top: 2px; border-left: 1px solid var(--line-strong); margin-left: 12px; }
@@ -689,21 +692,25 @@
 .bp-chat-context-menu button.is-danger:hover { background: var(--danger-soft); }
 .bp-confirm-btn.primary { border-color: var(--primary); background: var(--primary); color: #fff; }
 .bp-confirm-btn.primary:hover:not(:disabled) { filter: brightness(0.95); }
-.bp-folder-modal { width: min(460px, 100%) !important; }
-.bp-folder-form { display: flex; flex-direction: column; gap: 12px; }
-.bp-folder-field { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--ink-secondary); }
-.bp-folder-field input { width: 100%; border: 1px solid var(--line-strong); border-radius: 8px; padding: 8px 10px; font-size: 13.5px; background: var(--bg); color: var(--ink); }
+.bp-folder-modal { width: min(460px, calc(100vw - 32px)) !important; max-width: 100%; }
+.bp-folder-form { display: flex; flex-direction: column; gap: 12px; min-width: 0; max-width: 100%; }
+.bp-folder-field { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--ink-secondary); min-width: 0; max-width: 100%; }
+.bp-folder-field input { width: 100%; min-width: 0; border: 1px solid var(--line-strong); border-radius: 8px; padding: 8px 10px; font-size: 13.5px; background: var(--bg); color: var(--ink); }
 .bp-folder-field input:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px var(--focus-ring); }
-.bp-folder-picker { display: flex; flex-direction: column; gap: 6px; }
+.bp-folder-picker { display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
 .bp-folder-picker-label { font-size: 12.5px; color: var(--ink-secondary); }
-.bp-folder-picker-list { max-height: 200px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 6px; background: var(--bg); display: flex; flex-direction: column; gap: 4px; }
-.bp-folder-picker-item { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+.bp-folder-picker-list { width: 100%; min-width: 0; max-height: 200px; overflow-y: auto; overflow-x: hidden; border: 1px solid var(--line); border-radius: 8px; padding: 6px; background: var(--bg); display: flex; flex-direction: column; gap: 4px; }
+.bp-folder-picker-item { width: 100%; min-width: 0; max-width: 100%; display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+.bp-folder-picker-item input[type='checkbox'] { flex: none; }
 .bp-folder-picker-item:hover { background: var(--surface); }
 .bp-folder-picker-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bp-folder-picker-tag { font-size: 11px; color: var(--muted); background: var(--surface-soft); padding: 1px 6px; border-radius: 999px; flex: none; }
-.bp-folder-move-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
-.bp-folder-move-item { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font-size: 13px; cursor: pointer; text-align: left; }
+.bp-folder-picker-tag { font-size: 11px; color: var(--muted); background: var(--surface-soft); padding: 1px 6px; border-radius: 999px; flex: none; max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-folder-move-list { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; overflow-x: hidden; }
+.bp-folder-move-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-width: 0; max-width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font-size: 13px; cursor: pointer; text-align: left; }
+.bp-folder-move-item-label { flex: 1; min-width: 0; overflow: hidden; display: inline-flex; align-items: center; gap: 7px; }
+.bp-folder-move-item-label > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bp-folder-move-item:hover:not(:disabled) { border-color: var(--primary); background: var(--primary-soft); }
+.bp-folder-move-item:hover:not(:disabled) .bp-chat-folder-icon, .bp-folder-move-item.is-active .bp-chat-folder-icon { color: var(--primary); opacity: 1; }
 .bp-folder-move-item.is-active { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-strong); font-weight: 600; }
 .bp-folder-move-item.is-ungroup { border-style: dashed; color: var(--muted); }
 .bp-folder-empty-hint { margin: 0; font-size: 12.5px; color: var(--muted); }

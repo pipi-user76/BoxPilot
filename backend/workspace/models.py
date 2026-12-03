@@ -49,6 +49,7 @@ class WorkspaceRecord(BaseModel):
     name: str
     description: str = ""
     folder_id: str | None = None
+    schedule_id: str | None = None
     resource_count: int = 0
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)

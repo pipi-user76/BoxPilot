@@ -195,6 +195,7 @@ def create_app(
                         tpl_obj.fast_llm = fast_client
         app.state.workspace_store = ws_store
         app.state.workspace_service = ws_service
+        selected_runner.on_task_finished = ws_service.sync_schedule_run_by_task_id
         from backend.knowledge_bridge import KnowledgeBridge
         app.state.knowledge_bridge = KnowledgeBridge(ws_service, app.state.kb_service)
         app.state.skill_registry = skill_reg
@@ -348,7 +349,7 @@ def create_app(
             if path == "/ui" or path.startswith("/ui/"):
                 full_target = f"{path}?{request.url.query}" if request.url.query else path
                 target = "/ui/login.html"
-                if full_target not in {"/ui", "/ui/", "/ui/task_list.html"}:
+                if full_target not in {"/ui", "/ui/", "/ui/work", "/ui/task_list.html"}:
                     target += f"?next={quote(full_target, safe='')}"
                 return RedirectResponse(target, status_code=303)
             return UTF8JSONResponse(

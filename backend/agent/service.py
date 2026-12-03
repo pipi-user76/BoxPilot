@@ -288,7 +288,10 @@ class AgentService:
             yield emit('tool_result', {'step': 1, 'name': 'execute_workflow', 'ok': outcome.get('ok'), 'duration_ms': outcome.get('duration_ms'), 'source': 'task_card', 'error': outcome.get('error')})
             direct_deliver_eligible = question.strip() == card['prompt'].strip()
 
-        for index, workflow in enumerate((card or {}).get('workflows', []), 1):
+        card_workflows = list((card or {}).get('workflows', []))
+        ctx.multi_workflow = len(card_workflows) > 1
+        for index, workflow in enumerate(card_workflows, 1):
+            ctx.workflow_index = index
             if self.workspace.store.is_cancel_requested(run.id):
                 break
             yield emit('tool_call', {'step': index, 'name': 'execute_workflow', 'arguments': workflow, 'source': 'task_card'})
@@ -758,6 +761,8 @@ class AgentService:
                 yield emit("error", {"code": error_code, "message": error_message, "run_id": run.id})
 
         self._auto_publish_work_files(ctx)
+        if status != "cancelled":
+            self._auto_publish_report_answer(ctx, final_answer, delivery_mode, matched_name)
 
         card_failed = any(not result.get('ok') or result.get('data', {}).get('execution_status') in {'FAILED', 'CANCELLED', 'failed', 'cancelled'} for result in card_results)
         if card_failed and status == 'succeeded':
@@ -913,7 +918,7 @@ class AgentService:
                     "direct_deliver": not has_specific_followup,
                 }
 
-        # 2) 网页 / 仓库专业流程快路径（仅在用户明确给出 URL 且后端挂载了对应确定性模板时触发）
+        # 2) 网页 / 仓库专业流程快路径（深度研究允许无种子 URL 自动检索；其余网页/仓库流程需给出 URL）
         runner = self.tools.workflow_runner
         if runner is None:
             return None
@@ -923,9 +928,23 @@ class AgentService:
             for u in re.findall(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", q)
         ]
         urls = list(dict.fromkeys(urls))
-        if not urls:
-            return None
         supported = {t.value if hasattr(t, "value") else str(t) for t in runner.supported_types()}
+
+        if not urls:
+            if "WEB_DIGEST" in supported and re.search(r"深度研究|深研", q, re.I):
+                return {
+                    "skill": "web-deep-research",
+                    "workflow": {
+                        "task_type": "WEB_DIGEST",
+                        "params": {
+                            "mode": "deep_research",
+                            "research_goal": q[:240],
+                            "urls": [],
+                        },
+                    },
+                    "direct_deliver": True,
+                }
+            return None
 
         if len(urls) >= 2 and "WEB_COMPARE" in supported and re.search(r"对比|比较|差异|\bvs\b", q, re.I):
             return {
@@ -981,19 +1000,42 @@ class AgentService:
 
     @staticmethod
     def _summarize_workflow_delivery(card_results: list[dict[str, Any]], ctx: ToolRunContext) -> str:
-        """为直接交付的确定性流程生成简洁、准确的成果说明，并显式披露降级与错误原因。"""
+        """为直接交付的确定性流程生成简洁、准确的成果说明，并显式披露测试未运行、降级与错误原因。"""
         names = [a.filename for a in ctx.artifacts]
         charts = [a.filename for a in ctx.artifacts if a.kind in {"echarts", "image"} or a.filename == "summary.json"]
         reports = [a.filename for a in ctx.artifacts if a.kind == "markdown"]
         degraded_notes: list[str] = []
+        repo_test_notices: list[str] = []
         for item in card_results:
             data = item.get("data") if isinstance(item, dict) else None
             if not isinstance(data, dict):
                 continue
-            res_obj = data.get("result") if isinstance(data.get("result"), dict) else data
+            outer = data.get("result") if isinstance(data.get("result"), dict) else data.get("summary")
+            if not isinstance(outer, dict):
+                outer = data
+            res_obj = outer.get("summary") if isinstance(outer.get("summary"), dict) else outer
             if res_obj.get("degraded") or res_obj.get("wiki_status") == "degraded":
                 err_text = str(res_obj.get("summary_error") or res_obj.get("wiki_error") or "").strip()
                 degraded_notes.append(err_text or "大模型综合调用失败，已输出降级摘要，请查看右侧报告详情。")
+            if res_obj.get("kind") == "repo_check":
+                test_status = str(res_obj.get("test_status") or "").strip().lower()
+                test_note = str(res_obj.get("test_note") or res_obj.get("message") or "").strip()
+                smoke_summary = str(res_obj.get("smoke_summary") or "").strip()
+                smoke_tail = f"；**已自动完成沙箱静态与冒烟体检**（{smoke_summary}）" if smoke_summary else ""
+                if test_status == "not_run":
+                    detail = f"（{test_note}）" if test_note else ""
+                    repo_test_notices.append(
+                        f"**未检测到可运行的测试代码**{detail}：本仓库未执行单元测试{smoke_tail}；代码结构扫描与架构导读已正常生成。"
+                    )
+                elif test_status == "error":
+                    detail = f"（{test_note}）" if test_note else ""
+                    repo_test_notices.append(
+                        f"**测试环境未就绪**{detail}：测试命令未成功启动（不代表代码本身出错）{smoke_tail}，请查看右侧体检报告与日志。"
+                    )
+                elif test_status == "failed":
+                    repo_test_notices.append(
+                        f"**仓库测试存在失败用例**{smoke_tail}：请查看右侧体检报告与 `test.log` 定位具体失败项。"
+                    )
 
         parts: list[str] = []
         if degraded_notes:
@@ -1002,6 +1044,8 @@ class AgentService:
                 parts.append(f"> **降级原因**：{note}")
         else:
             parts.append("已完成确定性流程执行，完整原版成果已交付至右侧面板：")
+        for notice in repo_test_notices[:2]:
+            parts.append(f"> **仓库体检提示**：{notice}")
         if reports:
             parts.append(f"- **报告**：{', '.join(f'`{n}`' for n in reports)}")
         if charts:
@@ -1011,6 +1055,39 @@ class AgentService:
             parts.append(f"- **结构化数据与明细**：{', '.join(f'`{n}`' for n in others)}")
         parts.append("\n如需基于现有成果进一步分析、筛选或追问，直接在此输入即可。")
         return "\n".join(parts)
+
+    def _auto_publish_report_answer(
+        self,
+        ctx: ToolRunContext,
+        final_answer: str,
+        delivery_mode: str,
+        matched_name: str | None,
+    ) -> None:
+        """报告模式兜底：若因工具预算收尾导致长篇 Markdown 报告仅输出在对话中、右侧无 Markdown 成果，自动落盘发布。"""
+        want_report = delivery_mode == "report" or "web-deep-research" in ctx.activated_skills or matched_name == "web-deep-research"
+        if not want_report:
+            return
+        if any(a.kind == "markdown" for a in ctx.artifacts):
+            return
+        text = (final_answer or "").strip()
+        if len(text) < 260 or ("#" not in text and "\n-" not in text and "\n1." not in text):
+            return
+        work_dir = self.workspace.run_work_dir(ctx.workspace_id, ctx.run_id)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        fname = "research-report.md" if ("web-deep-research" in ctx.activated_skills or matched_name == "web-deep-research") else "report.md"
+        target = work_dir / fname
+        try:
+            target.write_text(text + "\n", encoding="utf-8")
+            record = self.workspace.publish_artifact(
+                workspace_id=ctx.workspace_id,
+                run_id=ctx.run_id,
+                owner_id=ctx.owner_id,
+                source_path=target,
+                filename=fname,
+            )
+            ctx.artifacts.append(record)
+        except Exception:  # noqa: BLE001
+            return
 
     def _auto_publish_work_files(self, ctx: ToolRunContext) -> None:
         """零产物防线：若 ReAct 已在 work/ 目录生成有效报告/图表/图片但因预算收尾未调 publish_artifact，自动校验并发布。"""

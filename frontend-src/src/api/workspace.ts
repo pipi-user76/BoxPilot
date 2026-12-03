@@ -79,6 +79,12 @@ export const workspaceApi = {
       body: { task_id: taskId, include_chat: includeChat },
     }),
 
+  openFromTask: (taskId: string) =>
+    apiRequest<{ workspace_id: string; created: boolean }>('/workspaces/from-task', {
+      method: 'POST',
+      body: { task_id: taskId, include_chat: false },
+    }),
+
   deleteResource: (workspaceId: string, resourceId: string) =>
     apiRequest<void>(`/workspaces/${workspaceId}/resources/${resourceId}`, { method: 'DELETE' }),
 

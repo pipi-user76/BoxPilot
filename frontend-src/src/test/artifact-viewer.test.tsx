@@ -124,6 +124,15 @@ describe('ArtifactViewer rich views', () => {
     expect(artifactDisplayTitle(csvArt)).toBe('门店品类销售汇总表');
     expect(artifactDisplayTitle(makeArtifact({ filename: 'test.log', kind: 'file' }))).toBe('测试运行日志');
     expect(artifactDisplayTitle(makeArtifact({ filename: 'repo-map.json', kind: 'file' }))).toBe('仓库结构索引');
+    expect(
+      artifactDisplayTitle(makeArtifact({ filename: 'digest--Python_AI智能爬虫实践.md', kind: 'markdown' })),
+    ).toBe('网页导读 · Python AI智能爬虫实践');
+    expect(
+      artifactDisplayTitle(makeArtifact({ filename: 'screenshot--blog.csdn.net.png', kind: 'image' })),
+    ).toBe('网页截图 · blog.csdn.net');
+    expect(
+      artifactDisplayTitle(makeArtifact({ filename: '884bb791-digest.md', kind: 'markdown' })),
+    ).toBe('网页导读 · #884bb791');
 
     render(
       <ArtifactViewer

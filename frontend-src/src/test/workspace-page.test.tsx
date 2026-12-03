@@ -145,7 +145,7 @@ describe('conversation workspace', () => {
     // 3. 通过三点省略菜单加入文件夹
     fireEvent.click(screen.getByRole('button', { name: '更多操作 深度调研主题' }));
     fireEvent.click(screen.getByRole('menuitem', { name: '加入文件夹' }));
-    fireEvent.click(screen.getByRole('button', { name: /📁 重点调研/ }));
+    fireEvent.click(screen.getByRole('button', { name: '重点调研' }));
     await waitFor(() =>
       expect(workspaceApi.update).toHaveBeenCalledWith('ws_b', { folder_id: 'fld_1' }),
     );
@@ -186,8 +186,12 @@ describe('conversation workspace', () => {
       status = 'cancelled';
       return { cancelled: true, run_id: 'run_live' } as never;
     });
+    let resolveStream!: () => void;
     vi.mocked(workspaceApi.streamRun).mockImplementation(async (_id, _payload, onEvent) => {
       onEvent({ event: 'run_started', data: { run_id: 'run_resumed' } });
+      await new Promise<void>((r) => {
+        resolveStream = r;
+      });
     });
 
     render(<MemoryRouter initialEntries={['/agent?workspace=ws_a']}><WorkspacePage /></MemoryRouter>);
@@ -202,10 +206,13 @@ describe('conversation workspace', () => {
     await waitFor(() =>
       expect(workspaceApi.streamRun).toHaveBeenCalledWith(
         'ws_a',
-        expect.objectContaining({ question: '深度分析仓库' }),
+        expect.objectContaining({ question: '深度分析仓库', replace_run_id: 'run_live' }),
         expect.any(Function),
         expect.any(AbortSignal),
       ),
     );
+    // 流式执行期间原地替换已停止轮次，不能再生成第二条重复的用户提问气泡
+    expect(screen.getAllByText('深度分析仓库')).toHaveLength(1);
+    resolveStream();
   });
 });

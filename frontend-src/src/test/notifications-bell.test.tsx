@@ -26,7 +26,8 @@ function renderBell() {
       <div data-testid="outside-area">Outside</div>
       <Routes>
         <Route path="/schedules.html" element={<NotificationsBell />} />
-        <Route path="/task_list.html" element={<div>Task Detail Target</div>} />
+        <Route path="/agent" element={<div>Workspace Target</div>} />
+        <Route path="/work" element={<div>Work Fallback Target</div>} />
       </Routes>
     </MemoryRouter>,
   );
@@ -90,6 +91,12 @@ describe('NotificationsBell', () => {
         readAt = '2026-05-01T10:05:00Z';
         return new Response(null, { status: 204 });
       }
+      if (url === '/workspaces/from-task' && init?.method === 'POST') {
+        return new Response(JSON.stringify({ workspace_id: 'ws_notify_1', created: false }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -105,7 +112,7 @@ describe('NotificationsBell', () => {
     });
 
     await user.click(screen.getByText('CSV 分析完成'));
-    expect(await screen.findByText('Task Detail Target')).toBeInTheDocument();
+    expect(await screen.findByText('Workspace Target')).toBeInTheDocument();
   });
 
   it('marks all notifications read and clears unread badge', async () => {

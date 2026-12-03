@@ -9,6 +9,11 @@ DATA_DIR="${DATA_DIR:-/var/lib/boxpilot}"
 SERVICE_USER="${SERVICE_USER:-boxpilot}"
 SANDBOX_IMAGE="${SANDBOX_IMAGE:-ghcr.io/agent-infra/sandbox:1.11.0}"
 SANDBOX_NAME="${SANDBOX_NAME:-boxpilot-sandbox}"
+SANDBOX_MEMORY="${SANDBOX_MEMORY:-2g}"
+SANDBOX_MEMORY_SWAP="${SANDBOX_MEMORY_SWAP:-3584m}"
+SANDBOX_CPUS="${SANDBOX_CPUS:-1.5}"
+SANDBOX_SHM_SIZE="${SANDBOX_SHM_SIZE:-512m}"
+SWAP_SIZE_GB="${SWAP_SIZE_GB:-2}"
 REPO_URL="${REPO_URL:-}"
 UV_INDEX_URL="${UV_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}"
 UV_PYTHON_INSTALL_MIRROR="${UV_PYTHON_INSTALL_MIRROR:-https://registry.npmmirror.com/-/binary/python-build-standalone}"
@@ -49,21 +54,47 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 systemctl enable --now docker
 
+log "检查 Swap 空间（2C4G 宿主机建议至少 2 GB Swap 防止沙箱峰值 OOM）"
+if [ "$SWAP_SIZE_GB" -gt 0 ] && [ "$(swapon --noheadings | wc -l)" -eq 0 ] && [ ! -f /swapfile ]; then
+  if fallocate -l "${SWAP_SIZE_GB}G" /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count="$((SWAP_SIZE_GB * 1024))" status=none; then
+    chmod 600 /swapfile
+    mkswap /swapfile >/dev/null
+    swapon /swapfile
+    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    log "已启用 ${SWAP_SIZE_GB}G Swap (/swapfile)"
+  fi
+fi
+
 log "启动 AIO Sandbox 容器（镜像约 13 GB，首次需要几分钟）"
 if ! docker image inspect "$SANDBOX_IMAGE" >/dev/null 2>&1; then
   docker pull "$SANDBOX_IMAGE"
 fi
 if docker container inspect "$SANDBOX_NAME" >/dev/null 2>&1; then
+  docker update --memory="$SANDBOX_MEMORY" --memory-swap="$SANDBOX_MEMORY_SWAP" --cpus="$SANDBOX_CPUS" "$SANDBOX_NAME" >/dev/null 2>&1 || true
   docker start "$SANDBOX_NAME" >/dev/null
 else
   docker run -d \
     --name "$SANDBOX_NAME" \
     --restart unless-stopped \
-    --shm-size=1g \
+    --memory="$SANDBOX_MEMORY" \
+    --memory-swap="$SANDBOX_MEMORY_SWAP" \
+    --cpus="$SANDBOX_CPUS" \
+    --shm-size="$SANDBOX_SHM_SIZE" \
+    --log-opt max-size=50m \
+    --log-opt max-file=3 \
     --cap-add=SYS_ADMIN \
     --security-opt seccomp=unconfined \
     -p 127.0.0.1:8080:8080 \
     "$SANDBOX_IMAGE"
+fi
+
+log "安装每周沙箱临时目录清理定时任务（保留 7 天，保护 60G 磁盘）"
+if [ -f "$APP_DIR/scripts/cleanup_sandbox.sh" ]; then
+  chmod +x "$APP_DIR/scripts/cleanup_sandbox.sh"
+  cat >/etc/cron.d/boxpilot-sandbox-cleanup <<EOF
+15 4 * * 0 root SANDBOX_NAME=$SANDBOX_NAME RETENTION_DAYS=7 $APP_DIR/scripts/cleanup_sandbox.sh >> $DATA_DIR/logs/sandbox-cleanup.log 2>&1
+EOF
+  chmod 644 /etc/cron.d/boxpilot-sandbox-cleanup
 fi
 
 log "安装 uv"

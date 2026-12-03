@@ -25,4 +25,9 @@ export const schedulesApi = {
     apiRequest<TaskRecord[]>(`/schedules/${encodeURIComponent(scheduleId)}/runs`, {
       query: { limit },
     }),
+  openWorkspace: (scheduleId: string) =>
+    apiRequest<{ workspace_id: string; name: string }>(
+      `/schedules/${encodeURIComponent(scheduleId)}/workspace`,
+      { method: 'POST' },
+    ),
 };

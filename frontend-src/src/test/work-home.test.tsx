@@ -5,7 +5,7 @@ import * as client from '../api/client';
 import { ConversationHistory } from '../components/ConversationHistory';
 import { WorkHomePage } from '../pages/WorkHomePage';
 import { kbApi, workspaceApi } from '../api';
-import { pendingKey } from '../features/workspace/StartConversation';
+import { pendingKey, shouldAutoUnbindCard } from '../features/workspace/StartConversation';
 
 it('creates an independent session, updates sidebar history immediately, uploads sources, and hands off the prompt', async () => {
   vi.spyOn(workspaceApi, 'list').mockResolvedValue([]);
@@ -55,6 +55,9 @@ it('saves card configuration to the backend and fills the composer without execu
   expect(save).toHaveBeenCalledWith('/work-drafts', expect.objectContaining({ method: 'POST', body: expect.objectContaining({ workflows: [expect.objectContaining({ task_type: 'WEB_COMPARE', params: expect.objectContaining({ urls: ['https://example.com/a', 'https://example.com/b'] }) })] }) }));
   expect(create).not.toHaveBeenCalled();
   expect(screen.getByText('任务卡片已保存并同步后端')).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText('任务提示词'), { target: { value: '请按已配置维度比较两个网页，并重点补充价格差异。' } });
+  expect(screen.getByText(/已绑定任务卡片（发送时先执行卡片配置，再结合新提示词解读）/)).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '解除绑定' })).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: /开始执行/ }));
   expect(await screen.findByText('卡片执行会话')).toBeInTheDocument();
   expect(JSON.parse(sessionStorage.getItem(pendingKey('ws_card'))!).draftId).toBe('draft_1');
@@ -127,6 +130,47 @@ it('filters historical sessions via search input and recommends relevant KBs on 
   fireEvent.click(screen.getByRole('button', { name: /开始执行/ }));
   expect(await screen.findByText('工作台')).toBeInTheDocument();
   expect(bindSpy).toHaveBeenCalledWith('ws_kb_linked', { kb_ids: ['kb_sales', 'kb_comp'] });
+  sessionStorage.clear();
+  vi.restoreAllMocks();
+});
+
+it('auto-unbinds stale task card when prompt target is replaced or cleared, and supports one-click restore', async () => {
+  expect(shouldAutoUnbindCard('整理网页 https://a.example.com', '整理网页 https://a.example.com，重点提取价格')).toBe(false);
+  expect(shouldAutoUnbindCard('整理网页 https://a.example.com', '整理网页 https://b.example.com')).toBe(true);
+  expect(shouldAutoUnbindCard('对比 example.com 与 demo.org', '帮我写一份季度产品复盘大纲')).toBe(true);
+
+  vi.spyOn(workspaceApi, 'create').mockResolvedValue({ id: 'ws_unbound' } as never);
+  vi.spyOn(client, 'apiRequest').mockResolvedValue({
+    draft_id: 'draft_old',
+    capability: 'WEB_DIGEST',
+    prompt: '整理网页 https://a.example.com',
+  });
+  render(
+    <MemoryRouter>
+      <Routes>
+        <Route path="/" element={<WorkHomePage />} />
+        <Route path="/agent" element={<div>执行页</div>} />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  fireEvent.click(screen.getByRole('button', { name: /网页整理/ }));
+  fireEvent.change(screen.getByPlaceholderText('https://example.com'), { target: { value: 'https://a.example.com' } });
+  fireEvent.click(screen.getByRole('button', { name: '保存并填入对话框' }));
+  await waitFor(() => expect(screen.getByLabelText('任务提示词')).toHaveValue('整理网页 https://a.example.com'));
+
+  // 彻底更换目标网址 -> 自动解除旧卡片绑定并出现可恢复提示
+  fireEvent.change(screen.getByLabelText('任务提示词'), { target: { value: '整理网页 https://b.example.com' } });
+  expect(screen.getByRole('status')).toHaveTextContent('已自动解除旧任务卡片绑定');
+  expect(screen.queryByText('任务卡片已保存并同步后端')).not.toBeInTheDocument();
+
+  // 一键恢复绑定后重新携带旧 draftId；再次移除后发送不含 draftId
+  fireEvent.click(screen.getByRole('button', { name: '恢复绑定' }));
+  expect(screen.getByRole('button', { name: '解除绑定' })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '解除绑定' }));
+  fireEvent.click(screen.getByRole('button', { name: /开始执行/ }));
+  expect(await screen.findByText('执行页')).toBeInTheDocument();
+  expect(JSON.parse(sessionStorage.getItem(pendingKey('ws_unbound'))!).draftId).toBeUndefined();
   sessionStorage.clear();
   vi.restoreAllMocks();
 });

@@ -30,17 +30,20 @@ class Settings(BaseSettings):
     MAX_CSV_TOTAL_BYTES: int = 20 * 1024 * 1024
     TRUSTED_GIT_HOSTS: str = "github.com,gitee.com,gitlab.com"
     REPO_CLONE_ATTEMPTS: int = 2
-    REPO_CLONE_TIMEOUT_SECONDS: int = 120
+    REPO_CLONE_TIMEOUT_SECONDS: int = 55
+    REPO_GITHUB_MIRROR_PREFIX: str = ""
     REPO_TEST_TIMEOUT_SECONDS: int = 180
-    REPO_INSTALL_TIMEOUT_SECONDS: int = 240
-    REPO_PYTHON_INSTALL_TIMEOUT_SECONDS: int = 180
+    REPO_INSTALL_TIMEOUT_SECONDS: int = 120
+    REPO_PYTHON_INSTALL_TIMEOUT_SECONDS: int = 120
     # uv 的两类源要分开配置：UV_INDEX_URL 管 Python 包，UV_PYTHON_INSTALL_MIRROR 管解释器下载。
     # 默认走 npmmirror，GitHub 直连过慢时也能在几秒内装好 3.13；需要官方源时显式设为空字符串。
-    # 默认用阿里云镜像，避免沙箱直连 PyPI 超时；需要官方源时显式设为空字符串。
+    # 默认阿里云为主源、清华源为备用源，避免沙箱直连 PyPI 超时；需要官方源时显式设为空字符串。
     UV_INDEX_URL: str = "https://mirrors.aliyun.com/pypi/simple/"
+    UV_EXTRA_INDEX_URL: str = "https://pypi.tuna.tsinghua.edu.cn/simple"
     UV_PYTHON_INSTALL_MIRROR: str = (
         "https://registry.npmmirror.com/-/binary/python-build-standalone"
     )
+    NPM_REGISTRY_URL: str = "https://registry.npmmirror.com"
     WEB_ACCEPTANCE_TIMEOUT_SECONDS: int = 60
     # 正文提取：优先用 trafilatura 解析原始 DOM，过短或失败时回退到沙箱 Readability/可见文本。
     EXTRACT_ENGINE: str = "trafilatura"
@@ -79,6 +82,8 @@ class Settings(BaseSettings):
     LLM_MAX_RETRIES: int = 2
     LLM_TEMPERATURE: float | None = None
     LLM_MAX_OUTPUT_TOKENS: int = 2000
+    # 默认遵循系统代理；若本机代理干扰国内模型域名（如 dashscope.aliyuncs.com），可在 .env 设为 false 走直连
+    LLM_TRUST_ENV_PROXY: bool = True
     # 定时任务：后台线程按固定间隔扫描到期记录，不依赖外部 cron 服务。
     SCHEDULE_POLL_SECONDS: int = 20
     SCHEDULE_MAX_PER_TICK: int = 5
@@ -88,8 +93,8 @@ class Settings(BaseSettings):
     WORKSPACE_AGENT_ENABLED: bool = True
     WORKSPACE_UPLOAD_MAX_BYTES: int = 20 * 1024 * 1024
     # Agent Harness 6 项防线默认预算：软预算强制优雅收尾，硬预算物理兜底。
-    AGENT_SOFT_STEPS: int = 6
-    AGENT_HARD_STEPS: int = 8
+    AGENT_SOFT_STEPS: int = 8
+    AGENT_HARD_STEPS: int = 10
     AGENT_MAX_OUTPUT_TOKENS: int = 8192
     AGENT_MAX_TOKEN_BUDGET: int = 80_000
     AGENT_RUN_TIMEOUT_SECONDS: int = 240
@@ -108,7 +113,7 @@ class Settings(BaseSettings):
     AGENT_USE_LANGGRAPH: bool = True
     AGENT_USE_SANDBOX: bool = False
     REPO_WIKI_ENABLED_DEFAULT: bool = False
-    REPO_WIKI_MAX_TRACE_STEPS: int = 6
+    REPO_WIKI_MAX_TRACE_STEPS: int = 3
     DEEP_RESEARCH_MAX_HOPS: int = 2
     DEEP_RESEARCH_MAX_SOURCES: int = 8
     DEEP_RESEARCH_SOURCE_MAX_CHARS: int = 6000
@@ -116,6 +121,9 @@ class Settings(BaseSettings):
     SEARCH_PROVIDER: str = ""
     SEARCH_API_KEY: str = ""
     SEARCH_API_BASE_URL: str = ""
+    # 2C4G 轻量化优化：静态网页优先直连 HTTP + trafilatura 抓取，动态页/截图/验收再回退沙箱浏览器
+    WEB_LIGHTWEIGHT_FETCH: bool = True
+    WEB_LIGHTWEIGHT_TIMEOUT_SECONDS: int = 12
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[1] / ".env",

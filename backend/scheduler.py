@@ -65,9 +65,12 @@ class TaskRunner:
         # 取消请求只对正在运行的任务生效，在步骤边界检查，避免中断正在写的产物。
         self._state_lock = threading.Lock()
         self._cancel_requested: set[str] = set()
+        # 记录当前因等待共享沙箱锁而排队的任务数，供多会话前端展示排队提示。
+        self._waiting_count: int = 0
         # 失败后待自动重试的任务，等当前执行释放全局锁再逐个跑。
         self._auto_queue: list[str] = []
         self.kb = None
+        self.on_task_finished = None
         self.log = get_logger("scheduler")
 
     def register(self, task_type: TaskType, template: TaskTemplate) -> None:
@@ -77,16 +80,74 @@ class TaskRunner:
     def supported_types(self) -> set[TaskType]:
         return set(self.templates)
 
-    def run(self, task_id: str) -> None:
-        """串行执行任务，保证状态记录和共享浏览器不会被并发请求打乱。"""
-        with self._execution_lock:
+    def _fire_finished_hook(self, task_id: str) -> None:
+        hook = getattr(self, "on_task_finished", None)
+        if hook is None:
+            return
+        try:
+            hook(task_id)
+        except Exception:
+            self.log.exception("task_finished_hook_failed", extra={"task_id": task_id})
+
+    def _needs_global_sandbox_lock(self, task_id: str) -> bool:
+        """深度研究与多网页对比在开启轻量直连抓取时无需全程独占沙箱锁，仅浏览器回退瞬间再按需加锁。"""
+        if not (settings.WEB_LIGHTWEIGHT_FETCH and isinstance(self.sandbox, SandboxAdapter)):
+            return True
+        task = self.store.get_task(task_id)
+        if task is None:
+            return True
+        if task.task_type == TaskType.WEB_COMPARE:
+            return False
+        if task.task_type == TaskType.WEB_DIGEST and str((task.params or {}).get("mode") or "").strip().lower() == "deep_research":
+            return False
+        return True
+
+    def run(
+        self,
+        task_id: str,
+        *,
+        on_queue_wait=None,
+        on_queue_acquired=None,
+    ) -> None:
+        """按任务需求执行：需独占沙箱浏览器的任务串行排队，可直连抓取的深研/对比释放锁支持多会话并发。"""
+        if not self._needs_global_sandbox_lock(task_id):
             try:
-                self._run_locked(task_id)
+                self._run_locked(task_id, sandbox_lock=self._execution_lock)
             finally:
-                # 无论成功、失败还是取消，都不能让取消标记泄漏到下一次执行。
                 with self._state_lock:
                     self._cancel_requested.discard(task_id)
                 self._notify(task_id)
+                self._fire_finished_hook(task_id)
+        else:
+            acquired = self._execution_lock.acquire(blocking=False)
+            if not acquired:
+                with self._state_lock:
+                    self._waiting_count += 1
+                    ahead = self._waiting_count
+                if on_queue_wait is not None:
+                    try:
+                        on_queue_wait(ahead)
+                    except Exception:
+                        pass
+                self._execution_lock.acquire()
+                with self._state_lock:
+                    self._waiting_count = max(0, self._waiting_count - 1)
+                if on_queue_acquired is not None:
+                    try:
+                        on_queue_acquired()
+                    except Exception:
+                        pass
+            try:
+                self._run_locked(task_id)
+            finally:
+                try:
+                    # 无论成功、失败还是取消，都不能让取消标记泄漏到下一次执行。
+                    with self._state_lock:
+                        self._cancel_requested.discard(task_id)
+                    self._notify(task_id)
+                    self._fire_finished_hook(task_id)
+                finally:
+                    self._execution_lock.release()
         # 自动重试放在锁外排队，避免递归获取同一个非重入锁。
         while self._auto_queue:
             next_id = self._auto_queue.pop(0)
@@ -97,6 +158,7 @@ class TaskRunner:
                     with self._state_lock:
                         self._cancel_requested.discard(next_id)
                     self._notify(next_id)
+                    self._fire_finished_hook(next_id)
 
     AUTO_RETRY_CODES = {
         "SANDBOX_UNAVAILABLE",
@@ -213,7 +275,7 @@ class TaskRunner:
         source = self.artifact_store.resolve(source_task_id, "input.csv")
         self.artifact_store.write_bytes(target_task_id, "input.csv", source.read_bytes(), "text/csv")
 
-    def _run_locked(self, task_id: str) -> None:
+    def _run_locked(self, task_id: str, *, sandbox_lock: threading.Lock | None = None) -> None:
         # 只执行 PENDING 任务，防止同一任务被重复调度。
         task = self.store.get_task(task_id)
         if task is None or task.status != TaskStatus.PENDING:
@@ -256,6 +318,8 @@ class TaskRunner:
         )
         # Context 只暴露任务参数和产物目录，模板不能直接修改任务状态。
         context = TaskContext(task_id=task_id, params=task.params, artifact_store=self.artifact_store)
+        if sandbox_lock is not None:
+            context.state["_sandbox_lock"] = sandbox_lock
         completed_steps: list[str] = []
         task_result: dict = {}
         task_deadline = time.monotonic() + max(1, settings.TASK_TIMEOUT_SECONDS)

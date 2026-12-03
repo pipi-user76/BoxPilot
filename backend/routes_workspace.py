@@ -144,11 +144,12 @@ def list_workspaces(request: Request, create_default: bool = True):
 def create_workspace(payload: WorkspaceCreate, request: Request):
     uid = _uid(request)
     try:
-        effective_name = (
+        raw_name = (
             derive_smart_title(payload.initial_prompt)
             if payload.initial_prompt.strip()
             else payload.name.strip()
         )
+        effective_name = _ws(request).store.ensure_unique_workspace_name(uid, raw_name)
         created = _ws(request).create_workspace(
             uid, effective_name, payload.description, folder_id=payload.folder_id
         )
@@ -189,7 +190,8 @@ def auto_title_workspace(workspace_id: str, payload: WorkspaceAutoTitleRequest, 
     try:
         ws.require_workspace(workspace_id, uid)
         agent = _agent(request)
-        title = generate_ai_session_title(payload.prompt, fast_llm=agent.fast_llm or agent.strong_llm)
+        raw_title = generate_ai_session_title(payload.prompt, fast_llm=agent.fast_llm or agent.strong_llm)
+        title = ws.store.ensure_unique_workspace_name(uid, raw_title, exclude_workspace_id=workspace_id)
         updated = ws.store.rename_workspace(workspace_id, uid, title)
         if updated is None:
             raise WorkspaceError("WORKSPACE_NOT_FOUND", "工作空间不存在或无权访问", 404)
@@ -263,6 +265,21 @@ async def upload_resource(workspace_id: str, request: Request, file: UploadFile 
     data = await file.read()
     try:
         return ws.upload_file(workspace_id, _uid(request), file.filename or "upload.txt", data)
+    except WorkspaceError as exc:
+        return _err(exc)
+
+
+@router.post("/workspaces/from-task")
+def open_workspace_from_task(payload: WorkspaceTaskImportRequest, request: Request):
+    """按任务 ID 定位已有会话，或为定时/历史任务自动创建并导入结果到云端工作台会话。"""
+    ws = _ws(request)
+    try:
+        return ws.open_workspace_for_task(
+            _uid(request),
+            payload.task_id,
+            allow_admin=_is_admin(request),
+            include_chat=payload.include_chat,
+        )
     except WorkspaceError as exc:
         return _err(exc)
 

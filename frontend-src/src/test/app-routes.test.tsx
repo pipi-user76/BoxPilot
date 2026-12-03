@@ -4,11 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider } from '../contexts/AuthContext';
 import { AppRoutes } from '../App';
 
-vi.mock('../pages/TasksPage', () => ({
-  TasksPage: () => <div data-testid="mock-tasks-page">Mock Tasks Page</div>,
+vi.mock('../pages/WorkHomePage', () => ({
+  WorkHomePage: () => <div data-testid="mock-work-page">Mock Work Home Page</div>,
 }));
-vi.mock('../pages/CreateTaskPage', () => ({
-  CreateTaskPage: () => <div data-testid="mock-create-page">Mock Create Page</div>,
+vi.mock('../pages/WorkspacePage', () => ({
+  WorkspacePage: () => <div data-testid="mock-agent-page">Mock Agent Page</div>,
 }));
 vi.mock('../pages/KbPage', () => ({
   KbPage: () => <div data-testid="mock-kb-page">Mock KB Page</div>,
@@ -70,16 +70,20 @@ describe('AppRoutes', () => {
     unmount();
 
     renderRoute('/workspace.html?view=https%3A%2F%2Fevil.example');
-    expect(await screen.findByTestId('mock-tasks-page')).toBeInTheDocument();
+    expect(await screen.findByTestId('mock-work-page')).toBeInTheDocument();
   });
 
-  it('supports both clean SPA routes and legacy .html routes', async () => {
+  it('supports clean SPA routes, legacy .html routes, and redirects removed task workbench routes to /work', async () => {
     mockAuthenticatedAdmin();
     const cases: Array<[string, string]> = [
-      ['/tasks', 'mock-tasks-page'],
-      ['/task_list.html', 'mock-tasks-page'],
-      ['/create', 'mock-create-page'],
-      ['/create_task.html', 'mock-create-page'],
+      ['/', 'mock-work-page'],
+      ['/work', 'mock-work-page'],
+      ['/agent', 'mock-agent-page'],
+      ['/agent.html', 'mock-agent-page'],
+      ['/tasks', 'mock-work-page'],
+      ['/task_list.html', 'mock-work-page'],
+      ['/create', 'mock-work-page'],
+      ['/create_task.html', 'mock-work-page'],
       ['/kb', 'mock-kb-page'],
       ['/kb.html', 'mock-kb-page'],
       ['/schedules', 'mock-schedules-page'],
@@ -95,9 +99,9 @@ describe('AppRoutes', () => {
     }
   });
 
-  it('falls back unknown wildcard routes to TasksPage', async () => {
+  it('falls back unknown wildcard routes to WorkHomePage', async () => {
     mockAuthenticatedAdmin();
     renderRoute('/does-not-exist/foo');
-    expect(await screen.findByTestId('mock-tasks-page')).toBeInTheDocument();
+    expect(await screen.findByTestId('mock-work-page')).toBeInTheDocument();
   });
 });

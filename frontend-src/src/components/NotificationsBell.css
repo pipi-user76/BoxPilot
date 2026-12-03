@@ -31,6 +31,16 @@
   gap: 10px;
   flex: 1;
   min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bp-notify-link:disabled {
+  opacity: 0.65;
+  cursor: wait;
 }
 
 .bp-notify-body-grow {
