@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { isMindmapSource, MindmapChart } from './MindmapChart';
+import { copyTextToClipboard } from '../utils/browser';
 import './markdown.css';
 
 export function safeLink(value: string): string | undefined {
@@ -160,7 +161,7 @@ function CodeBlock({ children, className }: { children?: React.ReactNode; classN
   const [copied, setCopied] = useState(false);
   if (className === 'language-mermaid') return <MermaidBlock source={source} />;
   return <div className="bp-code-block"><button type="button" onClick={() => {
-    void navigator.clipboard?.writeText(source).then(() => setCopied(true)).catch(() => setCopied(false));
+    void copyTextToClipboard(source).then((ok) => setCopied(ok));
   }}>{copied ? '已复制' : '复制代码'}</button><pre><code className={className}>{children}</code></pre></div>;
 }
 

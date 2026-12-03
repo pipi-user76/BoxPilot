@@ -2,5 +2,7 @@
 # 登录与权限由 BoxPilot 自己处理，这里只做 80 端口转发。
 :80 {
 	encode zstd gzip
-	reverse_proxy 127.0.0.1:8000
+	reverse_proxy 127.0.0.1:8000 {
+		flush_interval -1
+	}
 }

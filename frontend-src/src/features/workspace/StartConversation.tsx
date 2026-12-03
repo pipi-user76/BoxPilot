@@ -4,6 +4,7 @@ import { notifySessionsChanged } from '../../components/ConversationHistory';
 import { kbApi, workspaceApi } from '../../api';
 import type { KbRecommendation, KnowledgeBaseRecord } from '../../types';
 import { TaskCards, type SavedTaskCard } from './TaskCards';
+import { generateRequestId } from '../../utils/browser';
 
 export const pendingKey = (id: string) => `boxpilot.pending.${id}`;
 
@@ -191,7 +192,7 @@ export function StartConversation() {
       }
       sessionStorage.setItem(
         pendingKey(workspaceId),
-        JSON.stringify({ prompt: text, requestId: crypto.randomUUID(), draftId: card?.draft_id }),
+        JSON.stringify({ prompt: text, requestId: generateRequestId(), draftId: card?.draft_id }),
       );
       navigate(`/agent?workspace=${encodeURIComponent(workspaceId)}`);
     } catch (e) {

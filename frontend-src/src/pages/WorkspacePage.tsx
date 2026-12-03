@@ -27,6 +27,7 @@ import type {
   WorkspaceRecord,
   WorkspaceResourceRecord,
 } from '../types';
+import { generateRequestId } from '../utils/browser';
 import '../features/workspace/conversation.css';
 
 type Bundle = {
@@ -570,7 +571,7 @@ export function WorkspacePage() {
                           void send(
                             activeId,
                             run.question,
-                            crypto.randomUUID(),
+                            generateRequestId(),
                             lastDraftByWorkspace.current.get(activeId),
                             run.id,
                           )
@@ -583,7 +584,7 @@ export function WorkspacePage() {
                         type="button"
                         disabled={waiting}
                         onClick={() =>
-                          void send(activeId, run.question, crypto.randomUUID(), undefined, run.id)
+                          void send(activeId, run.question, generateRequestId(), undefined, run.id)
                         }
                       >
                         ↻ 重新生成
@@ -631,7 +632,7 @@ export function WorkspacePage() {
         onSubmit={(e) => {
           e.preventDefault();
           if (activeId && question.trim()) {
-            void send(activeId, question.trim(), crypto.randomUUID());
+            void send(activeId, question.trim(), generateRequestId());
           }
         }}
       >
@@ -652,7 +653,7 @@ export function WorkspacePage() {
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               if (question.trim() && !waiting) {
-                void send(activeId, question.trim(), crypto.randomUUID());
+                void send(activeId, question.trim(), generateRequestId());
               }
             }
           }}

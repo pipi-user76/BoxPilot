@@ -6,6 +6,7 @@ import { EChartsArtifactCard } from './EChartsArtifactCard';
 import { KnowledgePanel } from './KnowledgePanel';
 import { parseCsvSummaryJson, WorkspaceCsvDashboard } from './WorkspaceCsvDashboard';
 import { parseAcceptanceJson, WorkspaceInspectionSummary } from './WorkspaceInspectionSummary';
+import { copyTextToClipboard } from '../../utils/browser';
 
 export type ArtifactGroupKey = 'report' | 'chart' | 'data' | 'other';
 export type ArtifactTier = 'primary' | 'process';
@@ -318,13 +319,10 @@ export function ArtifactViewer({
             <button
               type="button"
               onClick={() => {
-                void navigator.clipboard
-                  ?.writeText(content)
-                  .then(() => {
-                    setCopied(true);
-                    window.setTimeout(() => setCopied(false), 1800);
-                  })
-                  .catch(() => setCopied(false));
+                void copyTextToClipboard(content).then((ok) => {
+                  setCopied(ok);
+                  if (ok) window.setTimeout(() => setCopied(false), 1800);
+                });
               }}
             >
               {copied ? '已复制' : '复制'}

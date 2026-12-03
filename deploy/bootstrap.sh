@@ -34,7 +34,7 @@ log "创建服务账号与目录"
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then
   useradd --system --create-home --shell /bin/bash "$SERVICE_USER"
 fi
-mkdir -p "$APP_DIR" "$DATA_DIR/data" "$DATA_DIR/artifacts" "$DATA_DIR/logs"
+mkdir -p "$APP_DIR" "$DATA_DIR/data" "$DATA_DIR/data/workspaces" "$DATA_DIR/data/chroma" "$DATA_DIR/artifacts" "$DATA_DIR/logs"
 chown -R "$SERVICE_USER":"$SERVICE_USER" "$DATA_DIR"
 
 if [ -n "$REPO_URL" ] && [ ! -d "$APP_DIR/.git" ]; then
@@ -131,15 +131,23 @@ if [ ! -f /etc/boxpilot.env ]; then
   SESSION_SECRET="$(openssl rand -hex 32)"
   cat >/etc/boxpilot.env <<EOF
 DATABASE_PATH=$DATA_DIR/data/boxpilot.db
+WORKSPACE_ROOT=$DATA_DIR/data/workspaces
+CHROMA_PATH=$DATA_DIR/data/chroma
 ARTIFACT_ROOT=$DATA_DIR/artifacts
 LOG_FILE=$DATA_DIR/logs/boxpilot.jsonl
 LOG_LEVEL=INFO
 SANDBOX_URL=http://127.0.0.1:8080
+TRUST_PROXY_DNS=false
 SESSION_SECRET=$SESSION_SECRET
 SESSION_COOKIE_SECURE=false
 AUTH_REQUIRED=true
 UV_INDEX_URL=$UV_INDEX_URL
 UV_PYTHON_INSTALL_MIRROR=$UV_PYTHON_INSTALL_MIRROR
+# 如需启用 AI 对话、智能标题、DeepWiki、有界深度研究与知识库问答，请填入大模型 API 配置并重启 boxpilot：
+# LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+# LLM_API_KEY=
+# LLM_MODEL=qwen-plus
+# LLM_EMBEDDING_MODEL=text-embedding-v3
 EOF
   chown root:"$SERVICE_USER" /etc/boxpilot.env
   chmod 640 /etc/boxpilot.env

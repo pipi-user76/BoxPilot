@@ -18,6 +18,7 @@ import {
 } from '../features/kb/kbUtils';
 import '../features/users/users.css';
 import '../features/kb/kb.css';
+import { copyTextToClipboard } from '../utils/browser';
 
 const MAX_PARTIAL_DOC_IDS = 50;
 
@@ -619,11 +620,9 @@ export const KbPage: React.FC = () => {
   };
 
   const handleCopy = (text: string) => {
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).then(() => setHint('已复制到剪贴板'));
-    } else {
-      setHint('已复制');
-    }
+    void copyTextToClipboard(text).then((ok) => {
+      setHint(ok ? '已复制到剪贴板' : '复制失败，请手动选中复制');
+    });
   };
 
   const handleCreateKb = async (event: React.FormEvent) => {
