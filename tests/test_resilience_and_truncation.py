@@ -345,6 +345,111 @@ class ResilienceAndTruncationTests(unittest.TestCase):
         finally:
             remove_temp_dir(root)
 
+    def test_deep_research_recovers_from_provider_content_filter_400(self) -> None:
+        from backend.agent.graphs.deep_research_graph import run_deep_research_graph
+
+        class _FilterOnRawBodyLLM:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def available(self) -> bool:
+                return True
+
+            def chat(self, messages, **kwargs):
+                self.calls += 1
+                joined = "\n".join(str(m.get("content") or "") for m in messages)
+                if "RAW_UNSAFE_EXTERNAL_SNIPPET" in joined:
+                    raise LLMError("LLM_HTTP_ERROR", "模型服务返回 400 (Input data may contain inappropriate content.)")
+                return ChatResult(text="> **核心结论**：通过多源交叉验证与引用锚定控制幻觉。\n\n## 一、核心要点\n- 要点一")
+
+        llm = _FilterOnRawBodyLLM()
+        fake_fetch = lambda url, **kw: {
+            "ok": True,
+            "url": url,
+            "title": "LLM 溯源方法",
+            "markdown": "RAW_UNSAFE_EXTERNAL_SNIPPET " + ("正文内容 " * 40),
+            "links": [],
+        }
+        out = run_deep_research_graph(
+            research_goal="怎么控制来源可信度、减少幻觉",
+            seed_urls=["https://example.com/rag"],
+            strong_llm=llm,
+            fast_llm=llm,
+            fetch_url_fn=fake_fetch,
+            max_hops=0,
+            max_sources=1,
+        )
+        self.assertFalse(out["degraded"])
+        self.assertIn("安全过滤提示", out["report_markdown"])
+        self.assertIn("核心结论", out["report_markdown"])
+
+    def test_deep_research_filters_irrelevant_search_results_and_off_topic_bodies(self) -> None:
+        from backend.agent.graphs.deep_research_graph import (
+            _build_clean_search_queries,
+            run_deep_research_graph,
+        )
+        from backend.web_search import SearchResultItem
+
+        queries = _build_clean_search_queries(
+            "深度研究：网页爬虫 + LLM 摘要做深度研究，怎么控制来源可信度、减少幻觉，引用溯源怎么做？",
+            ["核心概念与背景：RAG 引用溯源与幻觉评测"],
+        )
+        self.assertTrue(queries)
+        self.assertIn("LLM", queries[0])
+        self.assertNotIn("深度研究：", queries[0])
+
+        class _NoisySearch:
+            def available(self) -> bool:
+                return True
+
+            def search(self, query: str, *, max_results: int = 6):
+                return [
+                    SearchResultItem("用户登录 - 某站点", "https://example.com/login", "请登录", "bing"),
+                    SearchResultItem("今日美食菜谱推荐", "https://example.com/food-recipe", "红烧肉做法大全", "bing"),
+                    SearchResultItem("LLM 幻觉控制与引用溯源最佳实践", "https://example.com/llm-citation-guide", "讲解 RAG 摘要可信度与引用溯源", "bing"),
+                    SearchResultItem("看似擦边但正文跑题的页面", "https://example.com/llm-clickbait", "LLM 广告", "bing"),
+                ]
+
+        class _SimpleLLM:
+            def available(self) -> bool:
+                return True
+
+            def chat(self, messages, **kwargs):
+                return ChatResult(text="> **核心结论**：通过引用锚定降低幻觉 [1]。\n\n## 五、参考文献\n- [1] [LLM 幻觉控制与引用溯源最佳实践](https://example.com/llm-citation-guide)")
+
+        def _fake_fetch(url: str):
+            if "llm-citation-guide" in url:
+                return {
+                    "ok": True,
+                    "url": url,
+                    "title": "LLM 幻觉控制与引用溯源最佳实践",
+                    "markdown": "使用网页爬虫与 LLM 摘要时，通过来源可信度评分、RAG 减少幻觉与严格引用溯源可显著提升质量。" * 4,
+                    "links": ["https://example.com/about", "https://example.com/privacy"],
+                }
+            return {
+                "ok": True,
+                "url": url,
+                "title": "促销活动首页",
+                "markdown": "全场五折包邮限时秒杀，立即抢购新款运动鞋和家居用品。" * 6,
+                "links": [],
+            }
+
+        out = run_deep_research_graph(
+            research_goal="网页爬虫 + LLM 摘要做深度研究，怎么控制来源可信度、减少幻觉，引用溯源怎么做？",
+            seed_urls=[],
+            strong_llm=_SimpleLLM(),
+            fast_llm=_SimpleLLM(),
+            fetch_url_fn=_fake_fetch,
+            search_provider=_NoisySearch(),
+            max_hops=1,
+            max_sources=4,
+        )
+        urls = [s["url"] for s in out["sources"]]
+        self.assertEqual(urls, ["https://example.com/llm-citation-guide"])
+        # 跑题页应被标记为 OFF_TOPIC 过滤掉，不进入有效来源
+        failed = [s for s in out["all_attempted_sources"] if not s.get("ok")]
+        self.assertTrue(any("OFF_TOPIC" in str(s.get("error") or "") for s in failed))
+
 
 if __name__ == "__main__":
     unittest.main()

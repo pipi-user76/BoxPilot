@@ -27,12 +27,36 @@ _PUBLIC_SEARCH_BLOCKED_HOSTS: tuple[str, ...] = (
     "weibo.com",
     "baijiahao.baidu.com",
     "mp.weixin.qq.com",
+    "pinterest.com",
+    "instagram.com",
+    "facebook.com",
+    "tiktok.com",
 )
+
+# 明显属于导航/登录/条款/聚合页的噪声路径（自动发现阶段剔除，减少无关来源）
+_NOISE_PATH_RE = re.compile(
+    r"/(?:login|signin|signup|register|logout|account|profile|settings|privacy|terms|legal|"
+    r"cookie|about|contact|careers|jobs|pricing|cart|checkout|search|tag|tags|category|"
+    r"categories|author|archive|feed|rss|sitemap)(?:/|$)",
+    re.I,
+)
+_BINARY_EXT_RE = re.compile(r"\.(?:jpg|jpeg|png|gif|webp|svg|ico|css|js|zip|rar|tar|gz|mp4|mp3|avi|exe|dmg)(?:$|\?)", re.I)
 
 
 def _is_login_wall_host(url: str) -> bool:
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     return any(host == blocked or host.endswith("." + blocked) for blocked in _PUBLIC_SEARCH_BLOCKED_HOSTS)
+
+
+def is_low_value_search_url(url: str) -> bool:
+    """识别明显非正文页面的噪声链接（登录/隐私条款/分类聚合/静态资源等）。"""
+    parsed = urllib.parse.urlparse(url or "")
+    path = (parsed.path or "").strip()
+    if _BINARY_EXT_RE.search(path):
+        return True
+    if _NOISE_PATH_RE.search(path):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -119,12 +143,16 @@ class PluggableSearchProvider:
         return safe
 
     def search_public(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]:
-        """无种子 URL 且未配置商业搜索 API 时的免密钥公网检索兜底（全量过 url_guard 并避开强登录墙域名）。"""
+        """无种子 URL 且未配置商业搜索 API 时的免密钥公网检索兜底（全量过 url_guard 并避开强登录墙与噪声路径）。"""
         if not self.enable_public_fallback or self.provider in {"none", "off", "disabled"} or not query.strip():
             return []
-        limit = max(1, min(8, int(max_results)))
-        raw = self._search_public_fallback(query, min(12, limit * 2))
-        open_items = [item for item in raw if not _is_login_wall_host(item.url)]
+        limit = max(1, min(10, int(max_results)))
+        raw = self._search_public_fallback(query, min(16, limit * 2 + 4))
+        open_items = [
+            item
+            for item in raw
+            if not _is_login_wall_host(item.url) and not is_low_value_search_url(item.url)
+        ]
         return self._filter_safe(open_items, limit)
 
     def search(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]:

@@ -14,7 +14,7 @@ from langgraph.types import Send, interrupt
 from backend.config import settings
 from backend.llm import ChatResult, LLMClient, LLMError
 from backend.validation import ValidationFailure, validate_public_url
-from backend.web_search import SearchProvider, default_search_provider
+from backend.web_search import SearchProvider, default_search_provider, is_low_value_search_url
 
 
 class DeepResearchState(TypedDict, total=False):
@@ -121,6 +121,122 @@ _BLOCKED_BODY_MARKERS: tuple[str, ...] = (
     "please verify you are a human",
     "cf-browser-verification",
 )
+
+
+_TEMPLATE_PREFIX_RE = re.compile(
+    r"^(?:深度研究|深研|核心概念与背景|关键事实、数据或方案对比|主要局限、争议或待核实缺口|研究目标)\s*[:：]\s*",
+    re.I,
+)
+_EN_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "what", "how", "why",
+    "when", "where", "which", "are", "was", "were", "can", "will", "should",
+    "into", "about", "using", "use", "based", "best", "guide", "tutorial", "vs",
+})
+_ZH_SPLIT_RE = re.compile(
+    r"(?:怎么做|怎么|如何|是什么|有哪些|为什么|什么|深度研究|深研|请问|帮我|一下|以及|或者|进行|通过|用于|关于|可以|需要|是否|问题|方法|方案|的|了|和|与|在|中|对|把|做|是|有)"
+)
+
+
+def _extract_topic_terms(text: str, *, limit: int = 12) -> list[str]:
+    """从研究目标/子问题中提炼高信噪比中英文核心检索词（去模板前缀与口语停用词）。"""
+    cleaned = _TEMPLATE_PREFIX_RE.sub("", (text or "").strip())
+    if not cleaned:
+        return []
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _push(tok: str) -> None:
+        t = tok.strip()
+        low = t.lower()
+        if not t or low in seen or low in _EN_STOPWORDS:
+            return
+        if re.fullmatch(r"[a-z0-9_.\-]+", low) and len(low) < 2:
+            return
+        if len(t) < 2:
+            return
+        seen.add(low)
+        terms.append(t)
+
+    # 1) 保留英文/数字技术词（如 LLM, RAG, PyTorch, Transformer）
+    for m in re.findall(r"[A-Za-z][A-Za-z0-9_+.\-]{1,24}", cleaned):
+        _push(m)
+
+    # 2) 提取中文核心词组：先按标点与口语虚词切分，过长片段按 2-4 字拆词以兼容中英文网页匹配
+    for seg in re.split(r"[\s,，。、；;:：!?！？()（）【】\[\]\"'`+/\-—]+", cleaned):
+        if not seg or not re.search(r"[\u4e00-\u9fff]", seg):
+            continue
+        for chunk in _ZH_SPLIT_RE.split(seg):
+            zh = re.sub(r"[^\u4e00-\u9fff]", "", chunk)
+            if len(zh) < 2:
+                continue
+            if len(zh) <= 5:
+                _push(zh)
+            else:
+                _push(zh[:4])
+                _push(zh[-4:])
+                if len(zh) >= 6:
+                    mid = len(zh) // 2
+                    _push(zh[mid - 2 : mid + 2])
+    return terms[:limit]
+
+
+def _build_clean_search_queries(goal: str, sub_questions: list[str]) -> list[str]:
+    """将自然语言长问句转化为 2–3 条紧凑、互补的搜索引擎查询词。"""
+    goal_terms = _extract_topic_terms(goal, limit=8)
+    queries: list[str] = []
+    if goal_terms:
+        queries.append(" ".join(goal_terms[:6]))
+    elif goal.strip():
+        queries.append(goal.strip()[:80])
+
+    anchor = goal_terms[:2]
+    for sq in (sub_questions or [])[:3]:
+        sq_terms = [t for t in _extract_topic_terms(sq, limit=6) if t.lower() not in {a.lower() for a in anchor}]
+        if sq_terms:
+            q = " ".join([*anchor, *sq_terms[:3]])
+            if q and q not in queries:
+                queries.append(q)
+        if len(queries) >= 3:
+            break
+    return queries or ([goal.strip()[:80]] if goal.strip() else [])
+
+
+def _score_relevance(
+    text: str,
+    terms: list[str],
+    *,
+    title: str = "",
+    url: str = "",
+) -> tuple[float, int]:
+    """计算候选/正文与研究主题词的确定性相关性得分，返回 (加权分, 独立命中词数)。"""
+    if not terms:
+        return 1.0, 0
+    low_title = (title or "").lower()
+    low_url = (url or "").lower()
+    low_body = (text or "").lower()
+    score = 0.0
+    matched = 0
+    for term in terms:
+        t = term.lower()
+        is_ascii_short = bool(re.fullmatch(r"[a-z0-9]{2}", t))
+        if is_ascii_short:
+            pat = re.compile(rf"\b{re.escape(t)}\b")
+            in_title = bool(pat.search(low_title))
+            in_url = bool(pat.search(low_url))
+            in_body = bool(pat.search(low_body))
+        else:
+            in_title = t in low_title
+            in_url = t in low_url
+            in_body = t in low_body
+        if in_title or in_url or in_body:
+            matched += 1
+        if in_title:
+            score += 3.0
+        if in_url:
+            score += 1.5
+        if in_body:
+            score += 1.0
+    return score, matched
 
 
 def _detect_blocked_or_shell_page(title: str, markdown: str) -> str:
@@ -259,6 +375,10 @@ def build_deep_research_graph(
         round_no = int(state.get("round_no") or 1)
         candidates: list[dict[str, Any]] = []
 
+        goal_text = str(state.get("research_goal") or "")
+        sub_qs = list(state.get("sub_questions") or [])
+        topic_terms = _extract_topic_terms(goal_text, limit=10)
+
         if round_no == 1:
             safe_seeds = _safe_public_urls(list(state.get("seed_urls") or []), limit=max_sources)
             for u in safe_seeds:
@@ -271,32 +391,55 @@ def build_deep_research_graph(
             use_api_search = search_cli.available() and len(candidates) < max_sources
             use_public_search = (not candidates) and (not use_api_search) and callable(getattr(search_cli, "search_public", None))
             if use_api_search or use_public_search:
-                queries = [str(state.get("research_goal") or "")] + list(state.get("sub_questions") or [])[:2]
+                queries = _build_clean_search_queries(goal_text, sub_qs)
+                scored_pool: list[tuple[float, int, str]] = []
+                pool_seen: set[str] = set(visited)
                 for q in queries:
-                    if len(candidates) >= max_sources:
-                        break
                     found_items = (
-                        search_cli.search(q, max_results=4)
+                        search_cli.search(q, max_results=6)
                         if use_api_search
-                        else search_cli.search_public(q, max_results=4)
+                        else search_cli.search_public(q, max_results=6)
                     )
                     for item in found_items:
-                        if item.url not in visited and len(candidates) < max_sources:
-                            candidates.append({"url": item.url, "hop": 1})
-                            visited.add(item.url)
+                        if not item.url or item.url in pool_seen or is_low_value_search_url(item.url):
+                            continue
+                        pool_seen.add(item.url)
+                        score, matched = _score_relevance(
+                            item.snippet,
+                            topic_terms,
+                            title=item.title,
+                            url=item.url,
+                        )
+                        # 有主题词时直接过滤完全无关的搜索结果（score == 0）
+                        if topic_terms and score <= 0.0:
+                            continue
+                        scored_pool.append((score, matched, item.url))
+
+                scored_pool.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                for _score, _matched, url in scored_pool:
+                    if len(candidates) >= max_sources:
+                        break
+                    candidates.append({"url": url, "hop": 1})
+                    visited.add(url)
         else:
-            # 第 2 轮（受控有界拓展，严格 ≤ max_hops 且总来源 ≤ max_sources）
+            # 第 2 轮（受控有界拓展，严格 ≤ max_hops 且总来源 ≤ max_sources，仅保留与主题相关的非噪声链接）
             max_hops = max(0, min(settings.DEEP_RESEARCH_MAX_HOPS, int(state.get("max_hops") or settings.DEEP_RESEARCH_MAX_HOPS)))
             remaining = max(0, max_sources - len(state.get("fetched_sources") or []))
             if remaining > 0 and max_hops >= 1:
                 next_urls: list[str] = []
                 for src in state.get("fetched_sources") or []:
-                    if int(src.get("hop") or 0) < max_hops:
+                    if src.get("ok") and int(src.get("hop") or 0) < max_hops:
                         next_urls.extend(src.get("candidate_links") or [])
-                for u in _safe_public_urls(next_urls, limit=remaining + 4):
-                    if u not in visited and len(candidates) < remaining:
-                        candidates.append({"url": u, "hop": round_no - 1})
-                        visited.add(u)
+                scored_links: list[tuple[float, str]] = []
+                for u in _safe_public_urls(next_urls, limit=remaining * 4 + 8):
+                    if u in visited or is_low_value_search_url(u):
+                        continue
+                    score, _ = _score_relevance("", topic_terms, url=u)
+                    scored_links.append((score, u))
+                scored_links.sort(key=lambda row: row[0], reverse=True)
+                for _score, u in scored_links[:remaining]:
+                    candidates.append({"url": u, "hop": round_no - 1})
+                    visited.add(u)
 
         return {"pending_urls": candidates, "visited_urls": sorted(visited)}
 
@@ -334,10 +477,18 @@ def build_deep_research_graph(
             cand_links = _safe_public_urls(list(fetched.get("links") or []), limit=8)
             excerpt = re.sub(r"\s+", " ", md).strip()[:500]
             blocked_reason = _detect_blocked_or_shell_page(title, md)
-            has_body = not blocked_reason
+            topic_text = " ".join([str(task.get("research_goal") or ""), *(str(q) for q in (task.get("sub_questions") or []))])
+            topic_terms = _extract_topic_terms(topic_text, limit=14)
+            rel_score, rel_matched = _score_relevance(md[:3000], topic_terms, title=title, url="")
+            # 对非用户手动指定的自动发现来源（hop > 0）执行跑题拦截：标题与正文必须真正命中主题词，不能仅靠 URL 擦边
+            off_topic_reason = ""
+            if not blocked_reason and int(task.get("hop") or 0) > 0 and topic_terms:
+                if rel_matched < 1 or rel_score < 1.0:
+                    off_topic_reason = f"OFF_TOPIC: 页面内容与研究目标相关性不足（命中 {rel_matched}/{len(topic_terms)} 词），已自动过滤"
+            has_body = not blocked_reason and not off_topic_reason
             err_msg = str(fetched.get("error") or "")
             if not has_body:
-                err_msg = err_msg or blocked_reason
+                err_msg = err_msg or blocked_reason or off_topic_reason
             return {
                 "fetched_sources": [
                     {
@@ -349,6 +500,7 @@ def build_deep_research_graph(
                         "markdown": md if has_body else "",
                         "excerpt": excerpt if has_body else "",
                         "candidate_links": cand_links if has_body else [],
+                        "relevance_score": round(rel_score, 2),
                     }
                 ]
             }
@@ -386,6 +538,10 @@ def build_deep_research_graph(
         sub_qs = list(state.get("sub_questions") or [])
         all_sources = list(state.get("fetched_sources") or [])
         valid_sources = [s for s in all_sources if s.get("ok")]
+        valid_sources.sort(
+            key=lambda s: (int(s.get("hop") or 0) == 0, float(s.get("relevance_score") or 0.0)),
+            reverse=True,
+        )
         failed_sources = [s for s in all_sources if not s.get("ok")]
         usage = dict(state.get("token_usage") or {})
 
@@ -548,14 +704,44 @@ def build_deep_research_graph(
                 if (llm_fast is not None and llm_fast is not llm_strong and getattr(llm_fast, "available", lambda: True)())
                 else llm_strong
             )
-            try:
-                res2 = _call_llm(recovery_client, [sys_msg, {"role": "user", "content": concise_prompt}])
-                last_res = res2
-                usage = _merge_usage(usage, res2.usage)
-                md = _unwrap_markdown_fence(res2.text or "")
-            except Exception as exc2:  # noqa: BLE001
-                if first_err is None:
-                    first_err = exc2
+            err_lower = str(first_err or "").lower()
+            is_content_filter = any(
+                k in err_lower
+                for k in ("inappropriate", "data_inspection_failed", "content_filter", "content_policy", "sensitive")
+            )
+            if is_content_filter:
+                # 第三方公网正文触发模型服务商内容安全过滤时，剔除外部网页原文，仅基于研究目标与来源元数据合规合成
+                meta_only_lines = [f"- [{idx}] {s['title']} ({s['url']})" for idx, s in enumerate(valid_sources, start=1)]
+                safe_prompt = (
+                    f"请基于研究目标与以下已采集来源清单，撰写一份精炼的中文 Markdown 研究报告（900–1400 字，直接输出纯 Markdown）。\n"
+                    f"注意：部分第三方公网网页原文触发了内容安全过滤，未传入模型正文；请基于通用专业知识回答研究目标，"
+                    f"并在报告末尾的参考文献中保留以下来源供用户核对（不要编造未提供的具体网页引用数据）。\n\n"
+                    f"研究目标：{goal}\n"
+                    f"子问题：{'；'.join(sub_qs)}\n\n"
+                    f"已采集来源清单：\n" + "\n".join(meta_only_lines)
+                )
+                try:
+                    res2 = _call_llm(recovery_client, [sys_msg, {"role": "user", "content": safe_prompt}])
+                    last_res = res2
+                    usage = _merge_usage(usage, res2.usage)
+                    raw_md = _unwrap_markdown_fence(res2.text or "")
+                    if raw_md:
+                        md = (
+                            "> **安全过滤提示**：部分第三方公网网页原文触发了模型服务商内容安全审核，已自动剔除原始网页正文并基于研究目标与来源清单完成报告合成。\n\n"
+                            + raw_md
+                        )
+                except Exception as exc2:  # noqa: BLE001
+                    if first_err is None:
+                        first_err = exc2
+            else:
+                try:
+                    res2 = _call_llm(recovery_client, [sys_msg, {"role": "user", "content": concise_prompt}])
+                    last_res = res2
+                    usage = _merge_usage(usage, res2.usage)
+                    md = _unwrap_markdown_fence(res2.text or "")
+                except Exception as exc2:  # noqa: BLE001
+                    if first_err is None:
+                        first_err = exc2
 
         try:
             if not md:
