@@ -127,6 +127,7 @@ class WorkspaceWikiGenerateRequest(BaseModel):
 
 class AgentRunCreate(BaseModel):
     draft_id: str | None = Field(default=None, min_length=1, max_length=80)
+    draft_ids: list[str] | None = Field(default=None, max_length=10)
     request_id: str | None = Field(default=None, min_length=1, max_length=80)
     replace_run_id: str | None = Field(default=None, min_length=1, max_length=80)
     delivery_mode: str = Field(default="reply", pattern="^(reply|report)$")

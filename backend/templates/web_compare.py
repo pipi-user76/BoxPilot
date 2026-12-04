@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import re
@@ -75,12 +76,27 @@ class WebCompareTemplate:
     def _collect(self, context: TaskContext) -> StepOutcome:
         pages: list[dict[str, Any]] = []
         sandbox_lock = context.state.get("_sandbox_lock")
+        urls = list(context.state["urls"])
         use_lightweight = bool(settings.WEB_LIGHTWEIGHT_FETCH and isinstance(self.sandbox, SandboxAdapter))
-        for index, url in enumerate(context.state["urls"], start=1):
-            if use_lightweight:
-                from backend.web_fetch import fetch_public_html
 
-                light = fetch_public_html(url, timeout_s=settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS)
+        # 轻量直连抓取无浏览器状态冲突，并发拉取全部来源，把多页抓取耗时从 N*T 降至 ~1*T
+        light_results: dict[int, dict[str, Any]] = {}
+        if use_lightweight and urls:
+            from backend.web_fetch import fetch_public_html
+
+            def _fetch_one(item: tuple[int, str]) -> tuple[int, dict[str, Any]]:
+                idx, u = item
+                return idx, fetch_public_html(u, timeout_s=min(10, settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS))
+
+            workers = min(4, len(urls))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for idx, res in pool.map(_fetch_one, enumerate(urls, start=1)):
+                    light_results[idx] = res
+
+        nav_timeout = min(25, int(self.timeout_s or 25))
+        for index, url in enumerate(urls, start=1):
+            if use_lightweight:
+                light = light_results.get(index) or {}
                 if light.get("ok"):
                     body_md = _tidy_markdown(
                         _absolutize_links(str(light.get("markdown") or ""), str(light.get("url") or url))
@@ -93,6 +109,7 @@ class WebCompareTemplate:
                                 "title": str(light.get("title") or url).strip() or url,
                                 "text": body_md[:MAX_CHARS_PER_PAGE],
                                 "markdown": body_md,
+                                "visible_text": str(light.get("visible_text") or ""),
                                 "words": _count_words(body_md),
                                 "items": [],
                                 "selector": "",
@@ -122,8 +139,35 @@ class WebCompareTemplate:
             if sandbox_lock is not None:
                 sandbox_lock.acquire()
             try:
-                opened = self.sandbox.navigate(url, timeout_s=self.timeout_s)
+                opened = self.sandbox.navigate(url, timeout_s=nav_timeout)
                 if not opened["success"]:
+                    err_code = str((opened.get("error") or {}).get("code") or "")
+                    if err_code not in {"VALIDATION_ERROR", "INVALID_URL"}:
+                        opened = self.sandbox.navigate(url, timeout_s=nav_timeout)
+                if not opened["success"]:
+                    from backend.web_fetch import fetch_github_repo_fallback, parse_github_repo_url
+
+                    if parse_github_repo_url(url):
+                        gh = fetch_github_repo_fallback(url, timeout_s=settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS)
+                        if gh.get("ok"):
+                            gh_md = _tidy_markdown(str(gh.get("markdown") or ""))
+                            if len(gh_md) >= 20:
+                                pages.append(
+                                    {
+                                        "url": url,
+                                        "index": index,
+                                        "title": str(gh.get("title") or url).strip() or url,
+                                        "text": gh_md[:MAX_CHARS_PER_PAGE],
+                                        "markdown": gh_md,
+                                        "visible_text": str(gh.get("visible_text") or ""),
+                                        "words": _count_words(gh_md),
+                                        "items": [],
+                                        "selector": "",
+                                        "screenshot": b"",
+                                        "extract_mode": "github_api_fallback",
+                                    }
+                                )
+                                continue
                     pages.append(
                         {
                             "url": url,
@@ -209,6 +253,7 @@ class WebCompareTemplate:
                         "title": title,
                         "text": body[:MAX_CHARS_PER_PAGE],
                         "markdown": markdown,
+                        "visible_text": body,
                         "words": _count_words(markdown),
                         "items": items,
                         "selector": selector,
@@ -238,14 +283,17 @@ class WebCompareTemplate:
                 "多页对比需要调用大模型做归纳分析，请先在 .env 配置 LLM_API_KEY 再重试。",
             )
 
-        # 未填对比维度时自动基于来源主题建议 4-5 个核心维度（无 LLM 时走默认维度）
+        # 未填对比维度时自动基于来源主题与用户关注点建议 4-5 个核心维度（无 LLM 时走默认维度）
         user_dims = context.params.get("dimensions")
+        user_focus = str(context.params.get("focus") or context.params.get("goal") or "").strip()
         if not user_dims and pages:
             try:
                 titles_preview = "\n".join(f"[{p['index']}] {p['title']}" for p in pages[:8])
+                if user_focus:
+                    titles_preview += f"\n\n用户重点要求：{user_focus[:300]}"
                 sug = self.llm.chat(
                     [
-                        {"role": "system", "content": "请根据待对比页面主题提炼 4-5 个最关键的横向对比维度，用中文顿号分隔输出一行，不要解释。"},
+                        {"role": "system", "content": "请根据待对比页面主题和用户重点要求提炼 4-5 个最关键的横向对比维度，用中文顿号分隔输出一行，不要解释。"},
                         {"role": "user", "content": titles_preview},
                     ],
                     max_tokens=80,
@@ -259,13 +307,16 @@ class WebCompareTemplate:
             except Exception:  # noqa: BLE001
                 pass
 
-        # 按维度选取有界片段，同时保留完整来源快照；不再只读取导语。
+        # 按维度选取有界片段，同时完整保留顺序正文直至上限（不再丢弃中间段落）。
         blocks = []
         matrix = []
         for page in pages:
-            paragraphs = re.split(r"\n\s*\n", page['markdown'])
+            raw_source_text = page.get("visible_text") or page["markdown"]
+            full_text = page["markdown"] if len(page["markdown"]) >= len(raw_source_text) * 0.75 else raw_source_text
+            paragraphs = [p for p in re.split(r"\n\s*\n", full_text) if p.strip()]
             selected = [p for p in paragraphs if any(dim in p for dim in dims)]
-            excerpt = '\n\n'.join((selected + paragraphs[:2] + paragraphs[-2:]))[:7000]
+            ordered_parts = list(dict.fromkeys([*selected, *paragraphs]))
+            excerpt = "\n\n".join(ordered_parts)[:7000]
             dimensions = {}
             if hasattr(self.llm, 'chat'):
                 try:
@@ -296,13 +347,25 @@ class WebCompareTemplate:
 
         label, report, last_error = "", "", ""
         for budget in (2400, 1600, 1000):
-            try:
-                streamed = "".join(self.llm.chat_stream(messages, max_tokens=budget))
-                candidate = self._split_label(streamed)
-            except Exception as exc:  # pragma: no cover - 依赖外部服务
-                last_error = str(exc)
-                logger.warning("compare_synthesis_failed", extra={"task_id": context.task_id, "budget": budget, "error": last_error[:200]})
+            streamed = ""
+            if hasattr(self.llm, "chat_stream"):
+                try:
+                    streamed = "".join(self.llm.chat_stream(messages, max_tokens=budget))
+                except Exception as exc:  # pragma: no cover - 依赖外部服务
+                    last_error = str(exc)
+                    logger.warning("compare_synthesis_stream_failed", extra={"task_id": context.task_id, "budget": budget, "error": last_error[:200]})
+            if not streamed.strip() and hasattr(self.llm, "chat"):
+                try:
+                    _chat_fn = getattr(self.llm, "chat_complete", None) or self.llm.chat
+                    res = _chat_fn(messages, max_tokens=budget)
+                    streamed = str(getattr(res, "text", "") or "")
+                except Exception as exc:  # pragma: no cover - 依赖外部服务
+                    last_error = str(exc)
+                    logger.warning("compare_synthesis_chat_failed", extra={"task_id": context.task_id, "budget": budget, "error": last_error[:200]})
+                    continue
+            if not streamed.strip():
                 continue
+            candidate = self._split_label(streamed)
             if candidate[1].strip():
                 label, report = candidate
                 break
@@ -390,6 +453,14 @@ class WebCompareTemplate:
                 (header + (page.get("markdown") or page.get("text") or "")).encode("utf-8"),
                 "text/markdown; charset=utf-8",
             ))
+            visible_raw = str(page.get("visible_text") or "").strip()
+            if visible_raw:
+                extra_specs.append(store.write_bytes(
+                    context.task_id,
+                    f"source-{page['index']}.raw.txt",
+                    (f"URL: {page['url']}\nTITLE: {page['title']}\n\n{visible_raw}\n").encode("utf-8"),
+                    "text/plain; charset=utf-8",
+                ))
             if page.get("items"):
                 extra_specs.append(store.write_bytes(
                     context.task_id,

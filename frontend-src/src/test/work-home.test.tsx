@@ -174,3 +174,68 @@ it('auto-unbinds stale task card when prompt target is replaced or cleared, and 
   sessionStorage.clear();
   vi.restoreAllMocks();
 });
+
+it('stacks multiple task cards without overwriting previous prompts and sends all draftIds', async () => {
+  vi.spyOn(workspaceApi, 'create').mockResolvedValue({ id: 'ws_multi' } as never);
+  let draftCalls = 0;
+  vi.spyOn(client, 'apiRequest').mockImplementation(async (path) => {
+    if (path === '/work-drafts') {
+      draftCalls += 1;
+      return draftCalls === 1
+        ? {
+            draft_id: 'draft_web',
+            capability: 'WEB_DIGEST',
+            prompt: '整理网页 https://a.example.com',
+          }
+        : {
+            draft_id: 'draft_repo',
+            capability: 'REPO_CHECK',
+            prompt: '检查仓库 https://github.com/demo/app 并生成架构导读',
+          };
+    }
+    return [] as never;
+  });
+
+  render(
+    <MemoryRouter>
+      <Routes>
+        <Route path="/" element={<WorkHomePage />} />
+        <Route path="/agent" element={<div>多任务执行页</div>} />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  // 第一张卡片：网页整理
+  fireEvent.click(screen.getByRole('button', { name: /网页整理/ }));
+  fireEvent.change(screen.getByPlaceholderText('https://example.com'), {
+    target: { value: 'https://a.example.com' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: '保存并填入对话框' }));
+  await waitFor(() =>
+    expect(screen.getByLabelText('任务提示词')).toHaveValue('整理网页 https://a.example.com'),
+  );
+
+  // 第二张卡片：代码仓库（必须叠加，不能顶替第一张）
+  fireEvent.click(screen.getByRole('button', { name: /代码仓库/ }));
+  fireEvent.change(screen.getByPlaceholderText(/github\.com/), {
+    target: { value: 'https://github.com/demo/app' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: '保存并填入对话框' }));
+  await waitFor(() =>
+    expect(screen.getByLabelText('任务提示词')).toHaveValue(
+      '整理网页 https://a.example.com\n检查仓库 https://github.com/demo/app 并生成架构导读',
+    ),
+  );
+  expect(screen.getByText(/已编排 2 张任务卡片/)).toBeInTheDocument();
+
+  // 发送后同时携带两张卡片的 draftIds
+  fireEvent.click(screen.getByRole('button', { name: /开始执行/ }));
+  expect(await screen.findByText('多任务执行页')).toBeInTheDocument();
+  const pending = JSON.parse(sessionStorage.getItem(pendingKey('ws_multi'))!);
+  expect(pending.draftIds).toEqual(['draft_web', 'draft_repo']);
+  expect(pending.prompt).toContain('整理网页 https://a.example.com');
+  expect(pending.prompt).toContain('检查仓库 https://github.com/demo/app 并生成架构导读');
+
+  sessionStorage.clear();
+  vi.restoreAllMocks();
+});

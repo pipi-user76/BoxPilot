@@ -41,3 +41,6 @@
 .bp-diagram-lightbox { position: fixed; inset: 0; z-index: 220; background: rgba(34, 48, 60, 0.45); backdrop-filter: blur(3px); display: grid; place-items: center; padding: 20px; }
 .bp-diagram-lightbox-panel { width: min(1160px, 95vw); max-height: 90vh; display: flex; flex-direction: column; border-radius: 14px; border: 1px solid var(--line-strong, #d5cebe); background: var(--surface, #fdfbf6); box-shadow: 0 24px 64px rgba(18, 36, 46, 0.28); overflow: hidden; }
 .bp-image-placeholder { color: #687d80; font-size: .9em; }
+.bp-markdown .katex { font-size: 1.03em; line-height: 1.25; }
+.bp-markdown .katex-display { margin: .85em 0; padding: .35em .15em; overflow-x: auto; overflow-y: hidden; max-width: 100%; }
+.bp-markdown .katex-display > .katex { white-space: nowrap; }

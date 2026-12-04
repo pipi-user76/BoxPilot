@@ -1,5 +1,5 @@
 import { render, screen } from '@testing-library/react';
-import { MarkdownContent, safeLink } from '../components/MarkdownContent';
+import { MarkdownContent, normalizeMathDelimiters, safeLink } from '../components/MarkdownContent';
 import { isMindmapSource, parseMermaidMindmap } from '../components/MindmapChart';
 import { parseSafeChart } from '../features/workspace/chartSafety';
 
@@ -52,5 +52,59 @@ describe('shared content rendering', () => {
     expect(card).toHaveAttribute('data-mindmap-root', 'BoxPilot');
     expect(screen.getByRole('button', { name: '重置视图' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '放大查看' })).toBeInTheDocument();
+  });
+
+  it('renders inline and block LaTeX formulas from web digest outputs via KaTeX', () => {
+    const md = [
+      '- **自注意力公式**：原文明确给出 $$\\text{Attention}(Q, K, V) = \\text{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V$$，其中 $d_k$ 用于缩放点积防梯度爆炸。',
+      '- **位置编码方式**：采用正弦/余弦函数生成固定式编码，公式为',
+      '  $PE_{(pos, 2i)} = \\sin\\left(\\frac{pos}{10000^{2i/d_{\\text{model}}}}\\right)$,',
+      '  $PE_{(pos, 2i+1)} = \\cos\\left(\\frac{pos}{10000^{2i/d_{\\text{model}}}}\\right)$,',
+      '  并与词嵌入**直接相加**注入位置信息。',
+      '',
+      '\\[',
+      'E = mc^2',
+      '\\]',
+      '',
+      '标准行内写法 \\(\\alpha + \\beta = \\gamma\\) 也应正常渲染。',
+    ].join('\n');
+
+    const { container } = render(<MarkdownContent content={md} />);
+    const katexNodes = container.querySelectorAll('.katex');
+    expect(katexNodes.length).toBe(6);
+    expect(container.querySelector('.katex-display')).toBeInTheDocument();
+    expect(container.querySelectorAll('.katex-html').length).toBe(6);
+    expect(container.querySelector('.katex-error')).toBeNull();
+    // 剔除 KaTeX 隐藏的无障碍 MathML annotation 后，可见文本不应残留原始 LaTeX 指令或美元符
+    const visibleClone = container.cloneNode(true) as HTMLElement;
+    visibleClone.querySelectorAll('.katex-mathml').forEach((node) => node.remove());
+    expect(visibleClone.textContent).not.toContain('\\text{Attention}');
+    expect(visibleClone.textContent).not.toContain('\\sqrt{d_k}');
+    expect(visibleClone.textContent).not.toContain('\\frac{pos}');
+    expect(visibleClone.textContent).not.toContain('\\alpha');
+    expect(visibleClone.textContent).not.toContain('$$');
+    expect(visibleClone.textContent).toContain('用于缩放点积防梯度爆炸');
+  });
+
+  it('preserves code spans/blocks when normalizing LaTeX delimiters and degrades invalid math safely', () => {
+    const sample = [
+      '行内代码 `\\(x + y\\)` 和 `\\[z\\]` 与 `$d_k$` 不应被替换。',
+      '',
+      '```tex',
+      '\\[a^2 + b^2 = c^2\\]',
+      '\\(f(x) = x\\)',
+      '```',
+      '',
+      '非法公式 $\\frac{1$ 不应崩溃。',
+      '',
+      '危险宏 $\\href{javascript:alert(1)}{click}$ 不应输出可执行链接。',
+    ].join('\n');
+
+    expect(normalizeMathDelimiters('`\\(x\\)` 与 \\(y\\)')).toBe('`\\(x\\)` 与 $y$');
+    const { container } = render(<MarkdownContent content={sample} />);
+    expect(container.textContent).toContain('\\(x + y\\)');
+    expect(container.textContent).toContain('\\[a^2 + b^2 = c^2\\]');
+    expect(container.textContent).toContain('不应崩溃');
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
   });
 });

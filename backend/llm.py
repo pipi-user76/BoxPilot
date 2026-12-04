@@ -242,11 +242,13 @@ class LLMClient:
                     retries=retries,
                 )
         usage = body.get("usage") or {}
+        finish_reason = str((body.get("choices") or [{}])[0].get("finish_reason") or "")
         result = ChatResult(
             text=str(choice).strip(),
             model=str(body.get("model") or self.model),
             usage={key: int(value) for key, value in usage.items() if isinstance(value, int)},
             raw=body,
+            finish_reason=finish_reason,
         )
         logger.info(
             "llm_chat",
@@ -254,9 +256,71 @@ class LLMClient:
                 "model": result.model,
                 "prompt_tokens": result.usage.get("prompt_tokens", 0),
                 "completion_tokens": result.usage.get("completion_tokens", 0),
+                "finish_reason": finish_reason,
             },
         )
         return result
+
+    def chat_complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        retries: int | None = None,
+        max_continuations: int = 1,
+        continuation_tokens: int = 600,
+    ) -> ChatResult:
+        """带截断自愈的对话调用：若因 max_tokens 触发 finish_reason=='length'，自动续写收尾。"""
+        result = self.chat(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            retries=retries,
+        )
+        combined = result.text
+        total_usage = dict(result.usage)
+        finish_reason = result.finish_reason
+
+        for _ in range(max(0, max_continuations)):
+            if finish_reason != "length" or not combined:
+                break
+            cont_messages = [
+                *messages,
+                {"role": "assistant", "content": combined},
+                {
+                    "role": "user",
+                    "content": "你的上一条输出因长度限制中断了，请紧接中断处无缝续写剩余内容并完整收尾，不要重复已输出的部分。",
+                },
+            ]
+            try:
+                cont = self.chat(
+                    cont_messages,
+                    temperature=temperature,
+                    max_tokens=continuation_tokens,
+                    timeout=timeout,
+                    retries=0,
+                )
+            except Exception as exc:  # noqa: BLE001 - 续写失败保留已有内容
+                logger.warning("llm_continuation_failed: %s", exc)
+                break
+            if not cont.text:
+                break
+            combined = combined.rstrip() + cont.text
+            for key, value in cont.usage.items():
+                if isinstance(value, int):
+                    total_usage[key] = total_usage.get(key, 0) + value
+            finish_reason = cont.finish_reason
+
+        return ChatResult(
+            text=combined,
+            model=result.model,
+            usage=total_usage,
+            raw=result.raw,
+            finish_reason=finish_reason,
+        )
 
     def chat_json(
         self,

@@ -917,8 +917,10 @@ class ConversationWorkflowTests(unittest.TestCase):
 
         hsb = HeavySandbox()
         tpl = RepoCheckTemplate(hsb)  # type: ignore[arg-type]
-        self.assertIn('UV_DEFAULT_INDEX=', tpl._uv_env())
-        self.assertIn('UV_EXTRA_INDEX_URL=', tpl._uv_env())
+        uv_env = tpl._uv_env()
+        self.assertIn('UV_INDEX_URL=', uv_env)
+        self.assertIn('BOXPILOT_PYPI_INDICES=', uv_env)
+        self.assertNotIn('UV_EXTRA_INDEX_URL=', uv_env)
         with tempfile.TemporaryDirectory() as tmp2:
             ctx = TaskContext(task_id='t-heavy', params={'install_deps': True}, artifact_store=ArtifactStore(Path(tmp2)))
             ctx.state['toolchain'] = 'python'

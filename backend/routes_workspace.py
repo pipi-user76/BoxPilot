@@ -404,9 +404,22 @@ def get_run(workspace_id: str, run_id: str, request: Request):
         return _err(exc)
 
 
+def _collect_draft_ids(payload: AgentRunCreate) -> list[str]:
+    """合并单卡 draft_id 与多卡 draft_ids（去重保序，最多 10 张）。"""
+    out: list[str] = []
+    for raw in [payload.draft_id, *(payload.draft_ids or [])]:
+        item = str(raw or "").strip()
+        if item and item not in out:
+            out.append(item)
+        if len(out) >= 10:
+            break
+    return out
+
+
 @router.post("/workspaces/{workspace_id}/runs", response_model=AgentRunRecord)
 def create_run_sync(workspace_id: str, payload: AgentRunCreate, request: Request):
     try:
+        draft_ids = _collect_draft_ids(payload)
         return _agent(request).run_sync(
             workspace_id,
             _uid(request),
@@ -418,6 +431,7 @@ def create_run_sync(workspace_id: str, payload: AgentRunCreate, request: Request
             delivery_mode=payload.delivery_mode,
             request_id=payload.request_id,
             draft_id=payload.draft_id,
+            draft_ids=draft_ids or None,
             replace_run_id=payload.replace_run_id,
         )
     except WorkspaceError as exc:
@@ -427,14 +441,16 @@ def create_run_sync(workspace_id: str, payload: AgentRunCreate, request: Request
 @router.post("/workspaces/{workspace_id}/runs/stream")
 def create_run_stream(workspace_id: str, payload: AgentRunCreate, request: Request):
     uid = _uid(request)
+    draft_ids = _collect_draft_ids(payload)
     try:
         ws = _ws(request)
         ws.require_workspace(workspace_id, uid)
-        if payload.draft_id:
+        if draft_ids:
             with ws.store._connection() as db:
-                draft = db.execute('SELECT 1 FROM work_drafts WHERE id=? AND owner_id=?', (payload.draft_id, uid)).fetchone()
-            if draft is None:
-                raise WorkspaceError('DRAFT_NOT_FOUND', '任务卡片配置不存在或无权使用', 404)
+                for did in draft_ids:
+                    draft = db.execute('SELECT 1 FROM work_drafts WHERE id=? AND owner_id=?', (did, uid)).fetchone()
+                    if draft is None:
+                        raise WorkspaceError('DRAFT_NOT_FOUND', '任务卡片配置不存在或无权使用', 404)
         if payload.replace_run_id:
             existing_run = ws.store.get_run(workspace_id, payload.replace_run_id, include_events=False)
             if existing_run is None or existing_run.owner_id != uid:
@@ -458,6 +474,7 @@ def create_run_stream(workspace_id: str, payload: AgentRunCreate, request: Reque
             delivery_mode=payload.delivery_mode,
             request_id=payload.request_id,
             draft_id=payload.draft_id,
+            draft_ids=draft_ids or None,
             replace_run_id=payload.replace_run_id,
         ):
             name = ev["event"]

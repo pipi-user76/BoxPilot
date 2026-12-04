@@ -12,16 +12,19 @@ import hashlib
 import json
 import re
 import shlex
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
 
-from backend.agent.graphs.repo_wiki_graph import run_repo_wiki_graph
+import httpx
+
+from backend.agent.graphs.repo_wiki_graph import _deterministic_fallback_wiki, run_repo_wiki_graph
 from backend.config import settings
 from backend.llm import llm_client
 from backend.logging_config import get_logger
 from backend.repo_knowledge import RepositoryKnowledge
-from backend.repo_mapper import SANDBOX_REPO_MAPPER_SCRIPT
+from backend.repo_mapper import SANDBOX_REPO_MAPPER_SCRIPT, verify_wiki_citations
 from backend.sandbox_client import SandboxAdapter
 from backend.templates.base import StepDefinition, StepExecutionError, StepOutcome, TaskContext
 from backend.validation import ValidationFailure, validate_git_url
@@ -32,7 +35,7 @@ log = get_logger("repo_check")
 # 把 git 的英文报错归并成“发生了什么 + 可以怎么办”，原始输出保留在技术详情里。
 _CLONE_ERROR_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (
-        ("could not resolve host", "failed to connect", "connection refused",
+        ("could not resolve host", "resolving timed out", "failed to connect", "connection refused",
          "connection timed out", "operation timed out", "network is unreachable"),
         "REPO_UNREACHABLE",
         "无法连接代码托管网站。请检查本机网络或代理设置后再试；需要现场演示时，可以先用离线示例 demo://python。",
@@ -202,8 +205,28 @@ def scan_dir(target: Path, prefix: str):
                 m = re.search(r'^\s*description\s*=\s*"([^"]*)"', text, re.M)
                 if m:
                     description = m.group(1)
+            # 剥离非引号内的 # 行内注释，避免注释中的方括号或引号截断 dependencies 列表
+            stripped_lines = []
+            for raw_line in text.splitlines():
+                in_q = ""
+                out_chars = []
+                for ch in raw_line:
+                    if in_q:
+                        out_chars.append(ch)
+                        if ch == in_q:
+                            in_q = ""
+                    else:
+                        if ch in ('"', "'"):
+                            in_q = ch
+                            out_chars.append(ch)
+                        elif ch == "#":
+                            break
+                        else:
+                            out_chars.append(ch)
+                stripped_lines.append("".join(out_chars))
+            clean_text = "\n".join(stripped_lines)
             # 括号安全匹配：支持 "uvicorn[standard]>=0.30" 中的方括号，不在引号内的 ] 处截断
-            m = re.search(r'dependencies\s*=\s*\[((?:[^\]"\']|"[^"]*"|\'[^\']*\')*)\]', text, re.S)
+            m = re.search(r'dependencies\s*=\s*\[((?:[^\]"\']|"[^"]*"|\'[^\']*\')*)\]', clean_text, re.S)
             if m:
                 dependencies.extend(re.findall(r'["\']([^"\']+)["\']', m.group(1)))
     if not as_lines and pkg.is_file():
@@ -418,7 +441,7 @@ for fpath, rel in python_files:
     low_rel = rel.lower()
     is_test = low_rel.startswith("tests/") or "/tests/" in low_rel or "/test/" in low_rel or fpath.name.startswith("test_")
     try:
-        src = fpath.read_text(encoding="utf-8", errors="ignore")
+        src = fpath.read_text(encoding="utf-8-sig", errors="ignore")
         tree = ast.parse(src, filename=rel)
     except SyntaxError as exc:
         if len(syntax_errors) < 10:
@@ -509,7 +532,16 @@ if ! command -v uv >/dev/null 2>&1; then
     fail 15 "uv is not available in the sandbox"
 fi
 
-if ! python read_repo.py "$repo_dir" --lines > deps.txt 2>>"$log_file"; then
+# 优先使用内置 tomllib 的 Python 3.11+ 解析 pyproject.toml（含 dependency-groups/optional-dependencies）
+inspector_py="python"
+for cand_py in python3.13 python3.12 python3.11 python3 python; do
+    if command -v "$cand_py" >/dev/null 2>&1; then
+        inspector_py="$cand_py"
+        break
+    fi
+done
+
+if ! "$inspector_py" read_repo.py "$repo_dir" --lines > deps.txt 2>>"$log_file"; then
     fail 12 "unable to read dependency declarations"
 fi
 
@@ -549,14 +581,44 @@ if ! uv venv -q --python "$python_spec" "$target_venv" >>"$log_file" 2>&1; then
     fail 11 "unable to create a virtual environment with Python $python_spec"
 fi
 
-# 优先使用预编译二进制 wheel 并同步预装 pytest，减少源码现场编译耗时与共享缓存污染
-if ! uv pip install -q --prefer-binary --python "$target_venv/bin/python" -r deps.txt pytest >>"$log_file" 2>&1; then
-    if ! uv pip install -q --prefer-binary --python "$target_venv/bin/python" -r deps.txt >>"$log_file" 2>&1; then
+# 逐源 Fallback 顺序安装：避免 UV_EXTRA_INDEX_URL 强查单个异常镜像导致整体失败，
+# 同时绝不传入 uv 不支持的 --prefer-binary 参数，完整日志写入 install.log 便于排查。
+indices="${BOXPILOT_PYPI_INDICES:-}"
+if [ -z "$indices" ]; then
+    if [ -n "${UV_INDEX_URL:-}" ]; then
+        indices="${UV_INDEX_URL} https://pypi.org/simple/"
+    else
+        indices="https://pypi.org/simple/"
+    fi
+fi
+
+install_with_fallback() {
+    mode="$1"
+    for idx in $indices; do
+        printf '[BoxPilot] uv pip install (%s) via %s\n' "$mode" "$idx" >>"$log_file"
+        if [ "$mode" = "with-pytest" ]; then
+            if env -u UV_INDEX_URL -u UV_DEFAULT_INDEX -u UV_EXTRA_INDEX_URL \
+                uv pip install --index-url "$idx" --python "$target_venv/bin/python" -r deps.txt pytest >>"$log_file" 2>&1; then
+                return 0
+            fi
+        else
+            if env -u UV_INDEX_URL -u UV_DEFAULT_INDEX -u UV_EXTRA_INDEX_URL \
+                uv pip install --index-url "$idx" --python "$target_venv/bin/python" -r deps.txt >>"$log_file" 2>&1; then
+                return 0
+            fi
+        fi
+        printf '[BoxPilot] index %s failed (%s), trying next fallback...\n' "$idx" "$mode" >>"$log_file"
+    done
+    return 1
+}
+
+if ! install_with_fallback "with-pytest"; then
+    if ! install_with_fallback "deps-only"; then
         rm -rf "$target_venv"
-        if grep -Eqi 'could not find a version|no matching distribution' "$log_file"; then
+        if grep -Eqi 'could not find a version|no matching distribution|unsatisfiable|because there are no versions' "$log_file"; then
             fail 11 "no compatible distribution for the selected Python version"
         fi
-        if grep -Eqi 'ssl|connection|timed out|network|temporary failure' "$log_file"; then
+        if grep -Eqi 'ssl|tls|handshake|eof|connection|connect|timed out|network|temporary failure|request failed|dns|resolve' "$log_file"; then
             fail 13 "network error while downloading dependencies"
         fi
         fail 15 "dependency installation failed"
@@ -660,8 +722,8 @@ class RepoCheckTemplate:
         self.fast_llm = fast_llm if fast_llm is not None else self.llm
         self.steps = (
             StepDefinition("校验仓库地址", self._validate_repository),
-            # 缓存秒级复用 + 两次快速获取（低速中断 + GitHub Tarball 兜底）。
-            StepDefinition("获取仓库代码", self._clone_repository, timeout_seconds=135),
+            # 缓存秒级复用 + 强制 IPv4 Tarball/Git 双通道 + 宿主机中转兜底。
+            StepDefinition("获取仓库代码", self._clone_repository, timeout_seconds=180),
             StepDefinition("识别项目类型", self._detect_toolchain),
             # 只装依赖、不跑测试；超时上限比安装本身略宽，留给上传脚本和收尾。
             StepDefinition(
@@ -671,7 +733,7 @@ class RepoCheckTemplate:
             ),
             StepDefinition("运行项目测试", self._run_repository_tests, timeout_seconds=self.timeout_s + 30),
             StepDefinition("生成检查报告", self._write_check_report),
-            StepDefinition("生成架构导读", self._write_repo_wiki, timeout_seconds=180),
+            StepDefinition("生成架构导读", self._write_repo_wiki, timeout_seconds=240),
         )
 
     def _validate_repository(self, context: TaskContext) -> StepOutcome:
@@ -702,18 +764,88 @@ class RepoCheckTemplate:
             return ""
         return f"https://codeload.github.com/{owner}/{repo}/tar.gz/HEAD"
 
+    def _download_tarball_via_host(self, context: TaskContext, tarball_url: str, cache_dir: str) -> tuple[bool, str]:
+        """宿主机加速中转（仅真实沙箱）：支持镜像/直连多源下载 GitHub Tarball 并经本地回环上传至沙箱解压，彻底免疫容器 DNS/代理抖动。"""
+        if not tarball_url or not isinstance(self.sandbox, SandboxAdapter):
+            return False, ""
+        max_bytes = 80 * 1024 * 1024
+        tmp_path: Path | None = None
+        mirror_prefix = (getattr(settings, "REPO_GITHUB_MIRROR_PREFIX", "") or "").strip().rstrip("/")
+        candidates = [tarball_url]
+        if mirror_prefix:
+            candidates.insert(0, f"{mirror_prefix}/{tarball_url}")
+        try:
+            downloaded = 0
+            last_err = ""
+            with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(35.0, connect=8.0)) as client:
+                for cand in candidates:
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        tmp_path = None
+                    downloaded = 0
+                    try:
+                        with tempfile.NamedTemporaryFile(prefix="boxpilot-repo-", suffix=".tar.gz", delete=False) as tf:
+                            tmp_path = Path(tf.name)
+                            with client.stream("GET", cand, headers={"User-Agent": "BoxPilot/3.3"}) as resp:
+                                resp.raise_for_status()
+                                for chunk in resp.iter_bytes(chunk_size=65536):
+                                    if not chunk:
+                                        continue
+                                    downloaded += len(chunk)
+                                    if downloaded > max_bytes:
+                                        return False, "repository tarball exceeds 80MB safety limit"
+                                    tf.write(chunk)
+                        if downloaded > 0:
+                            break
+                    except Exception as exc:  # noqa: BLE001
+                        last_err = f"{type(exc).__name__}: {str(exc)[:180]}"
+                        continue
+            if downloaded <= 0 or tmp_path is None:
+                return False, last_err or "empty tarball downloaded on host"
+            up = self.sandbox.upload_file(context.task_id, tmp_path, "_host_repo.tar.gz")
+            if not up.get("success"):
+                return False, str((up.get("error") or {}).get("message") or "upload failed")
+            extract_script = (
+                'cache="$1"; '
+                'mkdir -p tar-host && tar -xzf _host_repo.tar.gz --strip-components=1 -C tar-host '
+                '&& test -n "$(ls -A tar-host 2>/dev/null)" '
+                '&& mv tar-host repo && test -d repo '
+                '&& (if [ ! -d "$cache" ]; then mkdir -p "$(dirname "$cache")" '
+                '&& cp -a repo "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"; fi >/dev/null 2>&1 || true)'
+            )
+            ext = self.sandbox.exec_shell(
+                f"sh -c {shlex.quote(extract_script)} _ {shlex.quote(cache_dir)}",
+                task_id=context.task_id,
+                timeout_s=45,
+            )
+            if ext.get("success"):
+                return True, f"downloaded {downloaded} bytes via host"
+            return False, str((ext.get("error") or {}).get("message") or "extract failed")
+        except Exception as exc:  # noqa: BLE001
+            return False, f"{type(exc).__name__}: {str(exc)[:240]}"
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def _clone_repository(self, context: TaskContext) -> StepOutcome:
-        """浅克隆仓库：优先命中沙箱 30 分钟本地缓存，低速连接 18 秒快速中断，失败时自动切换 GitHub Tarball 加速兜底。"""
+        """获取仓库代码：优先命中沙箱 2 小时缓存；GitHub 优先走 IPv4 压缩包加速通道，失败自动切换 git clone、宿主机中转与历史缓存兜底。"""
         repo_url = context.state["repo_url"]
         if context.state.get("demo_repo"):
             return self._prepare_demo_repository(context)
 
         attempts = max(1, settings.REPO_CLONE_ATTEMPTS)
-        attempt_timeout = max(20, min(self.timeout_s, settings.REPO_CLONE_TIMEOUT_SECONDS))
+        attempt_timeout = max(75, min(self.timeout_s, max(settings.REPO_CLONE_TIMEOUT_SECONDS, 75)))
         cache_key = hashlib.sha256(repo_url.encode("utf-8")).hexdigest()[:16]
-        # 按 30 分钟时间分片隔离缓存目录，避免命令中使用受限策略禁止的 rm
-        cache_bucket = int(time.time() // 1800)
-        cache_dir = f"{settings.SANDBOX_WORK_ROOT.rstrip('/')}/.repo-cache/{cache_key}-{cache_bucket}"
+        # 按 2 小时时间分片隔离缓存目录，避免命令中使用受限策略禁止的 rm
+        cache_bucket = int(time.time() // 7200)
+        cache_root = f"{settings.SANDBOX_WORK_ROOT.rstrip('/')}/.repo-cache"
+        cache_dir = f"{cache_root}/{cache_key}-{cache_bucket}"
         mirror_prefix = (getattr(settings, "REPO_GITHUB_MIRROR_PREFIX", "") or "").strip()
         clone_url = (
             f"{mirror_prefix.rstrip('/')}/{repo_url}"
@@ -721,47 +853,83 @@ class RepoCheckTemplate:
             else repo_url
         )
         tarball_url = self._github_tarball_url(repo_url)
+        prefer_tarball = bool(tarball_url) and not bool(mirror_prefix)
         last_message = ""
+
+        # 公共子命令片段（curl 强制 IPv4 + 重试规避 Docker DNS 超时；git 保留充足传输窗口防止大仓库被中途砍断）
+        save_cache_fn = (
+            'save_cache() { '
+            'if [ ! -d "$cache" ] && [ -d repo ]; then '
+            'mkdir -p "$(dirname "$cache")" && '
+            'cp -a repo "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"; '
+            'fi >/dev/null 2>&1 || true; }; '
+        )
+        timeout_fn = (
+            'run_to() { '
+            'secs="$1"; shift; '
+            'if command -v timeout >/dev/null 2>&1; then timeout -k 5 "$secs" "$@"; else "$@"; fi; '
+            '}; '
+        )
+        tarball_fn = (
+            'fetch_tarball() { '
+            '[ -n "$tarball" ] && command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1 || return 1; '
+            'mkdir -p "$tar_target"; '
+            'if curl -4 -fsSL --retry 1 --retry-delay 1 --connect-timeout 8 --max-time 25 --speed-time 10 --speed-limit 2048 "$tarball" '
+            '| tar -xz --strip-components=1 -C "$tar_target" 2>/dev/null; then '
+            'if [ -n "$(ls -A "$tar_target" 2>/dev/null)" ]; then '
+            'mv "$tar_target" repo && test -d repo && save_cache && echo BOXPILOT_CLONE_TARBALL_OK && return 0; '
+            'fi; fi; return 1; }; '
+        )
+        git_fn = (
+            'fetch_git() { '
+            'run_to 35 git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=12 -c http.postBuffer=524288000 '
+            'clone --depth 1 --single-branch --no-tags -- "$url" "$target" '
+            '&& mv "$target" repo && test -d repo && save_cache && return 0; '
+            'return $?; }; '
+        )
 
         for attempt in range(1, attempts + 1):
             target = f"repo-{attempt}"
+            tar_target = f"tar-{attempt}"
             if attempt == 1:
-                script = (
-                    'cache="$1"; url="$2"; target="$3"; '
-                    'if [ -d "$cache" ] && [ ! -e repo ]; then '
-                    'cp -a "$cache" repo && test -d repo && echo BOXPILOT_CLONE_CACHE_HIT && exit 0; fi; '
-                    'git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=18 -c http.postBuffer=524288000 '
-                    'clone --depth 1 --single-branch --no-tags -- "$url" "$target" '
-                    '&& mv "$target" repo && test -d repo || exit $?; '
-                    '(if [ ! -d "$cache" ]; then mkdir -p "$(dirname "$cache")" '
-                    '&& cp -a repo "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"; fi) >/dev/null 2>&1 || true'
+                primary_chain = (
+                    'if fetch_tarball; then exit 0; fi; fetch_git || exit $?;'
+                    if prefer_tarball
+                    else 'if fetch_git; then exit 0; fi; if fetch_tarball; then exit 0; fi; exit 1;'
                 )
-                command = (
-                    "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false sh -c "
-                    f"{shlex.quote(script)} _ {shlex.quote(cache_dir)} {shlex.quote(clone_url)} {shlex.quote(target)}"
-                )
-            else:
-                tar_target = f"tar-{attempt}"
                 script = (
                     'cache="$1"; url="$2"; target="$3"; tarball="$4"; tar_target="$5"; '
-                    'if [ -n "$tarball" ] && command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then '
-                    'mkdir -p "$tar_target"; '
-                    'if curl -fsSL --connect-timeout 12 --max-time 40 "$tarball" | tar -xz --strip-components=1 -C "$tar_target" 2>/dev/null; then '
-                    'if [ -n "$(ls -A "$tar_target" 2>/dev/null)" ]; then '
-                    'mv "$tar_target" repo && test -d repo && echo BOXPILOT_CLONE_TARBALL_OK; '
-                    '(if [ ! -d "$cache" ]; then mkdir -p "$(dirname "$cache")" '
-                    '&& cp -a repo "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"; fi) >/dev/null 2>&1 || true; exit 0; '
-                    'fi; fi; fi; '
-                    'git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=18 -c http.postBuffer=524288000 '
-                    'clone --depth 1 --single-branch --no-tags -- "$url" "$target" '
-                    '&& mv "$target" repo && test -d repo || exit $?; '
-                    '(if [ ! -d "$cache" ]; then mkdir -p "$(dirname "$cache")" '
-                    '&& cp -a repo "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"; fi) >/dev/null 2>&1 || true'
+                    f'{save_cache_fn}{timeout_fn}{tarball_fn}{git_fn}'
+                    'if [ -d "$cache" ] && [ -n "$(ls -A "$cache" 2>/dev/null)" ] && [ ! -e repo ]; then '
+                    'cp -a "$cache" repo && test -d repo && echo BOXPILOT_CLONE_CACHE_HIT && exit 0; fi; '
+                    f'{primary_chain}'
                 )
                 command = (
                     "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false sh -c "
                     f"{shlex.quote(script)} _ {shlex.quote(cache_dir)} {shlex.quote(clone_url)} "
                     f"{shlex.quote(target)} {shlex.quote(tarball_url)} {shlex.quote(tar_target)}"
+                )
+            else:
+                # 第 2 次及之后：反序互补尝试（git + IPv4 tarball），仍失败则降级复用沙箱中同一仓库的最近缓存快照
+                fallback_chain = (
+                    'if fetch_git; then exit 0; fi; if fetch_tarball; then exit 0; fi; '
+                    if prefer_tarball
+                    else 'if fetch_tarball; then exit 0; fi; if fetch_git; then exit 0; fi; '
+                )
+                script = (
+                    'cache="$1"; url="$2"; target="$3"; tarball="$4"; tar_target="$5"; cache_root="$6"; cache_key="$7"; '
+                    f'{save_cache_fn}{timeout_fn}{tarball_fn}{git_fn}'
+                    f'{fallback_chain}'
+                    'stale=$(ls -dt "$cache_root"/"$cache_key"-* 2>/dev/null | head -n 1); '
+                    'if [ -n "$stale" ] && [ -d "$stale" ] && [ -n "$(ls -A "$stale" 2>/dev/null)" ] && [ ! -e repo ]; then '
+                    'cp -a "$stale" repo && test -d repo && echo BOXPILOT_CLONE_STALE_CACHE_HIT && exit 0; fi; '
+                    'exit 1'
+                )
+                command = (
+                    "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false sh -c "
+                    f"{shlex.quote(script)} _ {shlex.quote(cache_dir)} {shlex.quote(clone_url)} "
+                    f"{shlex.quote(target)} {shlex.quote(tarball_url)} {shlex.quote(tar_target)} "
+                    f"{shlex.quote(cache_root)} {shlex.quote(cache_key)}"
                 )
 
             result = self.sandbox.exec_shell(command, task_id=context.task_id, timeout_s=attempt_timeout)
@@ -771,8 +939,10 @@ class RepoCheckTemplate:
                 context.state["clone_output"] = out_text
                 if "BOXPILOT_CLONE_CACHE_HIT" in out_text:
                     return StepOutcome(output="仓库代码获取成功（命中沙箱本地缓存，秒级复用）")
+                if "BOXPILOT_CLONE_STALE_CACHE_HIT" in out_text:
+                    return StepOutcome(output="联网拉取波动，已降级复用沙箱内最近一次仓库缓存快照继续体检")
                 if "BOXPILOT_CLONE_TARBALL_OK" in out_text:
-                    return StepOutcome(output=f"仓库代码获取成功（第 {attempt} 次尝试，已切换 GitHub 压缩包加速通道）")
+                    return StepOutcome(output="仓库代码获取成功（GitHub 压缩包加速通道）")
                 suffix = "" if attempt == 1 else f"（第 {attempt} 次尝试）"
                 return StepOutcome(output=f"仓库代码获取成功{suffix}")
             last_message = result["error"]["message"] or "git clone failed"
@@ -782,6 +952,15 @@ class RepoCheckTemplate:
                     f"执行沙箱不可用（请确认 Docker 与 boxpilot-sandbox 容器已启动）：{last_message}",
                     detail=last_message[-4000:],
                 )
+            # 第 1 次沙箱拉取失败后立即尝试宿主机加速中转，不必苦等沙箱第 2 轮重复超时
+            if attempt == 1 and tarball_url and isinstance(self.sandbox, SandboxAdapter):
+                host_ok, host_detail = self._download_tarball_via_host(context, tarball_url, cache_dir)
+                if host_ok:
+                    context.state["clone_attempts"] = attempt + 1
+                    context.state["clone_output"] = host_detail
+                    return StepOutcome(output="仓库代码获取成功（已自动切换宿主机加速通道传入沙箱）")
+                if host_detail:
+                    last_message = f"{last_message}\nhost tarball fallback failed: {host_detail}"
             if attempt < attempts:
                 time.sleep(1)
 
@@ -942,11 +1121,19 @@ class RepoCheckTemplate:
         if not uploaded["success"]:
             return {}
         result = self.sandbox.exec_shell(
-            "python read_repo.py repo",
+            "sh -c 'for p in python3.13 python3.12 python3.11 python3 python; do "
+            "if command -v \"$p\" >/dev/null 2>&1; then exec \"$p\" read_repo.py repo; fi; done'",
             task_id=context.task_id,
             timeout_s=30,
             check_exit=False,
         )
+        if not result["success"] or "{" not in (result["data"].get("output") or ""):
+            result = self.sandbox.exec_shell(
+                "python read_repo.py repo",
+                task_id=context.task_id,
+                timeout_s=30,
+                check_exit=False,
+            )
         if not result["success"]:
             return {}
         for line in reversed((result["data"].get("output") or "").strip().splitlines()):
@@ -1188,25 +1375,48 @@ class RepoCheckTemplate:
                 return StepOutcome(output="依赖安装完成，但未读取到结果文件")
             payload = {"code": exit_code, "message": f"exit code {exit_code}"}
 
+        err_code = payload.get("code")
         note = {
-            11: "沙箱没有与仓库要求匹配的依赖版本，通常是 Python 版本偏低",
+            11: "沙箱没有与仓库要求匹配的依赖版本，通常是 Python 版本或包约束不兼容",
             12: "无法解析仓库的依赖声明",
-            13: "下载依赖时网络中断",
+            13: "下载依赖时网络或镜像连接失败（已尝试全部备用源）",
             14: "依赖安装超时",
-        }.get(payload.get("code"), "依赖安装失败")
-        if requires:
+        }.get(err_code, "依赖安装失败")
+        if requires and (err_code == 11 or context.state.get("version_relaxed")):
             note = f"{note}（仓库要求 Python {requires}）"
         return self._mark_install_failed(context, note, str(payload.get("message") or ""))
 
+    def _pypi_fallback_indices(self) -> list[str]:
+        """按优先级构造去重后的 PyPI 候选镜像列表（主源 -> 备用源 -> 官方源兜底）。"""
+        raw: list[str] = []
+        primary = (settings.UV_INDEX_URL or "").strip()
+        extra = (getattr(settings, "UV_EXTRA_INDEX_URL", "") or "").strip()
+        if primary:
+            raw.append(primary)
+        if extra:
+            raw.append(extra)
+        raw.append("https://pypi.org/simple/")
+        indices: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            norm = item.rstrip("/")
+            if norm and norm not in seen:
+                seen.add(norm)
+                indices.append(item)
+        return indices
+
     def _uv_env(self) -> str:
-        """uv 命令的国内双镜像源与持久化缓存配置前缀；包源和解释器源分别注入。"""
-        parts: list[str] = ["UV_CACHE_DIR=/home/gem/.cache/uv"]
+        """uv 命令的缓存、短 HTTP 超时、低并发防 OOM 与多源 Fallback 清单；不传 UV_EXTRA_INDEX_URL 防止单镜像异常拖死安装。"""
+        parts: list[str] = [
+            "UV_CACHE_DIR=/home/gem/.cache/uv",
+            "UV_HTTP_TIMEOUT=20",
+            "UV_CONCURRENT_DOWNLOADS=4",
+        ]
         if settings.UV_INDEX_URL:
-            quoted_idx = shlex.quote(settings.UV_INDEX_URL)
-            parts.append(f"UV_INDEX_URL={quoted_idx}")
-            parts.append(f"UV_DEFAULT_INDEX={quoted_idx}")
-        if getattr(settings, "UV_EXTRA_INDEX_URL", ""):
-            parts.append(f"UV_EXTRA_INDEX_URL={shlex.quote(settings.UV_EXTRA_INDEX_URL)}")
+            parts.append(f"UV_INDEX_URL={shlex.quote(settings.UV_INDEX_URL)}")
+        indices = self._pypi_fallback_indices()
+        if indices:
+            parts.append(f"BOXPILOT_PYPI_INDICES={shlex.quote(' '.join(indices))}")
         if settings.UV_PYTHON_INSTALL_MIRROR:
             parts.append(
                 f"UV_PYTHON_INSTALL_MIRROR={shlex.quote(settings.UV_PYTHON_INSTALL_MIRROR)}"
@@ -1228,7 +1438,9 @@ class RepoCheckTemplate:
             exit_code = (probe.get("data") or {}).get("exit_code") if probe["success"] else None
             if exit_code != 0:
                 installed = self.sandbox.exec_shell(
-                    f"{self._uv_env()}uv pip install -q --prefer-binary --python .venv/bin/python pytest",
+                    f"{self._uv_env()}sh -c 'for idx in $BOXPILOT_PYPI_INDICES; do "
+                    "env -u UV_INDEX_URL -u UV_DEFAULT_INDEX -u UV_EXTRA_INDEX_URL "
+                    "uv pip install --index-url \"$idx\" --python .venv/bin/python pytest && exit 0; done; exit 1'",
                     task_id=context.task_id,
                     timeout_s=60,
                     check_exit=False,
@@ -1337,19 +1549,21 @@ class RepoCheckTemplate:
         repo_target = self._repo_target_dir(context)
         venv_py = self._venv_python_rel(context)
         venv_ready = context.state.get("install_state") in {"installed", "cached", "no_deps"}
+        inner_timeout = max(20, int(self.timeout_s) - 10)
+        timeout_prefix = f"CI=true PYTHONUNBUFFERED=1 timeout -k 5 {inner_timeout} "
         if toolchain == "python":
             if venv_ready:
-                test_command = f"cd {shlex.quote(repo_target)} && PYTHONPATH=. {venv_py} -m pytest -q"
+                test_command = f"cd {shlex.quote(repo_target)} && PYTHONPATH=. {timeout_prefix}{venv_py} -m pytest -q"
             else:
                 if not self._has_python_module(context.task_id, "pytest"):
                     # 沙箱镜像没有 pytest，但仓库可能是标准库 unittest 风格；先降级，再决定是否“未运行”。
                     return self._run_unittest_fallback(context)
-                test_command = f"cd {shlex.quote(repo_target)} && PYTHONPATH=. python -m pytest -q"
+                test_command = f"cd {shlex.quote(repo_target)} && PYTHONPATH=. {timeout_prefix}python -m pytest -q"
         elif toolchain == "python-unittest":
             runner = venv_py if venv_ready else "python"
-            test_command = f"cd {shlex.quote(repo_target)} && PYTHONPATH=. {runner} -m unittest discover -q"
+            test_command = f"cd {shlex.quote(repo_target)} && PYTHONPATH=. {timeout_prefix}{runner} -m unittest discover -q"
         elif toolchain == "node":
-            test_command = f"cd {shlex.quote(repo_target)} && npm test -- --runInBand"
+            test_command = f"cd {shlex.quote(repo_target)} && {timeout_prefix}npm test -- --runInBand"
         else:
             test_command = None
 
@@ -1387,6 +1601,19 @@ class RepoCheckTemplate:
         exit_code = result["data"].get("exit_code")
         test_output = result["data"].get("output") or "(no test output)"
         lower_out = test_output.lower()
+        if exit_code == 124:
+            note = (
+                f"测试运行超过 {inner_timeout} 秒上限（可能存在等待外部数据库或网络服务的用例），"
+                "已中断并保留超时前的测试输出至 test.log"
+            )
+            context.state.update(
+                test_command=test_command,
+                test_exit_code=exit_code,
+                test_output=test_output,
+                test_status="error",
+                test_note=note,
+            )
+            return StepOutcome(output=note)
         if exit_code != 0 and "no module named 'pytest'" in lower_out:
             # 依赖装上了但测试工具没就位，不能算仓库测试失败。
             context.state.update(
@@ -1786,7 +2013,8 @@ class RepoCheckTemplate:
         try:
             self.sandbox.write_text_file(context.task_id, script_path, SANDBOX_REPO_MAPPER_SCRIPT)
             res = self.sandbox.exec_shell(
-                f"python3 {script_path} repo {out_path}",
+                f"sh -c 'for p in python3.13 python3.12 python3.11 python3 python; do "
+                f"if command -v \"$p\" >/dev/null 2>&1; then exec \"$p\" {script_path} repo {out_path}; fi; done'",
                 task_id=context.task_id,
                 timeout_s=45,
                 check_exit=False,
@@ -1875,18 +2103,36 @@ class RepoCheckTemplate:
                     })
             return hits
 
-        wiki_out = run_repo_wiki_graph(
-            repo_url=context.state["repo_url"],
-            project_name=context.state.get("project_name") or "",
-            test_status=context.state["test_status"],
-            test_message=str(base_result.get("message") or ""),
-            repo_map=repo_map,
-            read_file_fn=_read_repo_slice,
-            search_repo_fn=_search_repo,
-            strong_llm=self.llm,
-            fast_llm=self.fast_llm,
-            thread_id=f"repo-wiki-{context.task_id}",
-        )
+        try:
+            wiki_out = run_repo_wiki_graph(
+                repo_url=context.state["repo_url"],
+                project_name=context.state.get("project_name") or "",
+                test_status=context.state["test_status"],
+                test_message=str(base_result.get("message") or ""),
+                repo_map=repo_map,
+                read_file_fn=_read_repo_slice,
+                search_repo_fn=_search_repo,
+                strong_llm=self.llm,
+                fast_llm=self.fast_llm,
+                thread_id=f"repo-wiki-{context.task_id}",
+            )
+        except Exception as exc:  # noqa: BLE001 - 任何模型/图异常都必须降级交付静态骨架导读，绝不丢失 repo-wiki.md
+            err_msg = f"{type(exc).__name__}: {str(exc)[:200]}"
+            fallback_md = _deterministic_fallback_wiki(
+                context.state["repo_url"],
+                context.state.get("project_name") or "",
+                context.state["test_status"],
+                str(base_result.get("message") or ""),
+                repo_map,
+                f"架构导读状态图异常（{err_msg}），已自动降级为静态骨架导读",
+            )
+            wiki_out = {
+                "wiki_markdown": fallback_md,
+                "citation_report": verify_wiki_citations(fallback_md, repo_map),
+                "wiki_status": "degraded",
+                "wiki_error": err_msg,
+                "trace_steps": 0,
+            }
         wiki_md = wiki_out["wiki_markdown"]
         cite_report = wiki_out["citation_report"]
         wiki_spec = context.artifact_store.write_text(context.task_id, "repo-wiki.md", wiki_md)

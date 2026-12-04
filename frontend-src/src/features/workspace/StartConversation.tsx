@@ -61,6 +61,31 @@ export function filterTextFiles(files: File[]): { accepted: File[]; rejected: st
   return { accepted, rejected };
 }
 
+const CAPABILITY_LABELS: Record<string, string> = {
+  WEB_DIGEST: '网页整理',
+  WEB_COMPARE: '多网页对比',
+  CSV_ANALYSIS: '数据分析',
+  REPO_CHECK: '代码仓库',
+  WEB_ACCEPTANCE: '网页验收',
+};
+
+function cardCapabilityLabel(card: SavedTaskCard): string {
+  if (card.capability === 'WEB_DIGEST' && card.prompt.trim().startsWith('深度研究')) {
+    return '深度研究';
+  }
+  return CAPABILITY_LABELS[card.capability] || card.capability;
+}
+
+function removeCardPromptLine(currentPrompt: string, cardPrompt: string): string {
+  const target = cardPrompt.trim();
+  if (!target) return currentPrompt;
+  const lines = currentPrompt.split('\n');
+  const idx = lines.findIndex((line) => line.trim() === target);
+  if (idx < 0) return currentPrompt;
+  const nextLines = [...lines.slice(0, idx), ...lines.slice(idx + 1)];
+  return nextLines.join('\n').trim();
+}
+
 export function StartConversation() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -74,9 +99,9 @@ export function StartConversation() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [createdId, setCreatedId] = useState('');
-  const [card, setCard] = useState<SavedTaskCard | null>(null);
-  const [unboundCard, setUnboundCard] = useState<SavedTaskCard | null>(null);
-  const [keepBoundOverride, setKeepBoundOverride] = useState(false);
+  const [cards, setCards] = useState<SavedTaskCard[]>([]);
+  const [unboundCards, setUnboundCards] = useState<SavedTaskCard[]>([]);
+  const [keepBoundIds, setKeepBoundIds] = useState<Set<string>>(new Set());
   const [uploaded, setUploaded] = useState<Set<number>>(new Set());
   const [allKbs, setAllKbs] = useState<KnowledgeBaseRecord[]>([]);
   const [selectedKbIds, setSelectedKbIds] = useState<string[]>(() =>
@@ -190,9 +215,15 @@ export function StartConversation() {
         completed.add(index);
         setUploaded(new Set(completed));
       }
+      const draftIds = cards.map((item) => item.draft_id);
       sessionStorage.setItem(
         pendingKey(workspaceId),
-        JSON.stringify({ prompt: text, requestId: generateRequestId(), draftId: card?.draft_id }),
+        JSON.stringify({
+          prompt: text,
+          requestId: generateRequestId(),
+          ...(draftIds.length === 1 ? { draftId: draftIds[0] } : {}),
+          ...(draftIds.length > 0 ? { draftIds } : {}),
+        }),
       );
       navigate(`/agent?workspace=${encodeURIComponent(workspaceId)}`);
     } catch (e) {
@@ -201,6 +232,11 @@ export function StartConversation() {
       setBusy(false);
     }
   }
+
+  const singleCard = cards.length === 1 ? cards[0] : null;
+  const singleCardModified = Boolean(
+    singleCard && prompt.trim() && prompt.trim() !== singleCard.prompt.trim(),
+  );
 
   return (
     <section className="conversation-start">
@@ -218,19 +254,35 @@ export function StartConversation() {
       >
         <textarea
           aria-label="任务提示词"
-          placeholder="输入任务目标、问题，或点 + 上传文本资料…"
+          placeholder="输入任务目标、问题，或点 + 上传文本资料；也可依次点击下方多张卡片叠加编排…"
           value={prompt}
           disabled={busy}
           onChange={(e) => {
             const nextVal = e.target.value;
             setPrompt(nextVal);
-            if (card && !createdId && !keepBoundOverride && shouldAutoUnbindCard(card.prompt, nextVal)) {
-              setUnboundCard(card);
-              setCard(null);
-            } else if (card && !createdId && !nextVal.trim()) {
-              setUnboundCard(card);
-              setCard(null);
-              setKeepBoundOverride(false);
+            if (cards.length > 0 && !createdId) {
+              if (!nextVal.trim()) {
+                setUnboundCards(cards);
+                setCards([]);
+                setKeepBoundIds(new Set());
+              } else {
+                const kept: SavedTaskCard[] = [];
+                const removed: SavedTaskCard[] = [];
+                for (const item of cards) {
+                  if (!keepBoundIds.has(item.draft_id) && shouldAutoUnbindCard(item.prompt, nextVal)) {
+                    removed.push(item);
+                  } else {
+                    kept.push(item);
+                  }
+                }
+                if (removed.length > 0) {
+                  setCards(kept);
+                  setUnboundCards((prev) => {
+                    const existingIds = new Set(prev.map((c) => c.draft_id));
+                    return [...prev, ...removed.filter((c) => !existingIds.has(c.draft_id))];
+                  });
+                }
+              }
             }
           }}
           onKeyDown={(e) => {
@@ -240,10 +292,10 @@ export function StartConversation() {
             }
           }}
         />
-        {card && (
+        {singleCard && (
           <div className="conversation-bound-card">
             <strong>
-              {prompt.trim() && prompt.trim() !== card.prompt.trim()
+              {singleCardModified
                 ? '已绑定任务卡片（发送时先执行卡片配置，再结合新提示词解读）'
                 : '任务卡片已保存并同步后端'}
             </strong>
@@ -251,26 +303,83 @@ export function StartConversation() {
               type="button"
               disabled={busy || !!createdId}
               onClick={() => {
-                setCard(null);
-                setUnboundCard(null);
-                setKeepBoundOverride(false);
+                setCards([]);
+                setUnboundCards([]);
+                setKeepBoundIds(new Set());
               }}
             >
-              {prompt.trim() && prompt.trim() !== card.prompt.trim() ? '解除绑定' : '移除'}
+              {singleCardModified ? '解除绑定' : '移除'}
             </button>
           </div>
         )}
-        {!card && unboundCard && (
+        {cards.length >= 2 && (
+          <div className="conversation-bound-cards" aria-label="已编排的多任务卡片">
+            <div className="conversation-bound-cards-head">
+              <strong>
+                已编排 {cards.length} 张任务卡片（按顺序执行，可继续点击下方卡片添加，或直接在上方补充新要求）
+              </strong>
+              <button
+                type="button"
+                disabled={busy || !!createdId}
+                onClick={() => {
+                  setCards([]);
+                  setUnboundCards([]);
+                  setKeepBoundIds(new Set());
+                }}
+              >
+                全部解除
+              </button>
+            </div>
+            <ul className="conversation-bound-card-list">
+              {cards.map((item, idx) => (
+                <li key={item.draft_id} className="conversation-bound-card-item">
+                  <span className="conversation-bound-card-badge">
+                    {idx + 1}. {cardCapabilityLabel(item)}
+                  </span>
+                  <span className="conversation-bound-card-text">{item.prompt}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除任务卡片 ${idx + 1}`}
+                    disabled={busy || !!createdId}
+                    onClick={() => {
+                      setCards((prev) => prev.filter((c) => c.draft_id !== item.draft_id));
+                      setKeepBoundIds((prev) => {
+                        const next = new Set(prev);
+                        next.delete(item.draft_id);
+                        return next;
+                      });
+                      setPrompt((prev) => removeCardPromptLine(prev, item.prompt));
+                    }}
+                  >
+                    移除
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {unboundCards.length > 0 && (
           <div className="conversation-bound-card is-unbound" role="status">
-            <span>检测到提示词目标已变更，已自动解除旧任务卡片绑定，将按当前提示词执行。</span>
+            <span>
+              {unboundCards.length === 1
+                ? '检测到提示词目标已变更，已自动解除旧任务卡片绑定，将按当前提示词执行。'
+                : `检测到提示词目标已变更，已自动解除 ${unboundCards.length} 张旧任务卡片绑定，将按当前提示词执行。`}
+            </span>
             <div className="conversation-bound-card-actions">
               <button
                 type="button"
                 disabled={busy || !!createdId}
                 onClick={() => {
-                  setCard(unboundCard);
-                  setUnboundCard(null);
-                  setKeepBoundOverride(true);
+                  setCards((prev) => {
+                    const existing = new Set(prev.map((c) => c.draft_id));
+                    return [...prev, ...unboundCards.filter((c) => !existing.has(c.draft_id))];
+                  });
+                  setKeepBoundIds((prev) => {
+                    const next = new Set(prev);
+                    for (const item of unboundCards) next.add(item.draft_id);
+                    return next;
+                  });
+                  setUnboundCards([]);
                 }}
               >
                 恢复绑定
@@ -279,7 +388,7 @@ export function StartConversation() {
                 type="button"
                 aria-label="忽略提示"
                 disabled={busy}
-                onClick={() => setUnboundCard(null)}
+                onClick={() => setUnboundCards([])}
               >
                 ×
               </button>
@@ -392,11 +501,31 @@ export function StartConversation() {
       <TaskCards
         disabled={busy || !!createdId}
         onConfigured={(next, selectedFiles) => {
-          setCard(next);
-          setUnboundCard(null);
-          setKeepBoundOverride(false);
-          setPrompt((prev) => (prev.trim() ? prev : next.prompt));
-          setFiles((prev) => [...new Set([...prev, ...selectedFiles])]);
+          if (cards.length >= 10) {
+            setError('单次会话最多叠加编排 10 张任务卡片。');
+            return;
+          }
+          setCards((prev) =>
+            prev.some((item) => item.draft_id === next.draft_id) ? prev : [...prev, next],
+          );
+          setUnboundCards((prev) => prev.filter((item) => item.draft_id !== next.draft_id));
+          setPrompt((prev) => {
+            const trimmed = prev.trim();
+            if (!trimmed) return next.prompt;
+            return `${trimmed}\n${next.prompt}`;
+          });
+          setFiles((prev) => {
+            const seen = new Set(prev.map((f) => `${f.name}:${f.size}`));
+            const merged = [...prev];
+            for (const f of selectedFiles) {
+              const sig = `${f.name}:${f.size}`;
+              if (!seen.has(sig)) {
+                seen.add(sig);
+                merged.push(f);
+              }
+            }
+            return merged;
+          });
           setError('');
         }}
       />

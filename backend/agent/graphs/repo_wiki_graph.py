@@ -498,10 +498,10 @@ def run_repo_wiki_graph(
     def _call_tools_llm(client: LLMClient, msgs: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> ChatResult:
         if tools:
             max_out = 1600
-            req_timeout = min(60, max(30, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 120))))
+            req_timeout = min(35, max(20, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 120))))
         else:
             max_out = max(4096, int(getattr(settings, "AGENT_MAX_OUTPUT_TOKENS", 8192)))
-            req_timeout = max(90, min(180, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 180))))
+            req_timeout = min(90, max(45, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 120))))
         if hasattr(client, "chat_with_tools"):
             return client.chat_with_tools(msgs, tools=tools, max_tokens=max_out, timeout=req_timeout)
         return client.chat(msgs, max_tokens=max_out, timeout=req_timeout)

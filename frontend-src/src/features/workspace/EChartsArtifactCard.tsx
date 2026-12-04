@@ -10,13 +10,14 @@ export interface EChartsArtifactCardProps {
 export const EChartsArtifactCard: React.FC<EChartsArtifactCardProps> = ({ title, jsonContent }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
+  const trimmed = (jsonContent || '').trim();
 
   useEffect(() => {
     const el = hostRef.current;
-    if (!el) return;
+    if (!el || !trimmed) return;
     let option: Record<string, unknown>;
     try {
-      option = parseSafeChart(jsonContent);
+      option = parseSafeChart(trimmed);
       setParseError(null);
     } catch (err) {
       setParseError(err instanceof Error ? err.message : 'ECharts JSON 解析失败');
@@ -35,6 +36,7 @@ export const EChartsArtifactCard: React.FC<EChartsArtifactCardProps> = ({ title,
       if (raf) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => chart.resize());
     };
+    onResize();
     window.addEventListener('resize', onResize);
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null;
     ro?.observe(el);
@@ -45,13 +47,27 @@ export const EChartsArtifactCard: React.FC<EChartsArtifactCardProps> = ({ title,
       ro?.disconnect();
       chart.dispose();
     };
-  }, [jsonContent]);
+  }, [trimmed]);
+
+  if (!trimmed) {
+    return (
+      <div className="ws-chart-card">
+        {title && <div className="ws-chart-title">{title}</div>}
+        <div className="ws-chart-loading">正在加载图表数据…</div>
+      </div>
+    );
+  }
 
   return (
     <div className="ws-chart-card">
       {title && <div className="ws-chart-title">{title}</div>}
       {parseError && <div className="ws-error-box">图表异常：{parseError}</div>}
-      <div ref={hostRef} className="ws-chart-canvas" hidden={!!parseError} />
+      <div
+        ref={hostRef}
+        className="ws-chart-canvas"
+        style={{ width: '100%', minHeight: 340 }}
+        hidden={!!parseError}
+      />
     </div>
   );
 };

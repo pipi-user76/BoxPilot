@@ -240,70 +240,145 @@ class WebDigestTemplate:
         return validate_public_url_step(context)
 
     def _open_page(self, context: TaskContext) -> StepOutcome:
-        """打开页面并记录标题、HTTP 状态和加载耗时。"""
+        """打开页面并记录标题、HTTP 状态和加载耗时；分层策略：轻量直连(含重试) -> 沙箱浏览器(失败重试 1 次) -> GitHub 仓库 API/README 换策略兜底。"""
         if self._is_deep_research(context):
             return StepOutcome(output="有界深度研究模式：将由状态图执行多源安全抓取与交叉核验")
-        result = self.sandbox.navigate(context.state["url"], timeout_s=self.timeout_s)
+
+        target_url = context.state["url"]
+        if settings.WEB_LIGHTWEIGHT_FETCH and isinstance(self.sandbox, SandboxAdapter):
+            from backend.web_fetch import fetch_public_html
+
+            light = fetch_public_html(target_url, timeout_s=settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS)
+            if light.get("ssrf_blocked"):
+                raise StepExecutionError("VALIDATION_ERROR", str(light.get("reason") or "URL 被安全策略拦截"))
+            if light.get("ok"):
+                context.state.update(
+                    title=str(light.get("title") or "").strip(),
+                    http_status=light.get("status"),
+                    load_time_ms=light.get("load_time_ms"),
+                    lightweight_fetched=True,
+                    light_html=str(light.get("html") or ""),
+                    light_markdown=str(light.get("markdown") or ""),
+                    light_visible_text=str(light.get("visible_text") or ""),
+                    light_extract_mode=str(light.get("extract_mode") or "trafilatura"),
+                )
+                return StepOutcome(
+                    output=f"页面直连获取成功，标题：{context.state['title'] or '未获取到标题'}"
+                )
+
+        # 沙箱浏览器打开页面：限制单次导航上限（最多 30s），避免不可达站点长时间卡死；
+        # 首次失败若非参数错且目标非 GitHub 仓库页，做 1 次快速重试；GitHub 仓库页优先切 API/README 通道。
+        nav_timeout = min(30, int(self.timeout_s or 30))
+        result = self.sandbox.navigate(target_url, timeout_s=nav_timeout)
+        retried_browser = False
+        if not result["success"]:
+            from backend.web_fetch import fetch_github_repo_fallback, parse_github_repo_url
+
+            err_code = str((result.get("error") or {}).get("code") or "")
+            if parse_github_repo_url(target_url):
+                gh = fetch_github_repo_fallback(target_url, timeout_s=min(8, settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS))
+                if gh.get("ok"):
+                    context.state.update(
+                        title=str(gh.get("title") or "").strip(),
+                        http_status=gh.get("status"),
+                        load_time_ms=gh.get("load_time_ms"),
+                        lightweight_fetched=True,
+                        skip_screenshot=True,
+                        fallback_strategy="github_api_fallback",
+                        light_html="",
+                        light_markdown=str(gh.get("markdown") or ""),
+                        light_visible_text=str(gh.get("visible_text") or ""),
+                        light_extract_mode="github_api_fallback",
+                    )
+                    return StepOutcome(
+                        output=f"浏览器打开受阻，已自动切换 GitHub 元信息/README 通道获取内容，标题：{context.state['title'] or '未获取到标题'}"
+                    )
+            if err_code not in {"VALIDATION_ERROR", "INVALID_URL"}:
+                retried_browser = True
+                result = self.sandbox.navigate(target_url, timeout_s=nav_timeout)
+
         if not result["success"]:
             error = result["error"]
-            raise StepExecutionError(error["code"], error["message"])
+            # 已穷尽轻量直连 + 浏览器重试/备用通道，使用 PAGE_OPEN_EXHAUSTED 避免调度器再次整任务重复白跑
+            final_code = "PAGE_OPEN_EXHAUSTED" if retried_browser else error["code"]
+            raise StepExecutionError(final_code, error["message"])
         data = result["data"] or {}
         load_time = data.get("load_time_ms")
         context.state.update(
             title=str(data.get("title") or "").strip(),
             http_status=data.get("status"),
             load_time_ms=round(load_time, 1) if isinstance(load_time, (int, float)) else None,
+            lightweight_fetched=False,
         )
-        return StepOutcome(output=f"页面已打开，标题：{context.state['title'] or '未获取到标题'}")
+        suffix = "（第 2 次重试成功）" if retried_browser else ""
+        return StepOutcome(output=f"页面已打开{suffix}，标题：{context.state['title'] or '未获取到标题'}")
 
     def _extract_article(self, context: TaskContext) -> StepOutcome:
         """先尝试结构化抽取；列表页产出条目表，普通页面退回正文整理；深度研究模式运行有界深研状态图。"""
         if self._is_deep_research(context):
             return self._run_deep_research(context)
-        items, selector = self._extract_items()
-        if items:
-            # 通用 li 组也会命中教程页的侧栏/标题链接；只有过半条目带商品信号时
-            # 才按列表页处理，否则继续走正文提取，避免把文章变成标题表。
-            commerce = sum(
-                1
-                for item in items
-                if any(str(item.get(key) or "").strip() for key in ("price", "stock", "rating"))
+
+        extra_raw_specs: list[ArtifactSpec] = []
+        if context.state.get("lightweight_fetched"):
+            mode = str(context.state.get("light_extract_mode") or "trafilatura")
+            markdown = str(context.state.get("light_markdown") or "").strip()
+            visible_text = str(context.state.get("light_visible_text") or "").strip()
+            if visible_text:
+                extra_raw_specs.append(
+                    context.artifact_store.write_text(context.task_id, "page-raw.txt", visible_text + "\n")
+                )
+        else:
+            items, selector = self._extract_items()
+            if items:
+                # 通用 li 组也会命中教程页的侧栏/标题链接；只有过半条目带商品信号时
+                # 才按列表页处理，否则继续走正文提取，避免把文章变成标题表。
+                commerce = sum(
+                    1
+                    for item in items
+                    if any(str(item.get(key) or "").strip() for key in ("price", "stock", "rating"))
+                )
+                if len(items) >= 4 and commerce >= max(2, (len(items) + 1) // 2):
+                    return self._write_structured(context, items, selector)
+
+            mode = "readability"
+            markdown = ""
+            html_result = (
+                self.sandbox.get_page_html(settings.EXTRACT_MAX_HTML)
+                if hasattr(self.sandbox, "get_page_html")
+                else {"success": False, "data": {}, "error": None}
             )
-            if len(items) >= 4 and commerce >= max(2, (len(items) + 1) // 2):
-                return self._write_structured(context, items, selector)
+            html = ""
+            if html_result["success"]:
+                html = str((html_result.get("data") or {}).get("html") or "")
+            if html:
+                extracted = extract_article(html, str(context.state.get("url") or ""))
+                markdown = extracted["markdown"]
+                mode = extracted["mode"]
+                from backend.web_fetch import extract_visible_text
 
-        mode = "readability"
-        markdown = ""
-        html_result = (
-            self.sandbox.get_page_html(settings.EXTRACT_MAX_HTML)
-            if hasattr(self.sandbox, "get_page_html")
-            else {"success": False, "data": {}, "error": None}
-        )
-        html = ""
-        if html_result["success"]:
-            html = str((html_result.get("data") or {}).get("html") or "")
-        if html:
-            extracted = extract_article(html, str(context.state.get("url") or ""))
-            markdown = extracted["markdown"]
-            mode = extracted["mode"]
-        if not markdown:
-            result = self.sandbox.get_page_markdown()
-            if result["success"]:
-                data = result["data"] or {}
-                markdown = str(data.get("markdown") or "").strip()
-                title = str(data.get("title") or "").strip()
-                if title and not context.state.get("title"):
-                    context.state["title"] = title
-                mode = "readability"
+                vis = extract_visible_text(html)
+                if vis:
+                    extra_raw_specs.append(
+                        context.artifact_store.write_text(context.task_id, "page-raw.txt", vis + "\n")
+                    )
+            if not markdown:
+                result = self.sandbox.get_page_markdown()
+                if result["success"]:
+                    data = result["data"] or {}
+                    markdown = str(data.get("markdown") or "").strip()
+                    title = str(data.get("title") or "").strip()
+                    if title and not context.state.get("title"):
+                        context.state["title"] = title
+                    mode = "readability"
 
-        if not markdown:
-            # 部分页面（例如纯脚本渲染页面）Readability 提取不到内容，退回可见文本。
-            mode = "text"
-            fallback = self.sandbox.get_page_text()
-            if not fallback["success"]:
-                error = fallback["error"]
-                raise StepExecutionError(error["code"], error["message"])
-            markdown = str(fallback["data"].get("text") or "").strip()
+            if not markdown:
+                # 部分页面（例如纯脚本渲染页面）Readability 提取不到内容，退回可见文本。
+                mode = "text"
+                fallback = self.sandbox.get_page_text()
+                if not fallback["success"]:
+                    error = fallback["error"]
+                    raise StepExecutionError(error["code"], error["message"])
+                markdown = str(fallback["data"].get("text") or "").strip()
         context.state["extract_mode"] = mode
 
         if not markdown:
@@ -336,7 +411,7 @@ class WebDigestTemplate:
         context.state.update(article=body, extraction=mode, article_spec=article_spec, words=words)
         return StepOutcome(
             output=f"正文提取完成（{mode_label}）：{words} 个词",
-            artifacts=[article_spec],
+            artifacts=[article_spec, *extra_raw_specs],
         )
 
     def _extract_items(self) -> tuple[list[dict[str, str]], str]:
@@ -528,13 +603,27 @@ class WebDigestTemplate:
     def _capture_screenshot(self, context: TaskContext) -> StepOutcome:
         if self._is_deep_research(context):
             return StepOutcome(output="深度研究模式已保存全部来源正文，跳过单页截图")
-        """保存整页截图，页面较长时也能在预览中看到完整内容。"""
+        if context.state.get("skip_screenshot"):
+            context.state.update(screenshot_spec=None, full_page=False)
+            return StepOutcome(output="已通过备用通道获取正文，跳过浏览器整页截图")
+        """保存整页截图，页面较长时也能在预览中看到完整内容；轻量直连模式下沙箱浏览器不可达时优雅跳过截图。"""
         task_dir = context.artifact_store.ensure_task_dir(context.task_id)
         screenshot_path = task_dir / "screenshot.png"
-        result = self.sandbox.take_screenshot(screenshot_path, full_page=True)
-        if not result["success"]:
-            error = result["error"]
-            raise StepExecutionError(error["code"], error["message"])
+        if context.state.get("lightweight_fetched"):
+            # 轻量直连已快速完成正文提取，截图仅设 10 秒快速尝试，失败立即跳过不拖慢交付
+            nav = self.sandbox.navigate(context.state["url"], timeout_s=min(10, self.timeout_s))
+            if not nav.get("success"):
+                context.state.update(screenshot_spec=None, full_page=False)
+                return StepOutcome(output="直连抓取已完成正文提取，沙箱浏览器暂无法访问目标站，已跳过整页截图")
+            result = self.sandbox.take_screenshot(screenshot_path, full_page=True)
+            if not result.get("success"):
+                context.state.update(screenshot_spec=None, full_page=False)
+                return StepOutcome(output="直连抓取已完成正文提取，截图服务暂不可用，已跳过整页截图")
+        else:
+            result = self.sandbox.take_screenshot(screenshot_path, full_page=True)
+            if not result["success"]:
+                error = result["error"]
+                raise StepExecutionError(error["code"], error["message"])
         spec = ArtifactSpec(
             filename="screenshot.png",
             content_type="image/png",
@@ -669,7 +758,8 @@ class WebDigestTemplate:
         words = _count_words(markdown)
         reading_minutes = max(1, round(words / 300))
         brief = _brief_text(markdown)
-        screenshot_bytes = context.state["screenshot_spec"].size_bytes
+        screenshot_spec = context.state.get("screenshot_spec")
+        screenshot_bytes = screenshot_spec.size_bytes if screenshot_spec is not None else 0
 
         extra_artifacts: list[ArtifactSpec] = []
         notes: list[str] = []
@@ -689,7 +779,8 @@ class WebDigestTemplate:
                 notes.append("未配置模型，已跳过精读")
             else:
                 try:
-                    result = self.llm.chat(
+                    _chat_fn = getattr(self.llm, "chat_complete", None) or self.llm.chat
+                    result = _chat_fn(
                         [
                             {"role": "system", "content": READING_SYSTEM},
                             {
@@ -697,7 +788,7 @@ class WebDigestTemplate:
                                 "content": f"阅读目标：{goal}\n\n正文（最多 10000 字）：\n{markdown[:10000]}",
                             },
                         ],
-                        max_tokens=1600,
+                        max_tokens=2200,
                     )
                     reading = self._header(context, words, "目标精读") + result.text.strip() + "\n"
                     spec = context.artifact_store.write_bytes(
@@ -720,20 +811,40 @@ class WebDigestTemplate:
             notes.append("未配置模型，已跳过内容导读")
         else:
             try:
-                intro = self.llm.chat(
-                    [
-                        {"role": "system", "content": DIGEST_SYSTEM},
-                        {
-                            "role": "user",
-                            "content": (
-                                f"页面标题：{context.state['title'] or '未获取'}\n"
-                                f"页面地址：{context.state['url']}\n\n"
-                                f"正文（最多 12000 字）：\n{markdown[:12000]}"
-                            ),
-                        },
-                    ],
-                    max_tokens=700,
-                )
+                _chat_fn = getattr(self.llm, "chat_complete", None) or self.llm.chat
+                try:
+                    intro = _chat_fn(
+                        [
+                            {"role": "system", "content": DIGEST_SYSTEM},
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"页面标题：{context.state['title'] or '未获取'}\n"
+                                    f"页面地址：{context.state['url']}\n\n"
+                                    f"正文（最多 12000 字）：\n{markdown[:12000]}"
+                                ),
+                            },
+                        ],
+                        max_tokens=1800,
+                        timeout=45,
+                        retries=1,
+                    )
+                except TypeError:
+                    # 兼容单元测试中不接受 timeout/retries 关键字参数的轻量 FakeLLM
+                    intro = _chat_fn(
+                        [
+                            {"role": "system", "content": DIGEST_SYSTEM},
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"页面标题：{context.state['title'] or '未获取'}\n"
+                                    f"页面地址：{context.state['url']}\n\n"
+                                    f"正文（最多 12000 字）：\n{markdown[:12000]}"
+                                ),
+                            },
+                        ],
+                        max_tokens=1800,
+                    )
                 lines = intro.text.strip().splitlines()
                 if lines and re.match(r"^标题[：:]", lines[0].strip()):
                     digest_label = re.sub(r"^标题[：:]\s*", "", lines[0].strip())[:24]
@@ -763,10 +874,30 @@ class WebDigestTemplate:
                     notes.append("已生成内容导读")
             except LLMError as exc:
                 digest_error = exc.code
-                notes.append(f"内容导读生成失败：{exc.code}")
+                notes.append(f"内容导读生成失败：{exc.code}，已降级输出正文摘录")
             except Exception as exc:  # noqa: BLE001 - 导读失败不应让整理任务失败
                 digest_error = "SUMMARY_FAILED"
-                notes.append(f"内容导读生成失败：{type(exc).__name__}")
+                notes.append(f"内容导读生成失败：{type(exc).__name__}，已降级输出正文摘录")
+
+            # 模型导读因超时/网络波动失败时，基于已提取正文降级生成结构化摘录版 digest.md，避免只交付截图无导读
+            if not digest_text and digest_error and digest_error != "EMPTY_SUMMARY" and markdown.strip():
+                fallback_body = (
+                    "> 模型导读暂不可用（" + digest_error + "），以下为基于已提取正文的快速结构化摘录，可直接追问继续解读。\n\n"
+                    "## 核心摘录\n\n"
+                    + (brief or markdown[:1200])
+                    + "\n\n## 正文节选\n\n"
+                    + markdown[:4000]
+                )
+                digest = self._header(context, words, "内容导读（快速摘录）") + fallback_body + "\n"
+                spec = context.artifact_store.write_bytes(
+                    context.task_id,
+                    "digest.md",
+                    digest.encode("utf-8"),
+                    "text/markdown; charset=utf-8",
+                )
+                extra_artifacts.append(
+                    ArtifactSpec("digest.md", spec.content_type, spec.size_bytes)
+                )
 
         report = {
             "url": context.state["url"],
@@ -784,7 +915,7 @@ class WebDigestTemplate:
                 else [],
             },
             "crawler": {
-                "engine": "AIO Sandbox Chromium",
+                "engine": "Direct HTTP (trafilatura)" if context.state.get("lightweight_fetched") else "AIO Sandbox Chromium",
                 "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "final_url": context.state["url"],
                 "http_status": context.state["http_status"],

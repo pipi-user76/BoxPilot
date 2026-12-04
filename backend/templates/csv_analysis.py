@@ -192,10 +192,11 @@ class CsvAnalysisTemplate:
             },
         ]
         try:
-            result = self.llm.chat(
+            _chat_fn = getattr(self.llm, "chat_complete", None) or self.llm.chat
+            result = _chat_fn(
                 messages,
                 temperature=0.3,
-                max_tokens=700,
+                max_tokens=1500,
                 timeout=60,
                 retries=0,
             )
@@ -203,7 +204,7 @@ class CsvAnalysisTemplate:
             logger.warning("csv_insight_unavailable: %s", exc)
             return ""
         text = " ".join((result.text or "").split())
-        return text[:600]
+        return text[:1200]
 
     @staticmethod
     def _dataset(source: dict, summary: dict) -> dict:

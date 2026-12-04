@@ -364,7 +364,7 @@ export function ArtifactViewer({
           <WorkspaceCsvDashboard summaryJson={content} />
         ) : acceptanceReady ? (
           <WorkspaceInspectionSummary acceptanceJson={content} />
-        ) : artifact.kind === 'echarts' ? (
+        ) : artifact.kind === 'echarts' || artifact.filename.toLowerCase().endsWith('.echarts.json') ? (
           <EChartsArtifactCard title="" jsonContent={content} />
         ) : artifact.kind === 'markdown' ? (
           <MarkdownContent content={content} />

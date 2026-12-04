@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import time
 from pathlib import Path
@@ -169,19 +171,71 @@ def _build_echarts_option(view: str, chart: dict[str, Any], name: str) -> dict[s
     return None
 
 
+def _normalize_delimited_text(text: str) -> str | None:
+    """若文本以分号或制表符分隔（而非标准逗号），转换为标准逗号分隔 CSV。"""
+    lines = [ln for ln in text.splitlines() if ln.strip()][:5]
+    if not lines:
+        return None
+    header = lines[0]
+    for sep in (";", "\t"):
+        if sep in header and header.count(sep) > header.count(","):
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            for row in csv.reader(io.StringIO(text), delimiter=sep):
+                writer.writerow(row)
+            return buf.getvalue()
+    return None
+
+
 def _analyze_csv_with_fallback(path: Path, work_dir: Path) -> dict[str, Any]:
-    """优先按 UTF-8 解析，若遇 GB18030/GBK 编码则自动转码临时副本后解析。"""
+    """多策略 CSV 解析：原样 UTF-8 -> 多编码转码（utf-8-sig/gb18030/latin-1）-> 分隔符归一化（;/\\t -> ,）。"""
+    last_exc: Exception | None = None
     try:
-        return analyze_csv(path)
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        text = raw.decode("gb18030", errors="replace")
-        tmp = work_dir / f".utf8_{path.name}"
-        tmp.write_text(text, encoding="utf-8")
+        summary = analyze_csv(path)
+        # 若整表仅解析出 1 列且首行明显是分号/制表符分隔，切换分隔符归一化重试
+        if int(summary.get("columns") or 0) <= 1:
+            normalized = _normalize_delimited_text(path.read_text(encoding="utf-8-sig", errors="replace"))
+            if normalized:
+                tmp = work_dir / f".delim_{path.name}"
+                tmp.write_text(normalized, encoding="utf-8")
+                try:
+                    alt = analyze_csv(tmp)
+                    if int(alt.get("columns") or 0) > 1:
+                        return alt
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    tmp.unlink(missing_ok=True)
+        return summary
+    except Exception as exc:  # noqa: BLE001
+        last_exc = exc
+
+    raw = path.read_bytes()
+    decoded_texts: list[tuple[str, str]] = []
+    for encoding in ("utf-8-sig", "gb18030"):
         try:
-            return analyze_csv(tmp)
-        finally:
-            tmp.unlink(missing_ok=True)
+            decoded_texts.append((encoding, raw.decode(encoding)))
+        except UnicodeDecodeError:
+            continue
+    decoded_texts.append(("gb18030-replace", raw.decode("gb18030", errors="replace")))
+    decoded_texts.append(("latin-1", raw.decode("latin-1", errors="replace")))
+
+    for encoding, text in decoded_texts:
+        normalized = _normalize_delimited_text(text)
+        candidates = [normalized, text] if normalized else [text]
+        for idx, cand in enumerate(candidates):
+            tmp = work_dir / f".fallback_{encoding}_{idx}_{path.name}"
+            tmp.write_text(cand, encoding="utf-8")
+            try:
+                return analyze_csv(tmp)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+            finally:
+                tmp.unlink(missing_ok=True)
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("CSV 解析失败")
 
 
 def run_deterministic_csv_workflow(

@@ -1,10 +1,177 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
+import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import 'katex/dist/katex.min.css';
 import { isMindmapSource, MindmapChart } from './MindmapChart';
 import { copyTextToClipboard } from '../utils/browser';
 import './markdown.css';
+
+const KATEX_OPTIONS = {
+  strict: 'ignore' as const,
+  throwOnError: false,
+  trust: false,
+  maxExpand: 1000,
+  maxSize: 50,
+};
+
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function findClosingDelimiter(text: string, from: number, closing: string): number {
+  let pos = from;
+  while (pos < text.length) {
+    const idx = text.indexOf(closing, pos);
+    if (idx === -1) return -1;
+    if (!isEscaped(text, idx)) return idx;
+    pos = idx + closing.length;
+  }
+  return -1;
+}
+
+/**
+ * 将常见 LaTeX 分隔符 `\(...\)` 与 `\[...\]` 规范化为 remark-math 可识别的 `$...$` / `$$...$$`，
+ * 同时严格跳过围栏代码块与行内代码，避免误伤代码文本。
+ */
+export function normalizeMathDelimiters(content: string): string {
+  if (!content || (!content.includes('\\(') && !content.includes('\\['))) {
+    return content;
+  }
+
+  let out = '';
+  let i = 0;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let atLineStart = true;
+
+  while (i < content.length) {
+    if (atLineStart) {
+      let j = i;
+      while (j < content.length && (content[j] === ' ' || content[j] === '\t')) j += 1;
+      const ch = content[j];
+      if (ch === '`' || ch === '~') {
+        let k = j;
+        while (k < content.length && content[k] === ch) k += 1;
+        const runLen = k - j;
+        if (!fenceChar && runLen >= 3) {
+          fenceChar = ch;
+          fenceLen = runLen;
+          const lineEnd = content.indexOf('\n', k);
+          if (lineEnd === -1) {
+            out += content.slice(i);
+            break;
+          }
+          out += content.slice(i, lineEnd + 1);
+          i = lineEnd + 1;
+          atLineStart = true;
+          continue;
+        }
+        if (fenceChar && ch === fenceChar && runLen >= fenceLen) {
+          const lineEnd = content.indexOf('\n', k);
+          const rest = lineEnd === -1 ? content.slice(k) : content.slice(k, lineEnd);
+          if (/^[ \t\r]*$/.test(rest)) {
+            fenceChar = '';
+            fenceLen = 0;
+            if (lineEnd === -1) {
+              out += content.slice(i);
+              break;
+            }
+            out += content.slice(i, lineEnd + 1);
+            i = lineEnd + 1;
+            atLineStart = true;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (fenceChar) {
+      const lineEnd = content.indexOf('\n', i);
+      if (lineEnd === -1) {
+        out += content.slice(i);
+        break;
+      }
+      out += content.slice(i, lineEnd + 1);
+      i = lineEnd + 1;
+      atLineStart = true;
+      continue;
+    }
+
+    const ch = content[i];
+
+    // 跳过行内代码片段 `...`
+    if (ch === '`') {
+      let k = i;
+      while (k < content.length && content[k] === '`') k += 1;
+      const ticks = content.slice(i, k);
+      const closeIdx = content.indexOf(ticks, k);
+      if (closeIdx !== -1) {
+        const segment = content.slice(i, closeIdx + ticks.length);
+        out += segment;
+        i = closeIdx + ticks.length;
+        atLineStart = segment.endsWith('\n');
+        continue;
+      }
+      out += ticks;
+      i = k;
+      atLineStart = false;
+      continue;
+    }
+
+    // 处理 \[ ... \] 块级/行内数学公式
+    if (ch === '\\' && content[i + 1] === '[' && !isEscaped(content, i)) {
+      const closeIdx = findClosingDelimiter(content, i + 2, '\\]');
+      if (closeIdx !== -1) {
+        const expr = content.slice(i + 2, closeIdx).trim();
+        if (expr) {
+          const hasNewline = expr.includes('\n');
+          const lineStartIdx = content.lastIndexOf('\n', i - 1) + 1;
+          const beforeOnLine = content.slice(lineStartIdx, i).trim();
+          const nextNl = content.indexOf('\n', closeIdx + 2);
+          const afterOnLine = content.slice(closeIdx + 2, nextNl === -1 ? content.length : nextNl).trim();
+          if (hasNewline || (!beforeOnLine && !afterOnLine)) {
+            if (out.length > 0 && !out.endsWith('\n')) out += '\n';
+            out += `$$\n${expr}\n$$`;
+            if (closeIdx + 2 < content.length && content[closeIdx + 2] !== '\n') out += '\n';
+          } else {
+            out += `$$${expr}$$`;
+          }
+          i = closeIdx + 2;
+          atLineStart = out.endsWith('\n');
+          continue;
+        }
+      }
+    }
+
+    // 处理 \( ... \) 行内数学公式
+    if (ch === '\\' && content[i + 1] === '(' && !isEscaped(content, i)) {
+      const closeIdx = findClosingDelimiter(content, i + 2, '\\)');
+      if (closeIdx !== -1) {
+        const rawInner = content.slice(i + 2, closeIdx);
+        const expr = rawInner.trim();
+        if (expr && !/\n\s*\n/.test(rawInner)) {
+          out += `$${expr}$`;
+          i = closeIdx + 2;
+          atLineStart = false;
+          continue;
+        }
+      }
+    }
+
+    out += ch;
+    atLineStart = ch === '\n';
+    i += 1;
+  }
+
+  return out;
+}
 
 export function safeLink(value: string): string | undefined {
   // Model links must not navigate to host files, execute scripts or invoke mutations.
@@ -166,7 +333,8 @@ function CodeBlock({ children, className }: { children?: React.ReactNode; classN
 }
 
 export function MarkdownContent({ content }: { content: string }) {
-  return <div className="bp-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml
+  const normalizedContent = useMemo(() => normalizeMathDelimiters(content), [content]);
+  return <div className="bp-markdown"><ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[[rehypeKatex, KATEX_OPTIONS]]} skipHtml
     urlTransform={(url) => safeLink(url) ?? ''}
     components={{
       a: ({ href, children }) => href ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>,
@@ -177,5 +345,5 @@ export function MarkdownContent({ content }: { content: string }) {
         return <pre>{children}</pre>;
       },
       table: ({ children }) => <div className="bp-table-scroll"><table>{children}</table></div>,
-    }}>{content}</ReactMarkdown></div>;
+    }}>{normalizedContent}</ReactMarkdown></div>;
 }

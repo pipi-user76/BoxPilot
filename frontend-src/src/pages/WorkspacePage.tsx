@@ -77,7 +77,7 @@ export function WorkspacePage() {
   const [mode, setMode] = useState<'reply' | 'report'>('report');
   const uploadInput = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  const lastDraftByWorkspace = useRef(new Map<string, string | undefined>());
+  const lastDraftByWorkspace = useRef(new Map<string, string[] | undefined>());
   const [uploading, setUploading] = useState(false);
 
   const bundle = bundles[activeId];
@@ -178,12 +178,20 @@ export function WorkspacePage() {
       id: string,
       prompt: string,
       requestId: string,
-      draftId?: string,
+      draftIdsInput?: string | string[],
       replaceRunId?: string,
     ) => {
       if (!prompt.trim() || controllers.current.has(id)) return;
-      if (draftId !== undefined) {
-        lastDraftByWorkspace.current.set(id, draftId);
+      const normalizedDraftIds = Array.isArray(draftIdsInput)
+        ? draftIdsInput.filter(Boolean)
+        : draftIdsInput
+          ? [draftIdsInput]
+          : [];
+      if (draftIdsInput !== undefined) {
+        lastDraftByWorkspace.current.set(
+          id,
+          normalizedDraftIds.length > 0 ? normalizedDraftIds : undefined,
+        );
       }
       const controller = new AbortController();
       controllers.current.set(id, controller);
@@ -236,7 +244,8 @@ export function WorkspacePage() {
             model_tier: tier,
             delivery_mode: mode,
             request_id: requestId,
-            draft_id: draftId,
+            ...(normalizedDraftIds.length === 1 ? { draft_id: normalizedDraftIds[0] } : {}),
+            ...(normalizedDraftIds.length > 0 ? { draft_ids: normalizedDraftIds } : {}),
             ...(replaceRunId ? { replace_run_id: replaceRunId } : {}),
           },
           (event) => {
@@ -310,10 +319,19 @@ export function WorkspacePage() {
     const pending = sessionStorage.getItem(pendingKey(activeId));
     if (!pending) return;
     try {
-      const data = JSON.parse(pending) as { prompt: string; requestId: string; draftId?: string };
+      const data = JSON.parse(pending) as {
+        prompt: string;
+        requestId: string;
+        draftId?: string;
+        draftIds?: string[];
+      };
       if (!data.prompt || !data.requestId) throw new Error('invalid');
       started.current.add(activeId);
-      void send(activeId, data.prompt, data.requestId, data.draftId);
+      const pendingDrafts =
+        Array.isArray(data.draftIds) && data.draftIds.length > 0
+          ? data.draftIds
+          : data.draftId;
+      void send(activeId, data.prompt, data.requestId, pendingDrafts);
     } catch {
       setError('初始任务读取失败，请重新发送。');
     }

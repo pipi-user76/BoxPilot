@@ -817,6 +817,7 @@ class ToolGateway:
             'repo-map.json',
             'test.log',
             'install.log',
+            'clone-failure.json',
         }
 
     @staticmethod
@@ -891,21 +892,32 @@ class ToolGateway:
         signature = json.dumps(payload.model_dump(mode='json'), ensure_ascii=False, sort_keys=True)
         if signature in ctx.workflow_results:
             return {**ctx.workflow_results[signature], 'reused': True}
+        # ReAct 中动态多次调用 execute_workflow 时自动启用多任务命名隔离，防止同名产物覆盖
+        if len(ctx.workflow_results) >= 1 and not ctx.multi_workflow:
+            ctx.multi_workflow = True
+        if ctx.workflow_index <= len(ctx.workflow_results):
+            ctx.workflow_index = len(ctx.workflow_results) + 1
         task = runner.store.create_task(payload.task_type, payload.params, owner_id=ctx.owner_id)
         finished = threading.Event()
         seen_steps = {}
         def report_steps():
             if ctx.progress is None:
                 return
-            for step in runner.store.get_task(task.id).steps:
+            current_task = runner.store.get_task(task.id)
+            if current_task is None:
+                return
+            attempt = int(getattr(current_task, 'attempt', 1) or 1)
+            for step in current_task.steps:
                 status = step.status.value
-                if seen_steps.get(step.id) == status:
+                step_key = f"{attempt}:{step.id}"
+                if seen_steps.get(step_key) == status:
                     continue
-                seen_steps[step.id] = status
+                seen_steps[step_key] = status
                 if status == 'PENDING':
                     continue
                 duration = int((step.finished_at - step.started_at).total_seconds() * 1000) if step.started_at and step.finished_at else None
-                ctx.progress({'task_id': task.id, 'step_id': step.id, 'message': step.name, 'status': status, 'duration_ms': duration})
+                msg = f"{step.name}（自动重试第 {attempt} 次）" if attempt > 1 else step.name
+                ctx.progress({'task_id': task.id, 'step_id': step_key, 'message': msg, 'status': status, 'duration_ms': duration})
         def watch_cancel():
             while not finished.wait(.25):
                 report_steps()

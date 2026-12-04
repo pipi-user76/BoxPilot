@@ -49,13 +49,25 @@ class WebAcceptTemplate:
         return StepOutcome(output=f"目标地址校验通过：{url}")
 
     def _open_page(self, context: TaskContext) -> StepOutcome:
-        """打开页面并保存导航元数据，标题不匹配暂不抛出错误。"""
+        """打开页面并保存导航元数据；瞬时导航异常自动重试 1 次，但绝不伪造验收结论。"""
         if 'inspection_config' in context.state:
             cfg = dict(context.state['inspection_config'], url=context.state['url'], trust_proxy_dns=settings.TRUST_PROXY_DNS)
-            raw = self.sandbox.inspect_webpage(context.task_id, cfg)
+            retried = False
+            try:
+                raw = self.sandbox.inspect_webpage(context.task_id, cfg)
+            except Exception:
+                retried = True
+                raw = self.sandbox.inspect_webpage(context.task_id, cfg)
             context.state['inspection_raw'] = raw
-            return StepOutcome(output='已执行所选检查；具体覆盖范围与异常见报告')
+            suffix = '（第 2 次重试完成）' if retried else ''
+            return StepOutcome(output=f'已执行所选检查{suffix}；具体覆盖范围与异常见报告')
         result = self.sandbox.navigate(context.state["url"], timeout_s=self.timeout_s)
+        retried = False
+        if not result["success"]:
+            err_code = str((result.get("error") or {}).get("code") or "")
+            if err_code not in {"VALIDATION_ERROR", "INVALID_URL"}:
+                retried = True
+                result = self.sandbox.navigate(context.state["url"], timeout_s=self.timeout_s)
         if not result["success"]:
             error = result["error"]
             raise StepExecutionError(error["code"], error["message"])
@@ -67,7 +79,8 @@ class WebAcceptTemplate:
             if isinstance(data.get("load_time_ms"), (int, float))
             else None,
         )
-        return StepOutcome(output=f"页面已打开，实际标题：{context.state['actual_title'] or '未获取到标题'}")
+        suffix = "（第 2 次重试成功）" if retried else ""
+        return StepOutcome(output=f"页面已打开{suffix}，实际标题：{context.state['actual_title'] or '未获取到标题'}")
 
     def _capture_screenshot(self, context: TaskContext) -> StepOutcome:
         """截图写入任务目录，并记录非空产物供调度器统一登记。"""

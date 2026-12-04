@@ -593,14 +593,15 @@ class KnowledgeBaseService:
             return
         result = None
         try:
-            result = answer_client.chat(messages, max_tokens=900, timeout=45, retries=0)
+            _chat_fn = getattr(answer_client, "chat_complete", None) or answer_client.chat
+            result = _chat_fn(messages, max_tokens=1600, timeout=45, retries=0)
         except LLMError as exc:
             if exc.code in {"LLM_UNAVAILABLE", "LLM_TIMEOUT"}:
                 yield {"event": "status", "data": {
                     "stage": "retrying", "text": "模型响应较慢，正在重试一次…",
                 }}
                 try:
-                    result = answer_client.chat(messages, max_tokens=700, timeout=30, retries=0)
+                    result = answer_client.chat(messages, max_tokens=1200, timeout=30, retries=0)
                 except LLMError as again:
                     yield {"event": "error", "data": {"code": again.code, "message": again.message}}
                     return

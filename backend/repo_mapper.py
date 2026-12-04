@@ -195,7 +195,25 @@ def _parse_pyproject_deps(text: str) -> list[str]:
             return out
     except Exception:  # noqa: BLE001
         pass
-    m = re.search(r'dependencies\s*=\s*\[((?:[^\]"\']|"[^"]*"|\'[^\']*\')*)\]', text, re.S)
+    clean_lines = []
+    for raw_line in text.splitlines():
+        in_q = ""
+        chars = []
+        for ch in raw_line:
+            if in_q:
+                chars.append(ch)
+                if ch == in_q:
+                    in_q = ""
+            else:
+                if ch in ('"', "'"):
+                    in_q = ch
+                    chars.append(ch)
+                elif ch == "#":
+                    break
+                else:
+                    chars.append(ch)
+        clean_lines.append("".join(chars))
+    m = re.search(r'dependencies\s*=\s*\[((?:[^\]"\']|"[^"]*"|\'[^\']*\')*)\]', "\n".join(clean_lines), re.S)
     return re.findall(r'["\']([^"\']+)["\']', m.group(1)) if m else []
 
 
@@ -260,7 +278,7 @@ def _extract_dependencies(root: Path) -> tuple[str, list[str]]:
             candidates.append(sub)
     try:
         for child in sorted(root.iterdir()):
-            if child.is_dir() and child.name not in seen_dirs and child.name not in IGNORED_DIRS and not child.name.startswith("."):
+            if child.is_dir() and child.name not in seen_dirs and child.name not in IGNORE_DIRS and not child.name.startswith("."):
                 seen_dirs.add(child.name)
                 candidates.append(child)
     except OSError:
@@ -481,7 +499,21 @@ def scan_deps_dir(target, prefix=""):
         except Exception:
             parsed_d = []
         if not parsed_d:
-            m = re.search(r'dependencies\s*=\s*\[((?:[^\]"\x27]|"[^"]*"|\x27[^\x27]*\x27)*)\]', t, re.S)
+            cl = []
+            for rl in t.splitlines():
+                iq, oc = "", []
+                for c in rl:
+                    if iq:
+                        oc.append(c)
+                        if c == iq: iq = ""
+                    elif c in ('"', "'"):
+                        iq = c; oc.append(c)
+                    elif c == "#":
+                        break
+                    else:
+                        oc.append(c)
+                cl.append("".join(oc))
+            m = re.search(r'dependencies\s*=\s*\[((?:[^\]"\x27]|"[^"]*"|\x27[^\x27]*\x27)*)\]', "\n".join(cl), re.S)
             parsed_d = re.findall(r'["\x27]([^"\x27]+)["\x27]', m.group(1)) if m else []
         out.extend(parsed_d)
     if (target / "requirements.txt").is_file():
@@ -514,7 +546,7 @@ for nm in prio:
     if p.is_dir() and nm not in seen_c: seen_c.add(nm); cands.append(p)
 try:
     for ch in sorted(root.iterdir()):
-        if ch.is_dir() and ch.name not in seen_c and ch.name not in IGNORED and not ch.name.startswith("."):
+        if ch.is_dir() and ch.name not in seen_c and ch.name not in IGNORE and not ch.name.startswith("."):
             seen_c.add(ch.name); cands.append(ch)
 except Exception:
     pass

@@ -162,6 +162,7 @@ export interface AgentRunRecord {
 
 export interface AgentRunCreatePayload {
   draft_id?: string;
+  draft_ids?: string[];
   request_id?: string;
   replace_run_id?: string;
   delivery_mode?: 'reply' | 'report';

@@ -166,6 +166,8 @@ class TaskRunner:
         "TASK_TIMEOUT",
         "STEP_TIMEOUT",
         "COMMAND_FAILED",
+        "NETWORK_ERROR",
+        "CLONE_FAILED",
     }
 
     def _schedule_auto_retry(self, task_id: str, code: str) -> None:

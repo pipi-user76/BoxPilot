@@ -139,6 +139,68 @@
   flex: none;
 }
 
+.conversation-bound-cards {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 10px 0 4px;
+  font-size: 13px;
+}
+
+.conversation-bound-cards-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.conversation-bound-card-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.conversation-bound-card-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.conversation-bound-card-badge {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--primary);
+  background: var(--primary-soft, rgba(25, 60, 73, 0.08));
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.conversation-bound-card-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-size: 12.5px;
+}
+
+.conversation-bound-card-item button {
+  flex: none;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
 .conversation-confirm {
   display: flex;
   align-items: center;
@@ -884,6 +946,47 @@
 .bp-floating-body .artifact-viewer-body {
   max-height: none;
   flex: 1;
+}
+
+.ws-chart-card {
+  border: 1px solid var(--line, #e5dfd2);
+  border-radius: 10px;
+  background: var(--surface, #fdfbf6);
+  padding: 12px;
+}
+
+.ws-chart-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink, #22303c);
+  margin-bottom: 8px;
+}
+
+.ws-chart-canvas {
+  width: 100%;
+  min-height: 340px;
+  height: 360px;
+}
+
+.bp-floating-body .ws-chart-canvas {
+  min-height: 400px;
+  height: 460px;
+}
+
+.ws-chart-loading {
+  padding: 36px 12px;
+  text-align: center;
+  color: var(--ink-secondary, #5a6c7a);
+  font-size: 13px;
+}
+
+.ws-error-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--danger-soft, #fdf0ee);
+  border: 1px solid var(--danger-border, #f0c2ba);
+  color: var(--danger, #b53a2a);
+  font-size: 12.5px;
 }
 
 .bp-floating-resize {
