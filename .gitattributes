@@ -1,2 +1,2 @@
-scripts/setup_inspection_sandbox.sh text eol=lf
-deploy/bootstrap.sh text eol=lf
+*.sh text eol=lf
+*.service text eol=lf

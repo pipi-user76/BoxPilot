@@ -17,17 +17,29 @@ BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/boxpilot}"
 KEEP_COUNT="${KEEP_COUNT:-7}"
 ENV_FILE="${ENV_FILE:-/etc/boxpilot.env}"
 
-if [[ -f "${ENV_FILE}" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "${ENV_FILE}"
-  set +a
-fi
+_read_env() {
+  local key="$1"
+  [[ -f "${ENV_FILE}" ]] || return 0
+  local line
+  line="$(grep -E "^[[:space:]]*${key}=" "${ENV_FILE}" | tail -n 1 || true)"
+  [[ -n "${line}" ]] || return 0
+  local val="${line#*=}"
+  val="${val%$'\r'}"
+  val="${val#\"}"
+  val="${val%\"}"
+  val="${val#\'}"
+  val="${val%\'}"
+  printf '%s' "${val}"
+}
 
-DB_PATH="${DATABASE_PATH:-${DATA_ROOT}/data/boxpilot.db}"
-CHROMA_DIR="${CHROMA_PATH:-${DATA_ROOT}/data/chroma}"
-ARTIFACT_DIR="${ARTIFACT_ROOT:-${DATA_ROOT}/artifacts}"
-WORKSPACE_DIR="${WORKSPACE_ROOT:-${DATA_ROOT}/data/workspaces}"
+DB_PATH="${DATABASE_PATH:-$(_read_env DATABASE_PATH)}"
+DB_PATH="${DB_PATH:-${DATA_ROOT}/data/boxpilot.db}"
+CHROMA_DIR="${CHROMA_PATH:-$(_read_env CHROMA_PATH)}"
+CHROMA_DIR="${CHROMA_DIR:-${DATA_ROOT}/data/chroma}"
+ARTIFACT_DIR="${ARTIFACT_ROOT:-$(_read_env ARTIFACT_ROOT)}"
+ARTIFACT_DIR="${ARTIFACT_DIR:-${DATA_ROOT}/artifacts}"
+WORKSPACE_DIR="${WORKSPACE_ROOT:-$(_read_env WORKSPACE_ROOT)}"
+WORKSPACE_DIR="${WORKSPACE_DIR:-${DATA_ROOT}/data/workspaces}"
 PYTHON_BIN="${APP_DIR}/.venv/bin/python"
 if [[ ! -x "${PYTHON_BIN}" ]]; then
   PYTHON_BIN="$(command -v python3)"

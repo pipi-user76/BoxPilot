@@ -968,25 +968,27 @@ class ToolGateway:
             ctx.workflow_index = len(ctx.workflow_results) + 1
         task = runner.store.create_task(payload.task_type, payload.params, owner_id=ctx.owner_id)
         finished = threading.Event()
-        seen_steps = {}
+        seen_steps: dict[str, str] = {}
+        report_lock = threading.Lock()
         def report_steps():
             if ctx.progress is None:
                 return
-            current_task = runner.store.get_task(task.id)
-            if current_task is None:
-                return
-            attempt = int(getattr(current_task, 'attempt', 1) or 1)
-            for step in current_task.steps:
-                status = step.status.value
-                step_key = f"{attempt}:{step.id}"
-                if seen_steps.get(step_key) == status:
-                    continue
-                seen_steps[step_key] = status
-                if status == 'PENDING':
-                    continue
-                duration = int((step.finished_at - step.started_at).total_seconds() * 1000) if step.started_at and step.finished_at else None
-                msg = f"{step.name}（自动重试第 {attempt} 次）" if attempt > 1 else step.name
-                ctx.progress({'task_id': task.id, 'step_id': step_key, 'message': msg, 'status': status, 'duration_ms': duration})
+            with report_lock:
+                current_task = runner.store.get_task(task.id)
+                if current_task is None:
+                    return
+                attempt = int(getattr(current_task, 'attempt', 1) or 1)
+                for step in current_task.steps:
+                    status = step.status.value
+                    step_key = f"{attempt}:{step.id}"
+                    if seen_steps.get(step_key) == status:
+                        continue
+                    seen_steps[step_key] = status
+                    if status == 'PENDING':
+                        continue
+                    duration = int((step.finished_at - step.started_at).total_seconds() * 1000) if step.started_at and step.finished_at else None
+                    msg = f"{step.name}（自动重试第 {attempt} 次）" if attempt > 1 else step.name
+                    ctx.progress({'task_id': task.id, 'step_id': step_key, 'message': msg, 'status': status, 'duration_ms': duration})
         def watch_cancel():
             while not finished.wait(.25):
                 report_steps()
@@ -1019,27 +1021,9 @@ class ToolGateway:
                     'message': '已获取沙箱执行资源，开始执行任务',
                 })
 
-        def _on_step_progress(info: dict[str, Any]) -> None:
-            if ctx.progress is not None:
-                phase = info.get('phase')
-                step_name = str(info.get('step') or '')
-                step_idx = info.get('step_index')
-                step_cnt = info.get('step_count')
-                dur = info.get('duration_ms')
-                msg = (
-                    f'正在执行步骤 {step_idx}/{step_cnt}：{step_name}…'
-                    if phase == 'step_started'
-                    else f'已完成步骤 {step_idx}/{step_cnt}：{step_name}（{dur} ms）'
-                )
-                ctx.progress({
-                    'task_id': task.id,
-                    'step_id': f'step-{step_idx}',
-                    'stage': 'workflow_step',
-                    'status': 'RUNNING' if phase == 'step_started' else 'SUCCESS',
-                    'step': step_name,
-                    'duration_ms': dur,
-                    'message': msg,
-                })
+        def _on_step_progress(_info: dict[str, Any]) -> None:
+            # 复用统一去重的 report_steps() 立即推送，避免产生第二套重复步骤卡片
+            report_steps()
 
         try:
             try:
