@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import threading
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -37,6 +38,8 @@ _BLOCKED_COMMAND_PATTERNS = (
 class SandboxAdapter:
     """AIO Sandbox 适配器；把 SDK 请求转换为本项目统一结果结构。"""
 
+    _inspection_env_ready: bool = False
+
     def __init__(
         self,
         base_url: str | None = None,
@@ -54,18 +57,68 @@ class SandboxAdapter:
             )
             + 30
         )
-        # 本地回环沙箱绝不走系统代理（避免 Windows 系统代理劫持 127.0.0.1:8080 返回 502）。
+        # 本地回环沙箱绝不走系统代理（避免 Windows 系统代理劫持 127.0.0.1:8080 返回 502）；
+        # 统一配置 Keep-Alive 连接池与显式 connect=10s 超时，避免连接僵死或频繁重建。
         parsed_host = (urlparse(self.base_url).hostname or "").strip().lower()
-        httpx_client = (
-            httpx.Client(timeout=self.client_timeout_s, trust_env=False)
-            if parsed_host in {"127.0.0.1", "localhost", "::1"}
-            else None
+        is_loopback = parsed_host in {"127.0.0.1", "localhost", "::1"}
+        httpx_client = httpx.Client(
+            timeout=httpx.Timeout(self.client_timeout_s, connect=10.0),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60.0),
+            trust_env=not is_loopback,
         )
         self.client = Sandbox(
             base_url=self.base_url,
             timeout=self.client_timeout_s,
             httpx_client=httpx_client,
         )
+        # 缓存已确认存在的任务目录与验收运行环境，避免每次 exec_shell / inspect_webpage 重复远程往返。
+        self._cache_lock = threading.Lock()
+        self._ensured_dirs: set[str] = set()
+        self._inspection_env_ready: bool = False
+
+    def _get_cache_state(self) -> tuple[threading.Lock, set[str]]:
+        lock = getattr(self, "_cache_lock", None)
+        dirs = getattr(self, "_ensured_dirs", None)
+        if lock is None or dirs is None:
+            lock = threading.Lock()
+            dirs = set()
+            self._cache_lock = lock
+            self._ensured_dirs = dirs
+        return lock, dirs
+
+    def _mark_dir_ensured(self, path: str) -> None:
+        lock, dirs = self._get_cache_state()
+        with lock:
+            if len(dirs) >= 512:
+                dirs.clear()
+            dirs.add(path)
+
+    def _is_dir_ensured(self, path: str) -> bool:
+        lock, dirs = self._get_cache_state()
+        with lock:
+            return path in dirs
+
+    def _forget_dir_ensured(self, path: str) -> None:
+        lock, dirs = self._get_cache_state()
+        with lock:
+            dirs.discard(path)
+
+    @staticmethod
+    def _is_transient_transport_error(exc: Exception) -> bool:
+        if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectTimeout)):
+            return True
+        msg = str(exc).lower()
+        return any(tok in msg for tok in ("remoteprotocolerror", "server disconnected", "connection reset", "broken pipe"))
+
+    def _call_with_retry(self, fn):
+        """对幂等沙箱调用提供 1 次底层瞬态断线自动重连，降低偶发连接抖动失败率。"""
+        try:
+            return fn()
+        except Exception as exc:
+            if not self._is_transient_transport_error(exc):
+                raise
+            time.sleep(0.25)
+            return fn()
 
     def health(self) -> dict[str, Any]:
         """探测沙箱服务并返回环境摘要，不暴露完整敏感配置。"""
@@ -96,13 +149,28 @@ class SandboxAdapter:
             ):
                 if not result['success']: return {'error':result['error']['message'],'views':{}}
             validate_task_id(task_id)
-            setup = Path(__file__).resolve().parents[1] / 'scripts/setup_inspection_sandbox.sh'
-            uploaded = self.write_text_file(task_id, 'setup-inspection.sh', setup.read_text(encoding='utf-8-sig').replace('\r\n','\n').replace('\r','\n'))
-            if not uploaded['success']:
-                return {'error': '检查环境准备脚本上传失败：'+uploaded['error']['message'], 'views': {}}
-            prepared = self.exec_shell('sh setup-inspection.sh', task_id, timeout_s=60)
-            if not prepared['success']:
-                return {'error': '检查环境未就绪，请管理员执行 scripts/setup_inspection_sandbox.sh：'+prepared['error']['message'], 'views': {}}
+            if not getattr(self, "_inspection_env_ready", False):
+                probe = (
+                    self._exec_raw(
+                        "/home/gem/boxpilot-inspection-venv/bin/python -c 'import playwright'",
+                        exec_dir="/home/gem",
+                        timeout_s=10,
+                        check_exit=True,
+                    )
+                    if hasattr(self, "client")
+                    else {"success": False}
+                )
+                if probe.get("success"):
+                    self._inspection_env_ready = True
+                else:
+                    setup = Path(__file__).resolve().parents[1] / 'scripts/setup_inspection_sandbox.sh'
+                    uploaded = self.write_text_file(task_id, 'setup-inspection.sh', setup.read_text(encoding='utf-8-sig').replace('\r\n','\n').replace('\r','\n'))
+                    if not uploaded['success']:
+                        return {'error': '检查环境准备脚本上传失败：'+uploaded['error']['message'], 'views': {}}
+                    prepared = self.exec_shell('sh setup-inspection.sh', task_id, timeout_s=60)
+                    if not prepared['success']:
+                        return {'error': '检查环境未就绪，请管理员执行 scripts/setup_inspection_sandbox.sh：'+prepared['error']['message'], 'views': {}}
+                    self._inspection_env_ready = True
             command='/home/gem/boxpilot-inspection-venv/bin/python inspection_worker.py inspection-input.json inspection-raw.json'
             result=self.exec_shell(command,task_id,timeout_s=170)
             if not result['success']: return {'error':result['error']['message'],'views':{}}
@@ -118,11 +186,24 @@ class SandboxAdapter:
         validate_task_id(task_id)
         return str(PurePosixPath(self.work_root) / task_id)
 
-    def ensure_task_workspace(self, task_id: str) -> dict[str, Any]:
+    def ensure_task_workspace(self, task_id: str, *, force: bool = False) -> dict[str, Any]:
         """创建任务目录并验证可写；沙箱实际用户为 gem，不能使用根目录 /workspace。"""
         workdir = self.task_workdir(task_id)
+        if not force and self._is_dir_ensured(workdir):
+            return {"success": True, "data": {"workdir": workdir, "cached": True}, "error": None}
         command = f"mkdir -p {shlex.quote(workdir)} && test -w {shlex.quote(workdir)}"
-        return self._exec_raw(command, exec_dir="/home/gem", timeout_s=15)
+        res = self._exec_raw(command, exec_dir="/home/gem", timeout_s=15)
+        if res["success"]:
+            self._mark_dir_ensured(workdir)
+        return res
+
+    def _ensure_remote_dir(self, remote_dir: str) -> dict[str, Any]:
+        if self._is_dir_ensured(remote_dir):
+            return {"success": True, "data": {"dir": remote_dir, "cached": True}, "error": None}
+        res = self._exec_raw(f"mkdir -p {shlex.quote(remote_dir)}", exec_dir="/home/gem", timeout_s=15)
+        if res["success"]:
+            self._mark_dir_ensured(remote_dir)
+        return res
 
     def exec_shell(
         self,
@@ -137,23 +218,39 @@ class SandboxAdapter:
         if self._is_blocked(command):
             return self._failure("COMMAND_BLOCKED", "command matches the restricted-command policy")
 
+        workdir = self.task_workdir(task_id)
+        was_cached = self._is_dir_ensured(workdir)
         workspace = self.ensure_task_workspace(task_id)
         if not workspace["success"]:
             return workspace
-        return self._exec_raw(
+        result = self._exec_raw(
             command,
-            exec_dir=self.task_workdir(task_id),
+            exec_dir=workdir,
             timeout_s=timeout_s,
             check_exit=check_exit,
         )
+        # 若容器重启导致已缓存目录消失，清缓存重创目录并重试 1 次
+        if not result["success"] and was_cached:
+            err_msg = str(((result.get("error") or {}).get("message")) or "").lower()
+            if "no such file or directory" in err_msg or "chdir" in err_msg or "working directory" in err_msg:
+                self._forget_dir_ensured(workdir)
+                workspace = self.ensure_task_workspace(task_id, force=True)
+                if workspace["success"]:
+                    result = self._exec_raw(
+                        command,
+                        exec_dir=workdir,
+                        timeout_s=timeout_s,
+                        check_exit=check_exit,
+                    )
+        return result
 
     def write_text_file(self, task_id: str, relative_path: str, content: str) -> dict[str, Any]:
         """把文本写入沙箱任务目录，路径必须是任务内相对路径。"""
         try:
             relative = safe_relative_path(relative_path)
             remote_path = PurePosixPath(self.task_workdir(task_id)) / relative
-            parent = remote_path.parent
-            mkdir = self._exec_raw(f"mkdir -p {shlex.quote(str(parent))}", exec_dir="/home/gem", timeout_s=15)
+            parent = str(remote_path.parent)
+            mkdir = self._ensure_remote_dir(parent)
             if not mkdir["success"]:
                 return mkdir
             response = self.client.file.write_file(
@@ -194,8 +291,8 @@ class SandboxAdapter:
                 return self._failure("FILE_NOT_FOUND", f"local file not found: {source}")
             relative = safe_relative_path(relative_path)
             remote_path = PurePosixPath(self.task_workdir(task_id)) / relative
-            parent = remote_path.parent
-            mkdir = self._exec_raw(f"mkdir -p {shlex.quote(str(parent))}", exec_dir="/home/gem", timeout_s=15)
+            parent = str(remote_path.parent)
+            mkdir = self._ensure_remote_dir(parent)
             if not mkdir["success"]:
                 return mkdir
             payload = source.read_bytes()
@@ -250,7 +347,11 @@ class SandboxAdapter:
     def get_page_text(self) -> dict[str, Any]:
         """读取当前页面可见文本，供网页资料整理和验收模板使用。"""
         try:
-            response = self.client.browser_page.get_text()
+            response = self._call_with_retry(
+                lambda: self.client.browser_page.get_text(
+                    request_options={"timeout_in_seconds": 30}
+                )
+            )
             if not response.success:
                 return self._failure("COMMAND_FAILED", response.message or "page text extraction failed")
             text = response.data if isinstance(response.data, str) else str(response.data or "")
@@ -265,7 +366,11 @@ class SandboxAdapter:
         因此在适配层统一剥离；标题单独返回，报告和页面结论仍可使用。
         """
         try:
-            response = self.client.browser_page.get_markdown()
+            response = self._call_with_retry(
+                lambda: self.client.browser_page.get_markdown(
+                    request_options={"timeout_in_seconds": 30}
+                )
+            )
             if not response.success:
                 return self._failure("COMMAND_FAILED", response.message or "page markdown extraction failed")
             data = response.data if isinstance(response.data, dict) else {"markdown": response.data}
@@ -282,8 +387,11 @@ class SandboxAdapter:
     def get_page_html(self, max_chars: int = 2_000_000) -> dict[str, Any]:
         """返回当前页面的原始 DOM，供本机 trafilatura 做正文提取。"""
         try:
-            response = self.client.browser_page.evaluate(
-                expression="document.documentElement.outerHTML"
+            response = self._call_with_retry(
+                lambda: self.client.browser_page.evaluate(
+                    expression="document.documentElement.outerHTML",
+                    request_options={"timeout_in_seconds": 30},
+                )
             )
             if not response.success:
                 return self._failure("COMMAND_FAILED", response.message or "page html extraction failed")
@@ -300,7 +408,12 @@ class SandboxAdapter:
         用于结构化抽取：把页面里重复的条目块读成数组，而不是只拿整页文本。
         """
         try:
-            response = self.client.browser_page.evaluate(expression=expression)
+            response = self._call_with_retry(
+                lambda: self.client.browser_page.evaluate(
+                    expression=expression,
+                    request_options={"timeout_in_seconds": 30},
+                )
+            )
             if not response.success:
                 return self._failure("COMMAND_FAILED", response.message or "page evaluate failed")
             raw = response.data

@@ -101,6 +101,67 @@ class CooperativeCancelTests(unittest.TestCase):
         self.assertLess(elapsed, 1.2)
         self.assertEqual(events[-1][0], "_cancelled")
 
+    def test_cancelled_queued_task_leaves_queue_and_blocking_holder_releases_lock(self) -> None:
+        """验证：排队任务取消后立即退出排队并清零 _waiting_count；卡在慢 IO 的持锁任务取消后 0.5s 释放锁不拖死后续任务。"""
+        class _BlockingIoTemplate:
+            name = "blocking_io"
+
+            def __init__(self, started: threading.Event, unblock: threading.Event) -> None:
+                self.started = started
+                self.unblock = unblock
+                self.steps = (StepDefinition("slow_io", self._slow_io),)
+
+            def _slow_io(self, _context: TaskContext) -> StepOutcome:
+                self.started.set()
+                self.unblock.wait(5.0)
+                return StepOutcome(output="done")
+
+        class _FastTemplate:
+            name = "fast"
+            steps = (StepDefinition("quick", lambda _ctx: StepOutcome(output="fast-ok")),)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = InMemoryTaskStore()
+            artifacts = ArtifactStore(Path(tmp))
+            runner = TaskRunner(store, artifacts, FakeSandbox())
+            started = threading.Event()
+            unblock = threading.Event()
+            runner.register(TaskType.MOCK, _BlockingIoTemplate(started, unblock))
+            runner.register(TaskType.CSV_ANALYSIS, _FastTemplate())
+
+            t1 = store.create_task(TaskType.MOCK, {})
+            th1 = threading.Thread(target=runner.run, args=(t1.id,), daemon=True)
+            th1.start()
+            self.assertTrue(started.wait(2.0))
+
+            queued_ev = threading.Event()
+            t2 = store.create_task(TaskType.MOCK, {})
+            th2 = threading.Thread(
+                target=lambda: runner.run(t2.id, on_queue_wait=lambda _a: queued_ev.set()),
+                daemon=True,
+            )
+            th2.start()
+            self.assertTrue(queued_ev.wait(2.0))
+            self.assertEqual(runner._waiting_count, 1)
+
+            runner.request_cancel(t2.id)
+            th2.join(2.0)
+            self.assertFalse(th2.is_alive())
+            self.assertEqual(runner._waiting_count, 0)
+            self.assertEqual(store.get_task(t2.id).status, TaskStatus.CANCELLED)
+
+            t0 = time.perf_counter()
+            runner.request_cancel(t1.id)
+            th1.join(2.0)
+            self.assertFalse(th1.is_alive())
+            self.assertLess(time.perf_counter() - t0, 1.5)
+            self.assertEqual(store.get_task(t1.id).status, TaskStatus.CANCELLED)
+
+            t3 = store.create_task(TaskType.CSV_ANALYSIS, {})
+            runner.run(t3.id)
+            self.assertEqual(store.get_task(t3.id).status, TaskStatus.SUCCESS)
+            unblock.set()
+
 
 if __name__ == "__main__":
     unittest.main()

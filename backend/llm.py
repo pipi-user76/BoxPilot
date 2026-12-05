@@ -90,6 +90,36 @@ def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
     return _extract_error_text(raw)
 
 
+def _is_truncated_finish(finish_reason: str) -> bool:
+    """统一识别各 OpenAI 兼容网关返回的长度截断信号。"""
+    return (finish_reason or "").strip().lower() in {"length", "max_tokens", "max_output_tokens"}
+
+
+def _stitch_continuation(existing: str, continuation: str) -> str:
+    """将续写片段无缝拼接到已有正文末尾，自动剥离模型重复输出的尾/首重叠片段。"""
+    left = (existing or "").rstrip()
+    right = (continuation or "").lstrip("\r\n")
+    if not left:
+        return right
+    if not right:
+        return left
+    # 探测 6~120 字符的尾首重叠，防止续写时出现“复读”半句话
+    max_overlap = min(120, len(left), len(right))
+    overlap = 0
+    for size in range(max_overlap, 5, -1):
+        if left[-size:] == right[:size]:
+            overlap = size
+            break
+    if overlap > 0:
+        right = right[overlap:]
+        if not right:
+            return left
+    # 若续写以 Markdown 标题、列表项、表格行或代码围栏开头，补一个换行防止粘连
+    if right.startswith(("#", "- ", "* ", "|", "```")) and not left.endswith("\n"):
+        return f"{left}\n{right}"
+    return f"{left}{right}"
+
+
 def _loads_json_object(text: str) -> dict[str, Any] | None:
     """尽量从模型输出里取出一个 JSON 对象：容忍代码围栏与前后说明文字。"""
     raw = (text or "").strip()
@@ -138,6 +168,27 @@ class LLMClient:
         self._http_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
         self._http_trust_env: bool | None = None
+        self._fallback_clients: dict[str, LLMClient] = {}
+
+    def _get_fallback_client(self, fallback_model: str) -> LLMClient:
+        """按模型名复用备用客户端并共享同一底层 HTTP Keep-Alive 连接池，避免每次回退新建连接泄露句柄。"""
+        with self._http_lock:
+            cached = self._fallback_clients.get(fallback_model)
+            if cached is None:
+                cached = LLMClient(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    model=fallback_model,
+                    embedding_model=self.embedding_model,
+                    timeout=self.timeout,
+                    max_retries=self.max_retries,
+                    sleep=self._sleep,
+                )
+                self._fallback_clients[fallback_model] = cached
+        # 共享主客户端的 httpx 连接池
+        cached._http_client = self._get_http_client()
+        cached._http_trust_env = self._http_trust_env
+        return cached
 
     def _get_http_client(self) -> httpx.Client:
         """懒加载复用的长连接池客户端（HTTP Keep-Alive），显著减少重复 TLS 握手与连接抖动。"""
@@ -198,15 +249,7 @@ class LLMClient:
                 and code in {"LLM_UNAVAILABLE", "LLM_HTTP_ERROR"}
             ):
                 logger.warning("llm_fallback model=%s from=%s reason=%s", fallback, self.model, code)
-                return LLMClient(
-                    base_url=self.base_url,
-                    api_key=self.api_key,
-                    model=fallback,
-                    embedding_model=self.embedding_model,
-                    timeout=self.timeout,
-                    max_retries=self.max_retries,
-                    sleep=self._sleep,
-                ).chat(
+                return self._get_fallback_client(fallback).chat(
                     messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
@@ -225,15 +268,7 @@ class LLMClient:
             fallback = (settings.LLM_FALLBACK_MODEL or "").strip()
             if self._transport is None and fallback and fallback != self.model:
                 logger.warning("llm_fallback model=%s from=%s reason=empty", fallback, self.model)
-                return LLMClient(
-                    base_url=self.base_url,
-                    api_key=self.api_key,
-                    model=fallback,
-                    embedding_model=self.embedding_model,
-                    timeout=self.timeout,
-                    max_retries=self.max_retries,
-                    sleep=self._sleep,
-                ).chat(
+                return self._get_fallback_client(fallback).chat(
                     messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
@@ -269,10 +304,10 @@ class LLMClient:
         max_tokens: int | None = None,
         timeout: float | None = None,
         retries: int | None = None,
-        max_continuations: int = 1,
-        continuation_tokens: int = 600,
+        max_continuations: int = 2,
+        continuation_tokens: int = 1500,
     ) -> ChatResult:
-        """带截断自愈的对话调用：若因 max_tokens 触发 finish_reason=='length'，自动续写收尾。"""
+        """带截断自愈的对话调用：识别 length/max_tokens 截断信号，自动无缝去重续写收尾。"""
         result = self.chat(
             messages,
             temperature=temperature,
@@ -285,14 +320,18 @@ class LLMClient:
         finish_reason = result.finish_reason
 
         for _ in range(max(0, max_continuations)):
-            if finish_reason != "length" or not combined:
+            if not _is_truncated_finish(finish_reason) or not combined:
                 break
+            tail_hint = combined[-180:].strip()
             cont_messages = [
                 *messages,
                 {"role": "assistant", "content": combined},
                 {
                     "role": "user",
-                    "content": "你的上一条输出因长度限制中断了，请紧接中断处无缝续写剩余内容并完整收尾，不要重复已输出的部分。",
+                    "content": (
+                        "你的上一条输出因长度限制中断了。请严格紧接中断末尾（"
+                        f"……{tail_hint[-40:]}）无缝续写剩余内容并完整收尾，绝对不要重复已输出的部分。"
+                    ),
                 },
             ]
             try:
@@ -308,7 +347,7 @@ class LLMClient:
                 break
             if not cont.text:
                 break
-            combined = combined.rstrip() + cont.text
+            combined = _stitch_continuation(combined, cont.text)
             for key, value in cont.usage.items():
                 if isinstance(value, int):
                     total_usage[key] = total_usage.get(key, 0) + value
@@ -372,15 +411,7 @@ class LLMClient:
                 and code in {"LLM_UNAVAILABLE", "LLM_HTTP_ERROR"}
             ):
                 logger.warning("llm_tools_fallback model=%s from=%s reason=%s", fallback, self.model, code)
-                return LLMClient(
-                    base_url=self.base_url,
-                    api_key=self.api_key,
-                    model=fallback,
-                    embedding_model=self.embedding_model,
-                    timeout=self.timeout,
-                    max_retries=self.max_retries,
-                    sleep=self._sleep,
-                ).chat_with_tools(
+                return self._get_fallback_client(fallback).chat_with_tools(
                     messages,
                     tools=tools,
                     tool_choice=tool_choice,
@@ -456,15 +487,7 @@ class LLMClient:
                     self.model,
                     finish_reason or "unknown",
                 )
-                return LLMClient(
-                    base_url=self.base_url,
-                    api_key=self.api_key,
-                    model=fallback,
-                    embedding_model=self.embedding_model,
-                    timeout=self.timeout,
-                    max_retries=self.max_retries,
-                    sleep=self._sleep,
-                ).chat_with_tools(
+                return self._get_fallback_client(fallback).chat_with_tools(
                     messages,
                     tools=tools,
                     tool_choice=tool_choice,
@@ -551,15 +574,9 @@ class LLMClient:
                     fallback = (settings.LLM_FALLBACK_MODEL or "").strip()
                     if not yielded_any and fallback and fallback != self.model and code == "LLM_HTTP_ERROR":
                         logger.warning("llm_stream_fallback model=%s from=%s status=%s", fallback, self.model, response.status_code)
-                        yield from LLMClient(
-                            base_url=self.base_url,
-                            api_key=self.api_key,
-                            model=fallback,
-                            embedding_model=self.embedding_model,
-                            timeout=self.timeout,
-                            max_retries=self.max_retries,
-                            sleep=self._sleep,
-                        ).chat_stream_events(messages, max_tokens=max_tokens)
+                        yield from self._get_fallback_client(fallback).chat_stream_events(
+                            messages, max_tokens=max_tokens
+                        )
                         return
                     suffix = f"（{detail}）" if detail else ""
                     raise LLMError(code, f"模型服务返回 {response.status_code}{suffix}", status=response.status_code)

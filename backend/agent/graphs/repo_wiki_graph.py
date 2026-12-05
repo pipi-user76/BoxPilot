@@ -75,34 +75,64 @@ def _merge_usage(acc: dict[str, int], delta: dict[str, int]) -> dict[str, int]:
     return out
 
 
-def _compact_repo_map_prompt(repo_map: dict[str, Any], *, max_chars: int = 6200) -> str:
+def _compact_repo_map_prompt(repo_map: dict[str, Any], *, max_chars: int = 5600) -> str:
+    """将静态骨架按业务域与分层聚合，只保留少量精选代表文件，避免把 50+ 裸目录树喂给模型诱发文件名堆积。"""
     fmap = _file_info_map(repo_map)
-    key_paths: list[str] = []
-    for bucket in ("entrypoints", "route_files", "core_files"):
+    selected_paths: list[str] = []
+
+    def _pick(bucket: str, limit: int) -> list[str]:
+        picked: list[str] = []
         for p in repo_map.get(bucket) or []:
-            if p not in key_paths and not _is_noise_path(p):
-                key_paths.append(p)
-    file_summaries = []
-    for p in key_paths[:24]:
+            if p not in selected_paths and not _is_noise_path(p):
+                selected_paths.append(p)
+                picked.append(p)
+                if len(picked) >= limit:
+                    break
+        return picked
+
+    entrypoints = _pick("entrypoints", 4)
+    route_files = _pick("route_files", 4)
+    core_files = _pick("core_files", 6)
+
+    key_modules = []
+    for p in selected_paths[:14]:
         info = fmap.get(p) or {}
         summary = str(info.get("summary") or "").strip()
         lines = int(info.get("lines") or 0)
-        entry = {"path": p, "lines": lines}
+        entry: dict[str, Any] = {"path": p, "lines": lines}
         if summary:
             entry["summary"] = summary[:90]
-        file_summaries.append(entry)
+        key_modules.append(entry)
+
+    # 按顶层目录聚合职责与代表文件（每目录最多 2 个代表），取代 55 行裸目录树
+    top_dirs = repo_map.get("top_directories") or {}
+    directory_layers = []
+    for dirname, cnt in list(top_dirs.items())[:10]:
+        samples = [
+            p
+            for p in selected_paths
+            if p.startswith(f"{dirname}/")
+        ][:2]
+        directory_layers.append({
+            "dir": f"{dirname}/",
+            "role": _dir_role(dirname),
+            "file_count": cnt,
+            "representative_files": samples,
+        })
+
     compact = {
         "total_files": repo_map.get("total_files", 0),
         "languages": repo_map.get("languages", {}),
-        "top_directories": repo_map.get("top_directories", {}),
-        "entrypoints": (repo_map.get("entrypoints") or [])[:12],
-        "route_files": (repo_map.get("route_files") or [])[:15],
-        "core_files": (repo_map.get("core_files") or [])[:20],
-        "file_summaries": file_summaries,
+        "directory_layers": directory_layers,
+        "entrypoints": entrypoints,
+        "route_samples": route_files,
+        "route_total_count": len([p for p in (repo_map.get("route_files") or []) if not _is_noise_path(p)]),
+        "core_samples": core_files,
+        "core_total_count": len([p for p in (repo_map.get("core_files") or []) if not _is_noise_path(p)]),
+        "key_modules": key_modules,
         "dependency_source": repo_map.get("dependency_source", ""),
-        "dependencies": (repo_map.get("dependencies") or [])[:24],
+        "dependencies": (repo_map.get("dependencies") or [])[:16],
         "readmes": (repo_map.get("readmes") or [])[:2],
-        "directory_tree": (repo_map.get("directory_tree") or [])[:55],
     }
     return json.dumps(compact, ensure_ascii=False, indent=2)[:max_chars]
 
@@ -576,6 +606,67 @@ def _sanitize_mermaid_mindmap(body: str, project_name: str, repo_map: dict[str, 
     return "\n".join(cleaned_lines)
 
 
+_INLINE_PATH_ITEM_RE = r"`[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8}(?::L\d+(?:-L\d+)?)?`"
+_INLINE_PATH_CHAIN_RE = re.compile(
+    rf"({_INLINE_PATH_ITEM_RE}(?:\s*[、,，/]\s*{_INLINE_PATH_ITEM_RE}){{4,}})"
+)
+_BARE_FILE_BULLET_RE = re.compile(
+    r"^\s*[-*]\s+`[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8}(?::L\d+(?:-L\d+)?)?`\s*(?:[:：—-]\s*[^。！？\n]{0,24})?$"
+)
+_ASCII_TREE_BLOCK_RE = re.compile(r"```(?:text|txt|tree|bash|sh|)?[ \t]*\r?\n(.*?)```", re.S | re.I)
+
+
+def _collapse_filename_pileups(md: str) -> str:
+    """确定性反文件名堆积后处理：折叠长 ASCII 目录树、连续裸文件清单与单句超长路径串。"""
+    if not md:
+        return md
+
+    # 1. 折叠非 Mermaid 的大型 ASCII 目录树代码块（含 ≥7 行 ├──/└── 树形项）
+    def _fold_tree_block(m: re.Match[str]) -> str:
+        inner = m.group(1) or ""
+        tree_lines = [ln for ln in inner.splitlines() if "├──" in ln or "└──" in ln]
+        if len(tree_lines) >= 7:
+            return "> （完整目录树已省略，核心模块分层与代表文件见下表。）"
+        return m.group(0)
+
+    md = _ASCII_TREE_BLOCK_RE.sub(_fold_tree_block, md)
+
+    # 2. 折叠单句/单表格单元格内连续罗列 ≥5 个裸文件路径的串（保留前 3 个代表 + 计数）
+    def _fold_inline_chain(m: re.Match[str]) -> str:
+        items = re.findall(_INLINE_PATH_ITEM_RE, m.group(1))
+        if len(items) < 5:
+            return m.group(0)
+        return f"{'、'.join(items[:3])} 等 {len(items)} 个模块"
+
+    md = _INLINE_PATH_CHAIN_RE.sub(_fold_inline_chain, md)
+
+    # 3. 折叠连续 ≥6 行的纯文件名列表项
+    lines = md.splitlines()
+    out: list[str] = []
+    buf: list[str] = []
+
+    def _flush_buf() -> None:
+        nonlocal buf
+        if len(buf) >= 6:
+            out.extend(buf[:3])
+            out.append(f"- ……（其余 {len(buf) - 3} 个同类文件已折叠，按业务域归纳见上下文）")
+        else:
+            out.extend(buf)
+        buf = []
+
+    for ln in lines:
+        if _BARE_FILE_BULLET_RE.match(ln):
+            buf.append(ln)
+        else:
+            if buf:
+                _flush_buf()
+            out.append(ln)
+    if buf:
+        _flush_buf()
+
+    return "\n".join(out)
+
+
 def _normalize_wiki_markdown(
     markdown: str,
     *,
@@ -590,9 +681,10 @@ def _normalize_wiki_markdown(
     if not md:
         return ""
 
-    # 1. 移除伪造生成器署名与泄漏的“上一稿修正说明”过程性语句
+    # 1. 移除伪造生成器署名与泄漏的“上一稿修正说明”过程性语句，并折叠文件名堆积
     md = _FAKE_FOOTER_RE.sub("", md)
     md = _META_REVISION_LINE_RE.sub("", md)
+    md = _collapse_filename_pileups(md)
     # 清理移除行后产生的连续多余空行或孤立分隔线
     md = re.sub(r"\n{3,}", "\n\n", md).strip()
 
@@ -845,7 +937,7 @@ def run_repo_wiki_graph(
             "- `## 二、启动入口与核心运行链路`\n"
             "  - 说明入口文件、关键装配步骤与核心请求/任务主链路。\n"
             "- `## 三、核心模块职责与数据流转`\n"
-            "  - 按业务领域用 Markdown 表格聚合说明，严禁机械堆砌裸文件名清单、`__init__.py` 或大段目录树。\n"
+            "  - 按业务领域用 Markdown 表格聚合说明（讲清职责、上下游调用链、状态与数据流向）；同类文件一律用模式概括（如 `backend/routes_*.py` 共 8 个路由模块），严禁单句/单单元格连续罗列超过 3 个裸文件名，严禁输出 ASCII 目录树（`├──`/`└──`）或 `__init__.py` 清单。\n"
             "- `## 四、二次开发与扩展修改指南`\n"
             "  - 按 3-4 个常见扩展场景，明确列出应修改的真实文件及改法（涉及建议新建的示例路径请标注“（新建）”）。\n"
             "- `## 五、本次体检联动与风险提示`\n"

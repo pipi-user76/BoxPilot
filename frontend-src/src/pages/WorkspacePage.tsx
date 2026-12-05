@@ -283,31 +283,36 @@ export function WorkspacePage() {
           if (!replaceRunId) setQuestion(prompt);
         }
       } finally {
-        controllers.current.delete(id);
-        setLives((prev) => {
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        try {
-          const fresh = await refresh(id);
-          notifySessionsChanged({ id });
-          if (activeRef.current === id && fresh.artifacts.length > 0) {
-            const scoped = replaceRunId
-              ? fresh.artifacts.filter((a) => a.run_id === replaceRunId)
-              : fresh.artifacts;
-            const candidates = scoped.length > 0 ? scoped : fresh.artifacts;
-            const primary =
-              candidates.find((a) => a.filename.toLowerCase() === 'summary.json') ||
-              candidates.find((a) => artifactGroup(a) === 'report') ||
-              candidates[0];
-            if (primary && !autoOpenedArtifact.current.has(primary.id)) {
-              autoOpenedArtifact.current.add(primary.id);
-              void openArtifact(primary, true);
+        const isCurrent = controllers.current.get(id) === controller;
+        if (isCurrent) {
+          controllers.current.delete(id);
+          setLives((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        }
+        if (isCurrent || !controller.signal.aborted) {
+          try {
+            const fresh = await refresh(id);
+            notifySessionsChanged({ id });
+            if (activeRef.current === id && fresh.artifacts.length > 0) {
+              const scoped = replaceRunId
+                ? fresh.artifacts.filter((a) => a.run_id === replaceRunId)
+                : fresh.artifacts;
+              const candidates = scoped.length > 0 ? scoped : fresh.artifacts;
+              const primary =
+                candidates.find((a) => a.filename.toLowerCase() === 'summary.json') ||
+                candidates.find((a) => artifactGroup(a) === 'report') ||
+                candidates[0];
+              if (primary && !autoOpenedArtifact.current.has(primary.id)) {
+                autoOpenedArtifact.current.add(primary.id);
+                void openArtifact(primary, true);
+              }
             }
+          } catch {
+            if (activeRef.current === id) setError('执行记录读取失败');
           }
-        } catch {
-          if (activeRef.current === id) setError('执行记录读取失败');
         }
       }
     },

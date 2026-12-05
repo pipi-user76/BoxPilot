@@ -7,12 +7,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 import io
 import json
 import re
 from datetime import datetime, timezone
 import threading
+import time
 from urllib.parse import urljoin
 
 from backend.agent.graphs.deep_research_graph import run_deep_research_graph
@@ -112,6 +114,29 @@ def _tidy_markdown(markdown: str) -> str:
     """压缩多余空行，去掉行尾空白，保持正文紧凑可读。"""
     lines = [line.rstrip() for line in markdown.splitlines()]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+@contextmanager
+def _acquire_sandbox_lock_optional(context: TaskContext, *, max_wait_s: float | None = None):
+    """按需可取消地获取共享沙箱浏览器锁；未传锁时直接放行，超过 max_wait_s 时产出 False 供调用方优雅降级。"""
+    lock = context.state.get("_sandbox_lock")
+    if lock is None:
+        yield True
+        return
+    deadline = (time.monotonic() + max_wait_s) if max_wait_s is not None else None
+    acquired = False
+    while True:
+        context.check_cancelled()
+        if lock.acquire(timeout=0.1):
+            acquired = True
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
 
 
 def _count_words(markdown: str) -> int:
@@ -288,10 +313,10 @@ class WebDigestTemplate:
                     output=f"页面直连获取成功，标题：{context.state['title'] or '未获取到标题'}"
                 )
 
-        # 沙箱浏览器打开页面：限制单次导航上限（最多 30s），避免不可达站点长时间卡死；
-        # 首次失败若非参数错且目标非 GitHub 仓库页，做 1 次快速重试；GitHub 仓库页优先切 API/README 通道。
+        # 沙箱浏览器打开页面：仅在真正访问浏览器期间按需持有沙箱锁，不阻塞其他会话的轻量抓取或 LLM 阶段。
         nav_timeout = min(30, int(self.timeout_s or 30))
-        result = self.sandbox.navigate(target_url, timeout_s=nav_timeout)
+        with _acquire_sandbox_lock_optional(context):
+            result = self.sandbox.navigate(target_url, timeout_s=nav_timeout)
         retried_browser = False
         if not result["success"]:
             from backend.web_fetch import fetch_github_repo_fallback, parse_github_repo_url
@@ -317,7 +342,8 @@ class WebDigestTemplate:
                     )
             if err_code not in {"VALIDATION_ERROR", "INVALID_URL"}:
                 retried_browser = True
-                result = self.sandbox.navigate(target_url, timeout_s=nav_timeout)
+                with _acquire_sandbox_lock_optional(context):
+                    result = self.sandbox.navigate(target_url, timeout_s=nav_timeout)
 
         if not result["success"]:
             error = result["error"]
@@ -633,27 +659,32 @@ class WebDigestTemplate:
         screenshot_path = task_dir / "screenshot.png"
         full_page_used = True
         if context.state.get("lightweight_fetched"):
-            # 轻量直连已完成正文提取，给沙箱浏览器留足渲染时间（最多 25s，避免 GitHub 等站点 10s 即误超时）
+            # 轻量直连已完成正文提取，仅在截图瞬间按需加沙箱锁（最多等 15s，不因其他重任务阻塞整份导读交付）
             nav_timeout = min(25, max(15, int(self.timeout_s or 25)))
-            nav = self.sandbox.navigate(context.state["url"], timeout_s=nav_timeout)
-            if not nav.get("success"):
-                context.state.update(screenshot_spec=None, full_page=False)
-                err_msg = str(((nav.get("error") or {}).get("message")) or "")[:120]
-                detail = f"（{err_msg}）" if err_msg else ""
-                return StepOutcome(output=f"直连抓取已完成正文提取，沙箱浏览器暂无法访问目标站{detail}，已跳过整页截图")
-            result = self.sandbox.take_screenshot(screenshot_path, full_page=True)
-            if not result.get("success"):
-                # 超长页面整页截图可能超内存或超时，自动回退首屏截图以保障截图产物交付
-                full_page_used = False
-                result = self.sandbox.take_screenshot(screenshot_path, full_page=False)
-            if not result.get("success"):
-                context.state.update(screenshot_spec=None, full_page=False)
-                return StepOutcome(output="直连抓取已完成正文提取，截图服务暂不可用，已跳过整页截图")
+            with _acquire_sandbox_lock_optional(context, max_wait_s=15.0) as got_lock:
+                if not got_lock:
+                    context.state.update(screenshot_spec=None, full_page=False)
+                    return StepOutcome(output="直连抓取已完成正文提取，沙箱当前繁忙，已跳过整页截图以优先交付导读")
+                nav = self.sandbox.navigate(context.state["url"], timeout_s=nav_timeout)
+                if not nav.get("success"):
+                    context.state.update(screenshot_spec=None, full_page=False)
+                    err_msg = str(((nav.get("error") or {}).get("message")) or "")[:120]
+                    detail = f"（{err_msg}）" if err_msg else ""
+                    return StepOutcome(output=f"直连抓取已完成正文提取，沙箱浏览器暂无法访问目标站{detail}，已跳过整页截图")
+                result = self.sandbox.take_screenshot(screenshot_path, full_page=True)
+                if not result.get("success"):
+                    # 超长页面整页截图可能超内存或超时，自动回退首屏截图以保障截图产物交付
+                    full_page_used = False
+                    result = self.sandbox.take_screenshot(screenshot_path, full_page=False)
+                if not result.get("success"):
+                    context.state.update(screenshot_spec=None, full_page=False)
+                    return StepOutcome(output="直连抓取已完成正文提取，截图服务暂不可用，已跳过整页截图")
         else:
-            result = self.sandbox.take_screenshot(screenshot_path, full_page=True)
-            if not result.get("success"):
-                full_page_used = False
-                result = self.sandbox.take_screenshot(screenshot_path, full_page=False)
+            with _acquire_sandbox_lock_optional(context):
+                result = self.sandbox.take_screenshot(screenshot_path, full_page=True)
+                if not result.get("success"):
+                    full_page_used = False
+                    result = self.sandbox.take_screenshot(screenshot_path, full_page=False)
             if not result["success"]:
                 error = result["error"]
                 raise StepExecutionError(error["code"], error["message"])

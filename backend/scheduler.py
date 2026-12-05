@@ -92,17 +92,54 @@ class TaskRunner:
             self.log.exception("task_finished_hook_failed", extra={"task_id": task_id})
 
     def _needs_global_sandbox_lock(self, task_id: str) -> bool:
-        """深度研究与多网页对比在开启轻量直连抓取时无需全程独占沙箱锁，仅浏览器回退瞬间再按需加锁。"""
+        """网页整理、深度研究与多网页对比在开启轻量直连抓取时无需全程独占沙箱锁，仅浏览器访问/截图瞬间按需加锁。"""
         if not (settings.WEB_LIGHTWEIGHT_FETCH and isinstance(self.sandbox, SandboxAdapter)):
             return True
         task = self.store.get_task(task_id)
         if task is None:
             return True
-        if task.task_type == TaskType.WEB_COMPARE:
-            return False
-        if task.task_type == TaskType.WEB_DIGEST and str((task.params or {}).get("mode") or "").strip().lower() == "deep_research":
+        if task.task_type in (TaskType.WEB_COMPARE, TaskType.WEB_DIGEST):
             return False
         return True
+
+    def _acquire_execution_lock_cancellable(
+        self,
+        task_id: str,
+        *,
+        on_queue_wait=None,
+        on_queue_acquired=None,
+    ) -> bool:
+        """可取消地获取全局沙箱执行锁：排队期间若任务被取消，≤100ms 退出排队并立刻扣减 _waiting_count。"""
+        if self._execution_lock.acquire(blocking=False):
+            return True
+        with self._state_lock:
+            self._waiting_count += 1
+            ahead = self._waiting_count
+        if on_queue_wait is not None:
+            try:
+                on_queue_wait(ahead)
+            except Exception:
+                pass
+        cancel_event = self._get_cancel_event(task_id)
+        acquired = False
+        try:
+            while True:
+                if self._is_cancel_requested(task_id) or cancel_event.is_set():
+                    return False
+                task = self.store.get_task(task_id)
+                if task is None or task.status in TERMINAL_TASK_STATUSES:
+                    return False
+                if self._execution_lock.acquire(timeout=0.1):
+                    acquired = True
+                    return True
+        finally:
+            with self._state_lock:
+                self._waiting_count = max(0, self._waiting_count - 1)
+            if acquired and on_queue_acquired is not None:
+                try:
+                    on_queue_acquired()
+                except Exception:
+                    pass
 
     def run(
         self,
@@ -112,7 +149,7 @@ class TaskRunner:
         on_queue_acquired=None,
         on_step_progress=None,
     ) -> None:
-        """按任务需求执行：需独占沙箱浏览器的任务串行排队，可直连抓取的深研/对比释放锁支持多会话并发。"""
+        """按任务需求执行：需独占沙箱浏览器的任务可取消排队，可直连抓取的网页任务按需加锁支持多会话并发。"""
         if not self._needs_global_sandbox_lock(task_id):
             try:
                 self._run_locked(task_id, sandbox_lock=self._execution_lock, on_step_progress=on_step_progress)
@@ -123,24 +160,20 @@ class TaskRunner:
                 self._notify(task_id)
                 self._fire_finished_hook(task_id)
         else:
-            acquired = self._execution_lock.acquire(blocking=False)
+            acquired = self._acquire_execution_lock_cancellable(
+                task_id,
+                on_queue_wait=on_queue_wait,
+                on_queue_acquired=on_queue_acquired,
+            )
             if not acquired:
+                task = self.store.get_task(task_id)
+                if task is not None and task.status not in TERMINAL_TASK_STATUSES:
+                    self._finish_cancelled(task_id, task.task_type, [], {})
                 with self._state_lock:
-                    self._waiting_count += 1
-                    ahead = self._waiting_count
-                if on_queue_wait is not None:
-                    try:
-                        on_queue_wait(ahead)
-                    except Exception:
-                        pass
-                self._execution_lock.acquire()
-                with self._state_lock:
-                    self._waiting_count = max(0, self._waiting_count - 1)
-                if on_queue_acquired is not None:
-                    try:
-                        on_queue_acquired()
-                    except Exception:
-                        pass
+                    self._cancel_requested.discard(task_id)
+                    self._cancel_events.pop(task_id, None)
+                self._fire_finished_hook(task_id)
+                return
             try:
                 self._run_locked(task_id, on_step_progress=on_step_progress)
             finally:
@@ -153,18 +186,25 @@ class TaskRunner:
                     self._fire_finished_hook(task_id)
                 finally:
                     self._execution_lock.release()
-        # 自动重试放在锁外排队，避免递归获取同一个非重入锁。
+        # 自动重试放在锁外排队，避免递归获取同一个非重入锁；同样支持可取消等待。
         while self._auto_queue:
             next_id = self._auto_queue.pop(0)
-            with self._execution_lock:
+            if not self._acquire_execution_lock_cancellable(next_id):
+                with self._state_lock:
+                    self._cancel_requested.discard(next_id)
+                    self._cancel_events.pop(next_id, None)
+                continue
+            try:
+                self._run_locked(next_id)
+            finally:
                 try:
-                    self._run_locked(next_id)
-                finally:
                     with self._state_lock:
                         self._cancel_requested.discard(next_id)
                         self._cancel_events.pop(next_id, None)
                     self._notify(next_id)
                     self._fire_finished_hook(next_id)
+                finally:
+                    self._execution_lock.release()
 
     AUTO_RETRY_CODES = {
         "SANDBOX_UNAVAILABLE",
@@ -596,16 +636,25 @@ class TaskRunner:
         worker.start()
         deadline = time.monotonic() + timeout_s
         cancel_event = context.cancel_event
+        cancel_grace_deadline: float | None = None
         while not done_event.is_set():
-            if self._is_cancel_requested(task_id) and not cancel_event.is_set():
-                cancel_event.set()
+            if self._is_cancel_requested(task_id) or cancel_event.is_set():
+                if not cancel_event.is_set():
+                    cancel_event.set()
+                if cancel_grace_deadline is None:
+                    # 收到取消后给正在收尾的步骤 0.5s 优雅退出窗口（保留瞬间可写完的产物），
+                    # 若步骤正阻塞在慢 IO（如 60s+ LLM/沙箱请求），0.5s 后立即放弃等待并释放全局锁！
+                    cancel_grace_deadline = time.monotonic() + 0.5
+                elif time.monotonic() >= cancel_grace_deadline:
+                    return "cancelled", None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 cancel_event.set()
                 return "timeout", None
-            # 等待结束事件或短周期检查：协作式步骤命中 check_cancelled 会立即结束并触发 done_event；
-            # 非协作旧步骤则安全写完当前产物后在步骤边界停止。
-            done_event.wait(min(0.05, remaining))
+            wait_s = min(0.05, remaining)
+            if cancel_grace_deadline is not None:
+                wait_s = min(wait_s, max(0.01, cancel_grace_deadline - time.monotonic()))
+            done_event.wait(wait_s)
         if cancelled_flag.is_set():
             return "cancelled", None
         if error_holder:

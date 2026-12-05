@@ -353,6 +353,18 @@ def build_deep_research_graph(
     def _call_llm(client: LLMClient, msgs: list[dict[str, Any]], max_tokens: int | None = None) -> ChatResult:
         out_tokens = max_tokens if max_tokens is not None else max(4096, int(getattr(settings, "AGENT_MAX_OUTPUT_TOKENS", 8192)))
         req_timeout = max(120, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 240)))
+        # 最终长报告生成（max_tokens 未显式限制）优先走带截断自愈续写的 chat_complete，避免报告中途腰斩
+        if max_tokens is None and hasattr(client, "chat_complete"):
+            try:
+                return client.chat_complete(
+                    msgs,
+                    max_tokens=out_tokens,
+                    timeout=req_timeout,
+                    max_continuations=2,
+                    continuation_tokens=1500,
+                )
+            except TypeError:
+                return client.chat_complete(msgs, max_tokens=out_tokens)
         if hasattr(client, "chat_with_tools"):
             return client.chat_with_tools(msgs, tools=None, max_tokens=out_tokens, timeout=req_timeout)
         return client.chat(msgs, max_tokens=out_tokens, timeout=req_timeout)
