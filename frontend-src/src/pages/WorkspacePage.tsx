@@ -319,6 +319,86 @@ export function WorkspacePage() {
     [tier, mode, refresh, sessions, openArtifact],
   );
 
+  const continueRun = useCallback(
+    async (run: AgentRunRecord) => {
+      if (!activeId || controllers.current.has(activeId)) return;
+      const id = activeId;
+      let hasCheckpoint = false;
+      try {
+        const cp = await workspaceApi.getRunCheckpoint?.(id, run.id);
+        hasCheckpoint = Boolean(cp?.available);
+      } catch {
+        hasCheckpoint = false;
+      }
+      if (!hasCheckpoint) {
+        void send(
+          id,
+          run.question,
+          generateRequestId(),
+          lastDraftByWorkspace.current.get(id),
+          run.id,
+        );
+        return;
+      }
+      const controller = new AbortController();
+      controllers.current.set(id, controller);
+      setLives((prev) => ({
+        ...prev,
+        [id]: {
+          prompt: run.question,
+          runId: run.id,
+          replacingRunId: run.id,
+          events: [
+            {
+              event: 'execution_progress',
+              data: { message: '已检测到 LangGraph 执行断点，正在从上次中断节点恢复…' },
+            },
+          ],
+          startedAt: Date.now(),
+        },
+      }));
+      if (activeRef.current === id) setError('');
+      try {
+        await workspaceApi.resumeRun(id, run.id, tier, controller.signal);
+      } catch (e) {
+        if ((e as Error).name !== 'AbortError' && activeRef.current === id) {
+          setError(e instanceof Error ? e.message : '断点恢复失败');
+        }
+      } finally {
+        const isCurrent = controllers.current.get(id) === controller;
+        if (isCurrent) {
+          controllers.current.delete(id);
+          setLives((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        }
+        if (isCurrent || !controller.signal.aborted) {
+          try {
+            const fresh = await refresh(id);
+            notifySessionsChanged({ id });
+            if (activeRef.current === id && fresh.artifacts.length > 0) {
+              const scoped = fresh.artifacts.filter((a) => a.run_id === run.id);
+              const candidates = scoped.length > 0 ? scoped : fresh.artifacts;
+              const primary =
+                candidates.find((a) => a.filename.toLowerCase() === 'summary.json') ||
+                candidates.find((a) => artifactGroup(a) === 'report') ||
+                candidates[0];
+              if (primary && !autoOpenedArtifact.current.has(primary.id)) {
+                autoOpenedArtifact.current.add(primary.id);
+                void openArtifact(primary, true);
+              }
+            }
+          } catch {
+            if (activeRef.current === id) setError('执行记录读取失败');
+          }
+        }
+      }
+    },
+    [activeId, tier, send, refresh, openArtifact],
+  );
+
   useEffect(() => {
     if (!activeId || !bundle || started.current.has(activeId)) return;
     const pending = sessionStorage.getItem(pendingKey(activeId));
@@ -585,20 +665,13 @@ export function WorkspacePage() {
                 />
                 {!['running', 'queued'].includes(run.status) && (
                   <div className="conversation-turn-actions">
-                    {run.status === 'cancelled' ? (
+                    {run.status === 'cancelled' ||
+                    (run.status === 'failed' && run.error_code === 'SERVICE_RESTARTED_RESUMABLE') ? (
                       <button
                         type="button"
                         className="conversation-continue-btn"
                         disabled={waiting}
-                        onClick={() =>
-                          void send(
-                            activeId,
-                            run.question,
-                            generateRequestId(),
-                            lastDraftByWorkspace.current.get(activeId),
-                            run.id,
-                          )
-                        }
+                        onClick={() => void continueRun(run)}
                       >
                         ▶ 继续执行
                       </button>

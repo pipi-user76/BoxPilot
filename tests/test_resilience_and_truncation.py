@@ -370,15 +370,16 @@ class ResilienceAndTruncationTests(unittest.TestCase):
             "markdown": "RAW_UNSAFE_EXTERNAL_SNIPPET " + ("正文内容 " * 40),
             "links": [],
         }
-        out = run_deep_research_graph(
-            research_goal="怎么控制来源可信度、减少幻觉",
-            seed_urls=["https://example.com/rag"],
-            strong_llm=llm,
-            fast_llm=llm,
-            fetch_url_fn=fake_fetch,
-            max_hops=0,
-            max_sources=1,
-        )
+        with patch("backend.agent.graphs.deep_research_graph.validate_public_url", side_effect=lambda u: u):
+            out = run_deep_research_graph(
+                research_goal="怎么控制来源可信度、减少幻觉",
+                seed_urls=["https://example.com/rag"],
+                strong_llm=llm,
+                fast_llm=llm,
+                fetch_url_fn=fake_fetch,
+                max_hops=0,
+                max_sources=1,
+            )
         self.assertFalse(out["degraded"])
         self.assertIn("安全过滤提示", out["report_markdown"])
         self.assertIn("核心结论", out["report_markdown"])
@@ -434,16 +435,17 @@ class ResilienceAndTruncationTests(unittest.TestCase):
                 "links": [],
             }
 
-        out = run_deep_research_graph(
-            research_goal="网页爬虫 + LLM 摘要做深度研究，怎么控制来源可信度、减少幻觉，引用溯源怎么做？",
-            seed_urls=[],
-            strong_llm=_SimpleLLM(),
-            fast_llm=_SimpleLLM(),
-            fetch_url_fn=_fake_fetch,
-            search_provider=_NoisySearch(),
-            max_hops=1,
-            max_sources=4,
-        )
+        with patch("backend.agent.graphs.deep_research_graph.validate_public_url", side_effect=lambda u: u):
+            out = run_deep_research_graph(
+                research_goal="网页爬虫 + LLM 摘要做深度研究，怎么控制来源可信度、减少幻觉，引用溯源怎么做？",
+                seed_urls=[],
+                strong_llm=_SimpleLLM(),
+                fast_llm=_SimpleLLM(),
+                fetch_url_fn=_fake_fetch,
+                search_provider=_NoisySearch(),
+                max_hops=1,
+                max_sources=4,
+            )
         urls = [s["url"] for s in out["sources"]]
         self.assertEqual(urls, ["https://example.com/llm-citation-guide"])
         # 跑题页应被标记为 OFF_TOPIC 过滤掉，不进入有效来源

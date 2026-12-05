@@ -137,6 +137,18 @@ export const workspaceApi = {
   getRunCheckpoint: (workspaceId: string, runId: string) =>
     apiRequest<WorkspaceRunCheckpointRecord>(`/workspaces/${workspaceId}/runs/${runId}/checkpoint`),
 
+  resumeRun: (
+    workspaceId: string,
+    runId: string,
+    modelTier = 'auto',
+    signal?: AbortSignal,
+  ) =>
+    apiRequest<AgentRunRecord>(`/workspaces/${workspaceId}/runs/${runId}/resume`, {
+      method: 'POST',
+      query: { model_tier: modelTier },
+      signal,
+    }),
+
   listSkills: (workspaceId: string) =>
     apiRequest<SkillMetaRecord[]>(`/workspaces/${workspaceId}/skills`),
 

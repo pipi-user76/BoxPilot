@@ -748,6 +748,8 @@ class ToolGateway:
         return {"written": safe_name, "bytes": target.stat().st_size}
 
     def _publish_artifact(self, args: dict[str, Any], ctx: ToolRunContext) -> dict[str, Any]:
+        if self.workspace.store.is_cancel_requested(ctx.run_id):
+            raise WorkspaceError("RUN_CANCELLED", "当前运行已停止，已取消产物发布", 409)
         work_filename = str(args.get("work_filename") or "").strip()
         display_name = str(args.get("display_name") or "").strip() or None
         if not work_filename:
@@ -1040,6 +1042,17 @@ class ToolGateway:
             watcher.join(timeout=1)
         report_steps()
         task = runner.store.get_task(task.id)
+        if self.workspace.store.is_cancel_requested(ctx.run_id) or (
+            task is not None and task.status.value == 'CANCELLED'
+        ):
+            return {
+                'task_id': task.id if task is not None else '',
+                'execution_status': 'CANCELLED',
+                'summary': task.result if task is not None else {},
+                'published_artifacts': [],
+                'published_filenames': [],
+                'cancelled': True,
+            }
         resource = self.workspace.import_from_task(ctx.workspace_id, ctx.owner_id, task.id, include_chat=False)
         if ctx.allowed_resource_ids is not None:
             ctx.allowed_resource_ids.add(resource.id)

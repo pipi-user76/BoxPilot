@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest.mock import patch
 
 from backend.agent.graphs.deep_research_graph import _score_relevance, run_deep_research_graph
 from backend.llm import ChatResult
@@ -122,16 +123,17 @@ class DeepResearchQualityTests(unittest.TestCase):
                 "links": [],
             }
 
-        res = run_deep_research_graph(
-            research_goal=goal,
-            seed_urls=[],
-            fetch_url_fn=fake_fetch,
-            strong_llm=llm,
-            fast_llm=llm,
-            search_provider=search_cli,
-            max_hops=1,
-            max_sources=4,
-        )
+        with patch("backend.agent.graphs.deep_research_graph.validate_public_url", side_effect=lambda u: u):
+            res = run_deep_research_graph(
+                research_goal=goal,
+                seed_urls=[],
+                fetch_url_fn=fake_fetch,
+                strong_llm=llm,
+                fast_llm=llm,
+                search_provider=search_cli,
+                max_hops=1,
+                max_sources=4,
+            )
         # 应使用规划出的中英文双语精准检索词
         self.assertTrue(any("citation" in q.lower() for q in search_cli.queries))
         self.assertTrue(any("引用溯源" in q for q in search_cli.queries))

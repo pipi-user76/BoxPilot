@@ -162,6 +162,44 @@ class CooperativeCancelTests(unittest.TestCase):
             self.assertEqual(store.get_task(t3.id).status, TaskStatus.SUCCESS)
             unblock.set()
 
+    def test_cancelled_run_blocks_artifact_publish_and_replace_clears_cancel_event(self) -> None:
+        from backend.agent.service import AgentService
+        from backend.agent.tools import ToolGateway, ToolRunContext
+        from backend.skills.registry import SkillRegistry
+        from backend.sqlite_store import SQLiteTaskStore
+        from backend.workspace.store import SQLiteWorkspaceStore, WorkspaceError, WorkspaceService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "boxpilot.db"
+            ws_store = SQLiteWorkspaceStore(db_path)
+            ws_store.init_db()
+            ws_service = WorkspaceService(ws_store, root / "workspaces")
+            ws = ws_service.create_workspace("u1", "取消与恢复测试")
+            run = ws_store.create_run(ws.id, "u1", "测试问题")
+
+            # 1) 取消后，ToolGateway._publish_artifact 必须拒绝发布产物，防止残留产物泄漏
+            ws_store.request_cancel(ws.id, run.id)
+            work_file = ws_service.workspace_dir(ws.id) / "work" / "draft.md"
+            work_file.parent.mkdir(parents=True, exist_ok=True)
+            work_file.write_text("# 草稿", encoding="utf-8")
+
+            registry = SkillRegistry(root / "skills")
+            gateway = ToolGateway(ws_service, registry)
+            ctx = ToolRunContext(workspace_id=ws.id, run_id=run.id, owner_id="u1")
+            with self.assertRaises(WorkspaceError) as err_ctx:
+                gateway._publish_artifact({"path": "work/draft.md", "title": "草稿"}, ctx)
+            self.assertEqual(err_ctx.exception.code, "RUN_CANCELLED")
+            self.assertEqual(ws_store.list_artifacts(ws.id, run_id=run.id), [])
+
+            # 2) 原地重生成时，signal_cancel 遗留的内存 cancel event 必须被清理
+            agent = AgentService(ws_service, registry, gateway)
+            agent.signal_cancel(run.id)
+            self.assertTrue(agent._is_run_cancelled(run.id))
+            ws_service.reset_run_for_regeneration(ws.id, "u1", run.id, "测试问题")
+            agent._clear_cancel_event(run.id)
+            self.assertFalse(agent._is_run_cancelled(run.id))
+
 
 if __name__ == "__main__":
     unittest.main()

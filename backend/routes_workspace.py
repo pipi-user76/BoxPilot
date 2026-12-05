@@ -670,6 +670,8 @@ def get_run_checkpoint(workspace_id: str, run_id: str, request: Request):
         if state is None:
             return {"available": False, "run_id": run_id}
         cv = state.get("channel_values") or {}
+        if not list(cv.get("messages") or []):
+            return {"available": False, "run_id": run_id}
         return {
             "available": True,
             "run_id": run_id,

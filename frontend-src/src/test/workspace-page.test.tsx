@@ -26,6 +26,8 @@ vi.mock('../api', async () => {
       setArtifactPinned: vi.fn(),
       streamRun: vi.fn(),
       cancelRun: vi.fn(),
+      getRunCheckpoint: vi.fn(),
+      resumeRun: vi.fn(),
     },
   };
 });
@@ -39,6 +41,7 @@ describe('conversation workspace', () => {
     vi.mocked(workspaceApi.listResources).mockResolvedValue([]);
     vi.mocked(workspaceApi.listArtifacts).mockResolvedValue([]);
     vi.mocked(workspaceApi.listRuns).mockImplementation(async id => [run('r_' + id, id === 'ws_a' ? '分析甲文件' : '研究乙主题')] as never);
+    vi.mocked(workspaceApi.getRunCheckpoint).mockResolvedValue({ available: false, run_id: '' } as never);
   });
   it('switches independent sessions without mixing their messages', async () => {
     render(<MemoryRouter initialEntries={['/agent?workspace=ws_a']}><ConversationHistory /><WorkspacePage /></MemoryRouter>);
@@ -214,5 +217,49 @@ describe('conversation workspace', () => {
     // 流式执行期间原地替换已停止轮次，不能再生成第二条重复的用户提问气泡
     expect(screen.getAllByText('深度分析仓库')).toHaveLength(1);
     resolveStream();
+  });
+
+  it('resumes from LangGraph checkpoint when available instead of restarting from scratch', async () => {
+    vi.mocked(workspaceApi.listRuns).mockResolvedValue([
+      {
+        id: 'run_cp',
+        question: '整理深度研究报告',
+        created_at: '2026-12-05',
+        status: 'failed',
+        error_code: 'SERVICE_RESTARTED_RESUMABLE',
+        answer: '',
+        error_message: '服务重启中断，可点击继续执行从断点恢复',
+        artifacts: [],
+        evidences: [],
+        steps_used: 3,
+      },
+    ] as never);
+    vi.mocked(workspaceApi.getRunCheckpoint).mockResolvedValue({
+      available: true,
+      run_id: 'run_cp',
+      steps_used: 3,
+    } as never);
+    vi.mocked(workspaceApi.resumeRun).mockResolvedValue({
+      id: 'run_cp',
+      status: 'succeeded',
+      answer: '已从断点恢复并完成整理',
+    } as never);
+
+    render(<MemoryRouter initialEntries={['/agent?workspace=ws_a']}><WorkspacePage /></MemoryRouter>);
+    const continueBtn = await screen.findByRole('button', { name: /继续执行/ });
+    fireEvent.click(continueBtn);
+
+    await waitFor(() =>
+      expect(workspaceApi.getRunCheckpoint).toHaveBeenCalledWith('ws_a', 'run_cp'),
+    );
+    await waitFor(() =>
+      expect(workspaceApi.resumeRun).toHaveBeenCalledWith(
+        'ws_a',
+        'run_cp',
+        'auto',
+        expect.any(AbortSignal),
+      ),
+    );
+    expect(workspaceApi.streamRun).not.toHaveBeenCalled();
   });
 });

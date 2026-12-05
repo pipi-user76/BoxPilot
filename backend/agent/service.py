@@ -279,6 +279,8 @@ class AgentService:
             yield {'event': 'run_started', 'data': {'run_id': run.id, 'deduplicated': True}}
             yield {'event': 'done', 'data': {'run_id': run.id, 'status': run.status}}
             return
+        # 每次新建或原地重跑该 run.id 时必须清除旧的内存取消事件，防止重跑立即自取消
+        self._clear_cancel_event(run.id)
         seq = 0
 
         def emit(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -421,8 +423,7 @@ class AgentService:
             card_results.append(outcome)
             yield emit('tool_result', {'step': index, 'name': 'execute_workflow', 'ok': outcome.get('ok'), 'duration_ms': outcome.get('duration_ms'), 'source': planned.source, 'error': outcome.get('error')})
 
-        if self.workspace.store.is_cancel_requested(run.id):
-            self._auto_publish_work_files(ctx)
+        if self._is_run_cancelled(run.id):
             cancel_answer = '已按用户请求停止，可点击「继续执行」恢复任务。'
             self.workspace.store.finish_run(
                 run.id,
@@ -883,7 +884,8 @@ class AgentService:
                 error_message = f"执行异常：{type(exc).__name__}: {str(exc)[:300]}"
                 yield emit("error", {"code": error_code, "message": error_message, "run_id": run.id})
 
-        self._auto_publish_work_files(ctx)
+        if status != "cancelled" and not self._is_run_cancelled(run.id):
+            self._auto_publish_work_files(ctx)
         card_failed = any(not result.get('ok') or result.get('data', {}).get('execution_status') in {'FAILED', 'CANCELLED', 'failed', 'cancelled'} for result in card_results)
         if status == "succeeded" and not card_failed:
             condensed = self._auto_publish_report_answer(
@@ -1619,13 +1621,20 @@ class AgentService:
             run_id=run_id,
             owner_id=owner_id,
             allowed_kb_ids=self._bound_knowledge(workspace_id, owner_id),
+            activated_skills=list(run.activated_skills),
         )
         soft_steps = max(2, int(getattr(settings, "AGENT_SOFT_STEPS", 8)))
         hard_steps = max(soft_steps + 1, int(getattr(settings, "AGENT_HARD_STEPS", 10)))
         token_budget = max(10_000, int(getattr(settings, "AGENT_MAX_TOKEN_BUDGET", 80_000)))
         started_at = time.monotonic()
 
-        seq_box = [0]
+        with self.workspace.store._connection() as db:
+            row = db.execute(
+                "SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM agent_events WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            base_seq = int(row["max_seq"]) if row is not None else 0
+        seq_box = [base_seq]
 
         def _noop_emit(event: str, data: dict[str, Any]) -> None:
             seq_box[0] += 1
@@ -1665,8 +1674,9 @@ class AgentService:
                 resume_state,
                 config={"configurable": {"thread_id": run_id}, "recursion_limit": hard_steps * 4 + 10},
             )
-            self._auto_publish_work_files(ctx)
             final_status = str(final_state.get("status") or "succeeded")
+            if final_status != "cancelled" and not self._is_run_cancelled(run_id):
+                self._auto_publish_work_files(ctx)
             final_answer = str(final_state.get("final_answer") or "").strip() or self._fallback_summary(ctx)
             self.workspace.store.finish_run(
                 run_id,
@@ -1681,6 +1691,23 @@ class AgentService:
                 error_code=final_state.get("error_code"),
                 error_message=final_state.get("error_message"),
             )
+        except Exception as exc:
+            cancelled = self._is_run_cancelled(run_id)
+            self.workspace.store.finish_run(
+                run_id,
+                status="cancelled" if cancelled else "failed",
+                answer="已按用户请求停止，可点击「继续执行」恢复任务。" if cancelled else "",
+                activated_skills=list(ctx.activated_skills),
+                steps_used=int(resume_state.get("steps_used") or 0),
+                soft_budget_triggered=bool(resume_state.get("soft_budget_triggered") or False),
+                model_used=str(resume_state.get("model_used") or getattr(llm, "model", "")),
+                token_usage=dict(resume_state.get("usage_total") or {}),
+                evidences=ctx.evidences,
+                error_code="USER_CANCELLED" if cancelled else "RESUME_FAILED",
+                error_message=None if cancelled else f"断点恢复执行失败：{exc}",
+            )
+            if not cancelled:
+                raise WorkspaceError("RESUME_FAILED", f"断点恢复执行失败：{exc}", 500) from exc
         finally:
             self._clear_cancel_event(run_id)
         resumed = self.workspace.store.get_run(workspace_id, run_id, include_events=True)
