@@ -1447,7 +1447,16 @@ class AgentService:
                 return None
             if len(text) < 260 or ("#" not in text and "\n-" not in text and "\n1." not in text):
                 return None
-            fname = "research-report.md" if ("web-deep-research" in ctx.activated_skills or matched_name == "web-deep-research") else "report.md"
+            # 若工作空间已存在原版 research-report.md，或 ReAct 回复只是对已有产物的聊天答复/成果指引，
+            # 绝不把聊天回复冒充保存为同名 research-report.md 覆盖正式研究报告。
+            is_deep_research_ctx = "web-deep-research" in ctx.activated_skills or matched_name == "web-deep-research"
+            if is_deep_research_ctx:
+                if "基础原版报告已保留" in text or "本轮为基于上述完整原始资料的综合答复" in text:
+                    return None
+                ws_artifacts = self.workspace.store.list_artifacts(ctx.workspace_id)
+                if any(a.filename == "research-report.md" for a in ws_artifacts):
+                    return None
+            fname = "research-report.md" if is_deep_research_ctx else "report.md"
 
         work_dir = self.workspace.run_work_dir(ctx.workspace_id, ctx.run_id)
         work_dir.mkdir(parents=True, exist_ok=True)

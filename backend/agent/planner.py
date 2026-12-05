@@ -351,16 +351,9 @@ def _detect_clause_workflows(
                 # 明确把 GitHub 页面当作网页对比/验收对象
                 web_urls = urls
 
-        # 1b) 非仓库网页 URL：对比 / 深度研究 / 验收 / 单页整理
+        # 1b) 非仓库网页 URL：深度研究优先（避免带“对比”+多链接的深研被误劫持为普通对比）-> 对比 -> 验收 -> 单页整理
         if web_urls:
-            if len(web_urls) >= 2 and "WEB_COMPARE" in supported_types and COMPARE_RE.search(clause):
-                _add(
-                    PlannedWorkflow(
-                        task_type="WEB_COMPARE",
-                        params={"urls": web_urls[:5]},
-                    )
-                )
-            elif "WEB_DIGEST" in supported_types and DEEP_RESEARCH_RE.search(clause):
+            if "WEB_DIGEST" in supported_types and DEEP_RESEARCH_RE.search(clause):
                 _add(
                     PlannedWorkflow(
                         task_type="WEB_DIGEST",
@@ -370,6 +363,13 @@ def _detect_clause_workflows(
                             "research_goal": clause[:240],
                             "urls": web_urls[:5],
                         },
+                    )
+                )
+            elif len(web_urls) >= 2 and "WEB_COMPARE" in supported_types and COMPARE_RE.search(clause):
+                _add(
+                    PlannedWorkflow(
+                        task_type="WEB_COMPARE",
+                        params={"urls": web_urls[:5]},
                     )
                 )
             elif "WEB_ACCEPTANCE" in supported_types and ACCEPT_INTENT_RE.search(clause):

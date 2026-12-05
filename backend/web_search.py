@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import gzip
 import html
 import json
 import re
@@ -200,7 +201,10 @@ class PluggableSearchProvider:
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=timeout or self.timeout_s) as resp:
-            return resp.read().decode("utf-8", errors="replace")
+            raw = resp.read()
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            return raw.decode("utf-8", errors="replace")
 
     def _post_json(self, url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
         req = urllib.request.Request(
@@ -221,8 +225,13 @@ class PluggableSearchProvider:
             self._search_wikipedia,
         ]
         if has_ascii_words:
-            engines.insert(0, self._search_hackernews)
-            engines.insert(1, self._search_arxiv)
+            engines = [
+                self._search_hackernews,
+                self._search_stackoverflow,
+                self._search_github_repos,
+                self._search_arxiv,
+                *engines,
+            ]
 
         per_engine = max(3, min(6, limit))
 
@@ -255,6 +264,64 @@ class PluggableSearchProvider:
             comments = hit.get("num_comments") or 0
             snippet = f"Hacker News 讨论（{points} 赞 / {comments} 评论）：{title}"
             results.append(SearchResultItem(title=title, url=url, snippet=snippet, source="hackernews"))
+            if len(results) >= limit:
+                break
+        return results
+
+    def _search_stackoverflow(self, query: str, limit: int) -> list[SearchResultItem]:
+        """StackExchange 官方免密钥检索 API：精准召回工程实现、排障与框架机制对比问答。"""
+        ascii_q = " ".join(re.findall(r"[A-Za-z][A-Za-z0-9_+.\-]{1,24}", query)[:6])
+        if not ascii_q:
+            return []
+        qs = urllib.parse.urlencode({
+            "order": "desc",
+            "sort": "relevance",
+            "q": ascii_q,
+            "site": "stackoverflow",
+            "pagesize": str(max(3, limit)),
+        })
+        raw = self._get_text(
+            f"https://api.stackexchange.com/2.3/search/advanced?{qs}",
+            headers={"User-Agent": "BoxPilotResearch/3.4", "Accept": "application/json"},
+            timeout=min(self.timeout_s, 6),
+        )
+        data = json.loads(raw)
+        results: list[SearchResultItem] = []
+        for item in data.get("items") or []:
+            url = str(item.get("link") or "").strip()
+            title = html.unescape(str(item.get("title") or "").strip())[:160]
+            if not url.startswith(("http://", "https://")) or not title:
+                continue
+            tags = ", ".join(str(t) for t in (item.get("tags") or [])[:5])
+            snippet = f"StackOverflow 技术问答（score={item.get('score', 0)}, tags={tags}）：{title}"
+            results.append(SearchResultItem(title=title, url=url, snippet=snippet, source="stackoverflow"))
+            if len(results) >= limit:
+                break
+        return results
+
+    def _search_github_repos(self, query: str, limit: int) -> list[SearchResultItem]:
+        """GitHub Search 官方免密钥 API：精准召回开源框架、文档与工程参考实现。"""
+        ascii_q = " ".join(re.findall(r"[A-Za-z][A-Za-z0-9_+.\-]{1,24}", query)[:5])
+        if not ascii_q:
+            return []
+        qs = urllib.parse.urlencode({"q": ascii_q, "sort": "stars", "per_page": str(max(3, limit))})
+        raw = self._get_text(
+            f"https://api.github.com/search/repositories?{qs}",
+            headers={"User-Agent": "BoxPilotResearch/3.4", "Accept": "application/vnd.github+json"},
+            timeout=min(self.timeout_s, 6),
+        )
+        data = json.loads(raw)
+        results: list[SearchResultItem] = []
+        for item in data.get("items") or []:
+            url = str(item.get("html_url") or "").strip()
+            full_name = str(item.get("full_name") or "").strip()
+            desc = str(item.get("description") or "").strip()[:260]
+            if not url.startswith("https://") or not full_name:
+                continue
+            stars = item.get("stargazers_count") or 0
+            title = f"{full_name}: {desc[:90]}" if desc else full_name
+            snippet = f"GitHub 开源项目（{stars} stars）：{desc}"
+            results.append(SearchResultItem(title=title[:160], url=url, snippet=snippet[:320], source="github"))
             if len(results) >= limit:
                 break
         return results
