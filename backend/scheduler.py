@@ -30,6 +30,7 @@ from backend.templates.base import (
     StepDefinition,
     StepExecutionError,
     StepOutcome,
+    TaskCancelledError,
     TaskContext,
     TaskTemplate,
 )
@@ -62,9 +63,10 @@ class TaskRunner:
         self.templates: dict[TaskType, TaskTemplate] = {}
         # 演示环境共享一个浏览器实例，串行执行可避免页面导航互相覆盖。
         self._execution_lock = threading.Lock()
-        # 取消请求只对正在运行的任务生效，在步骤边界检查，避免中断正在写的产物。
+        # 取消请求通过 Event 实时广播到运行中的步骤检查点，同时在步骤边界兜底。
         self._state_lock = threading.Lock()
         self._cancel_requested: set[str] = set()
+        self._cancel_events: dict[str, threading.Event] = {}
         # 记录当前因等待共享沙箱锁而排队的任务数，供多会话前端展示排队提示。
         self._waiting_count: int = 0
         # 失败后待自动重试的任务，等当前执行释放全局锁再逐个跑。
@@ -108,14 +110,16 @@ class TaskRunner:
         *,
         on_queue_wait=None,
         on_queue_acquired=None,
+        on_step_progress=None,
     ) -> None:
         """按任务需求执行：需独占沙箱浏览器的任务串行排队，可直连抓取的深研/对比释放锁支持多会话并发。"""
         if not self._needs_global_sandbox_lock(task_id):
             try:
-                self._run_locked(task_id, sandbox_lock=self._execution_lock)
+                self._run_locked(task_id, sandbox_lock=self._execution_lock, on_step_progress=on_step_progress)
             finally:
                 with self._state_lock:
                     self._cancel_requested.discard(task_id)
+                    self._cancel_events.pop(task_id, None)
                 self._notify(task_id)
                 self._fire_finished_hook(task_id)
         else:
@@ -138,12 +142,13 @@ class TaskRunner:
                     except Exception:
                         pass
             try:
-                self._run_locked(task_id)
+                self._run_locked(task_id, on_step_progress=on_step_progress)
             finally:
                 try:
                     # 无论成功、失败还是取消，都不能让取消标记泄漏到下一次执行。
                     with self._state_lock:
                         self._cancel_requested.discard(task_id)
+                        self._cancel_events.pop(task_id, None)
                     self._notify(task_id)
                     self._fire_finished_hook(task_id)
                 finally:
@@ -157,6 +162,7 @@ class TaskRunner:
                 finally:
                     with self._state_lock:
                         self._cancel_requested.discard(next_id)
+                        self._cancel_events.pop(next_id, None)
                     self._notify(next_id)
                     self._fire_finished_hook(next_id)
 
@@ -230,6 +236,8 @@ class TaskRunner:
 
         with self._state_lock:
             self._cancel_requested.add(task_id)
+            ev = self._cancel_events.setdefault(task_id, threading.Event())
+            ev.set()
         self.log.info(
             "task_cancel_requested",
             extra={"task_id": task_id, "task_type": task.task_type.value, "status": task.status.value},
@@ -277,7 +285,13 @@ class TaskRunner:
         source = self.artifact_store.resolve(source_task_id, "input.csv")
         self.artifact_store.write_bytes(target_task_id, "input.csv", source.read_bytes(), "text/csv")
 
-    def _run_locked(self, task_id: str, *, sandbox_lock: threading.Lock | None = None) -> None:
+    def _run_locked(
+        self,
+        task_id: str,
+        *,
+        sandbox_lock: threading.Lock | None = None,
+        on_step_progress=None,
+    ) -> None:
         # 只执行 PENDING 任务，防止同一任务被重复调度。
         task = self.store.get_task(task_id)
         if task is None or task.status != TaskStatus.PENDING:
@@ -318,13 +332,28 @@ class TaskRunner:
                 "step_count": len(template.steps),
             },
         )
-        # Context 只暴露任务参数和产物目录，模板不能直接修改任务状态。
-        context = TaskContext(task_id=task_id, params=task.params, artifact_store=self.artifact_store)
+        # Context 只暴露任务参数、产物目录与协作式取消事件，模板不能直接修改任务状态。
+        cancel_event = self._get_cancel_event(task_id)
+        context = TaskContext(
+            task_id=task_id,
+            params=task.params,
+            artifact_store=self.artifact_store,
+            cancel_event=cancel_event,
+        )
         if sandbox_lock is not None:
             context.state["_sandbox_lock"] = sandbox_lock
         completed_steps: list[str] = []
+        step_timings: list[dict] = []
         task_result: dict = {}
+        task_started = time.perf_counter()
         task_deadline = time.monotonic() + max(1, settings.TASK_TIMEOUT_SECONDS)
+
+        def _emit_step(payload: dict) -> None:
+            if on_step_progress is not None:
+                try:
+                    on_step_progress(payload)
+                except Exception:
+                    pass
         try:
             for index, definition in enumerate(template.steps, start=1):
                 # 只在线性步骤之间响应取消，已写入的产物保持可下载、可审查。
@@ -351,6 +380,12 @@ class TaskRunner:
 
                 step = self.store.add_step(task_id, index, definition.name)
                 started = time.perf_counter()
+                _emit_step({
+                    "phase": "step_started",
+                    "step": definition.name,
+                    "step_index": index,
+                    "step_count": len(template.steps),
+                })
                 self.log.info(
                     "step_started",
                     extra={"task_id": task_id, "step": definition.name, "step_index": index},
@@ -399,7 +434,21 @@ class TaskRunner:
                             )
                         )
                     self.store.finish_step(step.id, StepStatus.SUCCESS, outcome.output[:4000], None, None)
+                    step_ms = int((time.perf_counter() - started) * 1000)
                     completed_steps.append(definition.name)
+                    step_timings.append({
+                        "step": definition.name,
+                        "step_index": index,
+                        "status": "success",
+                        "duration_ms": step_ms,
+                    })
+                    _emit_step({
+                        "phase": "step_succeeded",
+                        "step": definition.name,
+                        "step_index": index,
+                        "step_count": len(template.steps),
+                        "duration_ms": step_ms,
+                    })
                     if outcome.result:
                         task_result.update(outcome.result)
                     self.log.info(
@@ -408,7 +457,7 @@ class TaskRunner:
                             "task_id": task_id,
                             "step": definition.name,
                             "step_index": index,
-                            "duration_ms": int((time.perf_counter() - started) * 1000),
+                            "duration_ms": step_ms,
                         },
                     )
                 except StepExecutionError as exc:
@@ -470,6 +519,7 @@ class TaskRunner:
             )
             return
 
+        total_ms = int((time.perf_counter() - task_started) * 1000)
         self.store.finish_task(
             task_id,
             TaskStatus.SUCCESS,
@@ -477,6 +527,7 @@ class TaskRunner:
                 "message": "任务执行完成",
                 "task_type": task.task_type.value,
                 "completed_steps": completed_steps,
+                "timings": {"total_ms": total_ms, "steps": step_timings},
                 "delivery": delivery_manifest(self.store.get_task(task_id)),
                 "summary": task_result,
             },
@@ -490,6 +541,7 @@ class TaskRunner:
                 "task_id": task_id,
                 "task_type": task.task_type.value,
                 "step_count": len(completed_steps),
+                "total_ms": total_ms,
             },
         )
 
@@ -526,22 +578,36 @@ class TaskRunner:
         """
         outcome_holder: list[StepOutcome] = []
         error_holder: list[BaseException] = []
+        cancelled_flag = threading.Event()
+        done_event = threading.Event()
 
         def invoke() -> None:
             try:
+                context.check_cancelled()
                 outcome_holder.append(action(context))
+            except TaskCancelledError:
+                cancelled_flag.set()
             except BaseException as exc:  # noqa: BLE001 - 原样转交给调用方处理
                 error_holder.append(exc)
+            finally:
+                done_event.set()
 
         worker = threading.Thread(target=invoke, name=f"step-{task_id}", daemon=True)
         worker.start()
         deadline = time.monotonic() + timeout_s
-        while worker.is_alive():
-            if self._is_cancel_requested(task_id):
-                return "cancelled", None
-            if time.monotonic() >= deadline:
+        cancel_event = context.cancel_event
+        while not done_event.is_set():
+            if self._is_cancel_requested(task_id) and not cancel_event.is_set():
+                cancel_event.set()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                cancel_event.set()
                 return "timeout", None
-            worker.join(0.25)
+            # 等待结束事件或短周期检查：协作式步骤命中 check_cancelled 会立即结束并触发 done_event；
+            # 非协作旧步骤则安全写完当前产物后在步骤边界停止。
+            done_event.wait(min(0.05, remaining))
+        if cancelled_flag.is_set():
+            return "cancelled", None
         if error_holder:
             raise error_holder[0]
         return "ok", outcome_holder[0] if outcome_holder else None
@@ -578,9 +644,21 @@ class TaskRunner:
         )
         return cancelled
 
+    def _get_cancel_event(self, task_id: str) -> threading.Event:
+        with self._state_lock:
+            ev = self._cancel_events.setdefault(task_id, threading.Event())
+            if task_id in self._cancel_requested:
+                ev.set()
+            return ev
+
     def _is_cancel_requested(self, task_id: str) -> bool:
         with self._state_lock:
-            return task_id in self._cancel_requested
+            if task_id in self._cancel_requested:
+                return True
+            ev = self._cancel_events.get(task_id)
+            if ev is not None and ev.is_set():
+                return True
+        return False
 
 
 def build_runner(

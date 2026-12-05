@@ -87,6 +87,11 @@ class Settings(BaseSettings):
     # 定时任务：后台线程按固定间隔扫描到期记录，不依赖外部 cron 服务。
     SCHEDULE_POLL_SECONDS: int = 20
     SCHEDULE_MAX_PER_TICK: int = 5
+    # 执行架构模式：inline（单进程内联，默认兼容开发与单测）| queue（API 写 SQLite WAL 队列，独立 Worker 消费并支持断点恢复）
+    EXECUTION_MODE: str = "inline"
+    WORKER_POLL_SECONDS: float = 0.5
+    WORKER_HEARTBEAT_SECONDS: float = 5.0
+    WORKER_STALE_SECONDS: int = 90
     # 云端 Agent 工作空间与 Skill 执行配置（V2.1）
     WORKSPACE_ROOT: Path = Path("data/workspaces")
     SKILL_ROOT: Path = Path("skills/platform")

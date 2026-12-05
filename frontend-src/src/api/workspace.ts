@@ -2,6 +2,7 @@ import type {
   AgentArtifactRecord,
   AgentRunCreatePayload,
   AgentRunRecord,
+  ArchiveProposalRecord,
   SkillMetaRecord,
   WorkspaceFolderRecord,
   WorkspaceKnowledgeSettings,
@@ -161,6 +162,9 @@ export const workspaceApi = {
 
   getKnowledgeBindings: (workspaceId: string) =>
     apiRequest<WorkspaceKnowledgeSettings>(`/workspaces/${workspaceId}/knowledge-bindings`),
+
+  listArchiveProposals: (workspaceId: string) =>
+    apiRequest<ArchiveProposalRecord[]>(`/workspaces/${workspaceId}/archive-proposals`),
 
   updateKnowledgeBindings: (
     workspaceId: string,

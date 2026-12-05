@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from backend.workspace.store import WorkspaceError
 
+from backend.async_offload import run_cpu_bound
 from backend.config import settings
 from backend.kb import KnowledgeBaseError, KnowledgeBaseService
 from backend.models import (
@@ -98,6 +99,22 @@ def apply_wiki(proposal_id: str, payload: WikiProposalApply, request: Request):
 def wiki_revisions(kb_id: str, slug: str, request: Request):
     try:
         return request.app.state.knowledge_bridge.topic_history(kb_id, _user_id(request), slug)
+    except (KnowledgeBaseError, WorkspaceError) as exc:
+        return _error(exc)
+
+
+@router.get('/kb/{kb_id}/linked-workspaces')
+def kb_linked_workspaces(kb_id: str, request: Request):
+    try:
+        return request.app.state.knowledge_bridge.linked_workspaces(kb_id, _user_id(request))
+    except (KnowledgeBaseError, WorkspaceError) as exc:
+        return _error(exc)
+
+
+@router.post('/kb/{kb_id}/open-workspace', status_code=201)
+def open_workspace_from_kb(kb_id: str, request: Request):
+    try:
+        return request.app.state.knowledge_bridge.open_workspace_for_kb(kb_id, _user_id(request))
     except (KnowledgeBaseError, WorkspaceError) as exc:
         return _error(exc)
 
@@ -270,8 +287,9 @@ async def upload_document(kb_id: str, request: Request, file: UploadFile = File(
     if len(data) > settings.KB_UPLOAD_MAX_BYTES:
         return _error(KnowledgeBaseError("FILE_TOO_LARGE", "文件超过 10 MB", 413))
     try:
-        text = _extract_upload(filename, data)
-        return _service(request).add_text(
+        text = await run_cpu_bound(_extract_upload, filename, data)
+        return await run_cpu_bound(
+            _service(request).add_text,
             kb_id,
             _user_id(request),
             title=filename,

@@ -1,0 +1,158 @@
+{
+  "version": "1.0",
+  "description": "BoxPilot 知识库三路检索评测集（15 篇核心领域文档，60 条问题-必命中文档样本）",
+  "documents": [
+    {
+      "key": "doc_sandbox_deploy",
+      "title": "AIO Sandbox 容器部署与资源限额",
+      "url": "docs/deployment.md#sandbox",
+      "content": "## 沙箱容器运行规范\nBoxPilot 使用 ghcr.io/agent-infra/sandbox:1.11.0 容器提供浏览器与终端执行环境。容器必须仅绑定本机回环地址 127.0.0.1:8080:8080，严禁将 8080 端口暴露到公网。\n\n## 2C4G60G 内存与 Swap 限额\n在 2C4G 云服务器上部署时，deploy/bootstrap.sh 会自动创建 2G Swap（/swapfile），并对沙箱施加 --memory=2g --memory-swap=3584m --cpus=1.5 --shm-size=512m 限额，防止 Chromium 渲染大页面触发宿主机 OOM。"
+    },
+    {
+      "key": "doc_web_acceptance",
+      "title": "网页检查与验收（WEB_ACCEPTANCE）设计红线",
+      "url": "docs/web_inspection.md",
+      "content": "## 状态分离与五级结论\nWEB_ACCEPTANCE 严格分离任务执行状态与验收检查结论：任务运行完成不等于验收通过。检查结论分为五级：PASS（通过）、FAIL（失败）、WARN（告警）、ERROR（采集异常）、NA（不适用）。\n\n## 独立 Playwright 环境\n新版网页检查器运行在容器内独立虚拟环境 /home/gem/boxpilot-inspection-venv（Playwright 1.56.0），通过 scripts/setup_inspection_sandbox.sh 安装。瞬时导航异常自动重试 1 次，且 AI 问答严禁篡改确定性检查结论或重新访问外部网页。"
+    },
+    {
+      "key": "doc_url_guard",
+      "title": "SSRF 防护与 URL 安全校验（url_guard）",
+      "url": "docs/security.md#url-guard",
+      "content": "## 外网地址校验规则\n所有外部网页抓取与检查请求必须经过 backend/templates/url_guard.py 校验。仅允许 http 与 https 协议，自动拦截 file://、gopher:// 等危险协议。\n\n## 内网与保留网段阻断\n系统解析目标域名对应的 IP 地址，拒绝访问 127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、169.254.169.254 云厂商元数据地址及 IPv6 链路本地地址，防止 SSRF 与内网探测。"
+    },
+    {
+      "key": "doc_sqlite_wal",
+      "title": "SQLite WAL 持久化与在线备份规范",
+      "url": "docs/sqlite_integration.md",
+      "content": "## WAL 模式与单库复用\nBoxPilot 使用 SQLite WAL（Write-Ahead Logging）模式存储任务记录、定时计划、通知、知识库文档、工作空间及 LangGraph SqliteSaver checkpoint，统一复用 boxpilot.db，开启 busy_timeout=5000 缓解并发写入锁竞争。\n\n## 安全在线备份\n严禁在服务运行时直接 cp 复制 .db 文件，否则会遗漏 -wal 与 -shm 中的未合并事务。生产备份必须调用 sqlite3.Connection.backup() 在线备份 API 生成一致性快照。"
+    },
+    {
+      "key": "doc_frontend_release",
+      "title": "前端构建与版本一致性校验机制",
+      "url": "docs/unified_layout.md",
+      "content": "## 前端源码与静态托管\n前端 React 19 + TypeScript 源码位于 frontend-src/，Vite 构建输出至 frontend/dist/，由 FastAPI 在 /ui/ 路径直接托管 SPA，响应头注入 Cache-Control: no-store, must-revalidate 与 X-BoxPilot-UI-Version。\n\n## 哈希清单与发布检查\n每次修改 frontend-src/ 后必须运行 npm run build 并执行 uv run python scripts/version_frontend.py 更新 frontend/dist/version.json；部署后使用 scripts/check_frontend_release.py 校验线上静态资源哈希是否与本地提交一致。"
+    },
+    {
+      "key": "doc_kb_rag",
+      "title": "私有知识库混合检索（Chroma + FTS5 + RRF）",
+      "url": "backend/kb.py",
+      "content": "## 切片与双路索引\n文档入库时按 Markdown 标题分节切片（chunk_sections），同时写入 SQLite kb_chunks_fts 全文索引（FTS5 BM25）和 Chroma 持久化余弦向量库。若嵌入模型暂时不可用，正文仍落盘且词法检索立即可用。\n\n## RRF 融合排序\n检索阶段同时召回向量 Top-N 与 FTS5 Top-N，按 Reciprocal Rank Fusion 公式 1/(60+rank) 融合打分，兼顾语义相似性与精确专有名词、配置键、错误码的召回。"
+    },
+    {
+      "key": "doc_knowledge_bridge",
+      "title": "知识库与云端工作台双向联动机制",
+      "url": "backend/knowledge_bridge.py",
+      "content": "## 常驻默认库与零模型推荐\n用户可通过 /kb/defaults 设置默认常驻知识库，新建工作空间时自动绑定；首页通过 /kb/recommend 提供零模型开销的关键词与专题匹配推荐。\n\n## 置顶定稿沉淀与专题 Wiki 增量更新\n工作空间开启 auto_archive_pinned 后，置顶 Markdown/CSV 成果自动幂等归档至目标知识库，源 URL 记为 boxpilot:archive:{proposal_id}；新增文档后知识库专题自动标记 needs_update，并支持生成差异提案（wiki-proposals）经人工审核后写入新修订版。"
+    },
+    {
+      "key": "doc_agent_harness",
+      "title": "云端 Agent LangGraph 状态图与 V2.1 六项防线",
+      "url": "backend/agent/graphs/workspace_graph.py",
+      "content": "## 六项 Harness 硬防线\nWorkspaceGraphState 实现了工具输出截断、软预算优雅收尾（步数/Token 70%/耗时 75% 触发 wrapup_node）、历史 tool_result 滑动窗口压缩（仅保留最近 2 轮完整观测）、参数签名去重早停、稳定系统前缀缓存（Prefix Cache）以及大小模型分级路由（strong_llm 与 fast_llm）。\n\n## SqliteSaver 断点状态\n状态图每次节点流转均通过 SharedSqliteCheckpointer 持久化到 SQLite checkpoints 表，可通过 /workspaces/{id}/runs/{run_id}/checkpoint 查询执行步数与状态。"
+    },
+    {
+      "key": "doc_csv_analysis",
+      "title": "CSV 数据分析与 ECharts 看板",
+      "url": "backend/templates/csv_analysis.py",
+      "content": "## 编码回退与分隔符归一化\nCSV_ANALYSIS 任务支持一次上传 1 到 5 个 CSV 文件（单文件上限 5 MB，总计 20 MB），自动按 utf-8-sig、gb18030、latin-1 严格回退解码，并归一化逗号、分号与制表符分隔符。\n\n## 图表安全与核心结论\n分析报告将核心结论置顶，输出 summary.json 与交互式 ECharts 看板配置，所有图表 JSON 均经过 backend/chart_safety.py 校验，剔除危险脚本与非法函数表达式。"
+    },
+    {
+      "key": "doc_repo_check",
+      "title": "代码仓库体检与国内镜像加速策略",
+      "url": "backend/templates/repo_check.py",
+      "content": "## 依赖解析与无测试仓库体检\nREPO_CHECK 支持一级子目录探测、tomllib 解析 pyproject.toml 依赖，以及 0.1s 无测试仓库预检（自动切换沙箱静态分析与冒烟体检）。\n\n## 国内镜像与 Tarball 中转\n沙箱内默认注入 UV_INDEX_URL、UV_EXTRA_INDEX_URL、NPM_REGISTRY_URL 国内镜像，设置 UV_HTTP_TIMEOUT=20 并限制并发防 OOM；首轮克隆失败即切宿主机镜像 Tarball 中转，同时保留 2 小时沙箱克隆缓存并熔断重型 AI/GPU 依赖。"
+    },
+    {
+      "key": "doc_web_digest",
+      "title": "网页资料整理与有界深度研究",
+      "url": "backend/templates/web_collect.py",
+      "content": "## 三档抓取模式\nWEB_DIGEST 支持单页导读、结构化字段提取与有界深度研究（deep_research）。内置轻量直连退避重试，遇到 GitHub 仓库时自动走 API/README 换策略兜底。\n\n## 免密钥公网检索与相关性拦截\n有界深度研究内置 DuckDuckGo、Bing 与 Wikipedia 免密钥公网检索，执行检索词提炼与噪声路径过滤，对偏离主题的正文执行 OFF_TOPIC 拦截；若模型触发内容安全 400 或超时，自动降级为合规重合成或结构化摘录。"
+    },
+    {
+      "key": "doc_web_compare",
+      "title": "多网页并发对比与引用核验",
+      "url": "backend/templates/web_compare.py",
+      "content": "## 4 并发抓取与维度补全\nWEB_COMPARE 支持多 URL 4 并发轻量直连抓取（仅在需要浏览器渲染回退时才按需加沙箱锁），自动识别并补全缺失的对比维度，生成结构化 compare.md。\n\n## 引用核验与非流式回退\n对比报告输出前核验每个论据对应的来源页面编号；当 LLM 流式接口发生网络抖动或中断时，自动回退到非流式 chat_complete 并支持截断自愈续写。"
+    },
+    {
+      "key": "doc_schedules_cron",
+      "title": "定时任务调度与会话按轮次叠放",
+      "url": "backend/schedules.py",
+      "content": "## Cron 定时执行与历史会话复用\nBoxPilot 内置 ScheduleRunner 解析标准 5 段 Cron 表达式，支持定时触发网页整理、网页对比、仓库体检与网页验收任务，并自动创建或复用名为「【定时】<任务名>」的工作台历史会话，按执行轮次叠放各次产物。\n\n## 防止重复调度\n在单进程模式下需保持 uvicorn --workers 1，避免多进程各自启动 ScheduleRunner 导致同一计划被重复触发。"
+    },
+    {
+      "key": "doc_artifact_audit",
+      "title": "产物持久化边界与只读审计恢复",
+      "url": "docs/artifact_recovery.md",
+      "content": "## 路径边界与权限隔离\nArtifactStore 对所有产物路径执行 resolve 边界校验，拒绝路径穿越（..），下载接口校验任务归属与登记记录。ARTIFACT_ROOT 在生产环境必须配置为绝对路径（如 /var/lib/boxpilot/artifacts）。\n\n## 审计与原子恢复\nscripts/audit_artifacts.py 以 SQLite 只读模式（?mode=ro）核对数据库记录与磁盘文件大小；加上 --apply --source 参数时通过同目录临时文件、fsync、SHA256 校验与 os.link 原子恢复缺失文件，绝不覆盖已有文件。"
+    },
+    {
+      "key": "doc_auth_proxy",
+      "title": "用户鉴权、速率限制与模型代理配置",
+      "url": "backend/main.py",
+      "content": "## 会话签名与认证开关\n生产环境必须设置 AUTH_REQUIRED=true 与固定的 SESSION_SECRET（否则重启后所有登录态失效）。会话 Cookie 采用 HMAC 签名，登录与任务创建接口均内置滑动 1 分钟速率限制。\n\n## LLM 网关与代理控制\nbackend/llm.py 提供长连接网关与截断续写；若宿主机开启了系统代理导致 TLS 握手异常（UNEXPECTED_EOF_WHILE_READING），可在 .env 设置 LLM_TRUST_ENV_PROXY=false 禁用环境变量代理。"
+    }
+  ],
+  "queries": [
+    {"id": "q01", "category": "exact_term", "query": "ghcr.io/agent-infra/sandbox:1.11.0 端口绑定要求", "expected_docs": ["doc_sandbox_deploy"]},
+    {"id": "q02", "category": "chinese_qa", "query": "2C4G 服务器部署沙箱容器需要配置多大内存和 Swap", "expected_docs": ["doc_sandbox_deploy"]},
+    {"id": "q03", "category": "troubleshooting", "query": "Chromium 渲染大页面导致宿主机 OOM 怎么限制资源", "expected_docs": ["doc_sandbox_deploy"]},
+    {"id": "q04", "category": "semantic_paraphrase", "query": "为什么不能把 8080 沙箱端口直接开到外网", "expected_docs": ["doc_sandbox_deploy"]},
+    {"id": "q05", "category": "exact_term", "query": "WEB_ACCEPTANCE 检查结论有哪五个等级", "expected_docs": ["doc_web_acceptance"]},
+    {"id": "q06", "category": "exact_term", "query": "/home/gem/boxpilot-inspection-venv Playwright 环境怎么安装", "expected_docs": ["doc_web_acceptance"]},
+    {"id": "q07", "category": "chinese_qa", "query": "网页验收任务跑完了是不是就代表验收通过", "expected_docs": ["doc_web_acceptance"]},
+    {"id": "q08", "category": "semantic_paraphrase", "query": "AI 追问时能不能重新打开目标网页修改检查结果", "expected_docs": ["doc_web_acceptance"]},
+    {"id": "q09", "category": "exact_term", "query": "url_guard.py 如何拦截 SSRF 和 169.254.169.254", "expected_docs": ["doc_url_guard"]},
+    {"id": "q10", "category": "chinese_qa", "query": "系统允许抓取哪些协议，file 协议会被放行吗", "expected_docs": ["doc_url_guard"]},
+    {"id": "q11", "category": "troubleshooting", "query": "访问内网 192.168 或 10.0 网段为什么被拒绝", "expected_docs": ["doc_url_guard"]},
+    {"id": "q12", "category": "semantic_paraphrase", "query": "防止恶意链接探测服务器局域网和云元数据服务的安全机制", "expected_docs": ["doc_url_guard"]},
+    {"id": "q13", "category": "exact_term", "query": "sqlite3.Connection.backup() 在线备份为什么不能直接 cp", "expected_docs": ["doc_sqlite_wal"]},
+    {"id": "q14", "category": "chinese_qa", "query": "SQLite WAL 模式下如何缓解并发写入锁冲突", "expected_docs": ["doc_sqlite_wal"]},
+    {"id": "q15", "category": "troubleshooting", "query": "直接复制 boxpilot.db 导致丢数据是什么原因", "expected_docs": ["doc_sqlite_wal"]},
+    {"id": "q16", "category": "semantic_paraphrase", "query": "哪些表和数据共用同一个 SQLite 数据库文件", "expected_docs": ["doc_sqlite_wal"]},
+    {"id": "q17", "category": "exact_term", "query": "scripts/version_frontend.py 和 version.json 的作用", "expected_docs": ["doc_frontend_release"]},
+    {"id": "q18", "category": "chinese_qa", "query": "修改 frontend-src 代码后需要执行哪些构建和校验步骤", "expected_docs": ["doc_frontend_release"]},
+    {"id": "q19", "category": "troubleshooting", "query": "线上页面和本地构建不一致怎么核对静态资源哈希", "expected_docs": ["doc_frontend_release"]},
+    {"id": "q20", "category": "exact_term", "query": "X-BoxPilot-UI-Version 和 no-store 响应头在哪里加的", "expected_docs": ["doc_frontend_release"]},
+    {"id": "q21", "category": "exact_term", "query": "kb_chunks_fts BM25 和 Chroma 余弦检索如何用 RRF 融合", "expected_docs": ["doc_kb_rag"]},
+    {"id": "q22", "category": "chinese_qa", "query": "文档入库是怎么按 Markdown 标题分节切片的", "expected_docs": ["doc_kb_rag"]},
+    {"id": "q23", "category": "troubleshooting", "query": "嵌入模型暂时不可用时知识库文档还能写入和搜索吗", "expected_docs": ["doc_kb_rag"]},
+    {"id": "q24", "category": "semantic_paraphrase", "query": "混合搜索公式 1/(60+rank) 有什么优势", "expected_docs": ["doc_kb_rag"]},
+    {"id": "q25", "category": "exact_term", "query": "/kb/defaults 和 /kb/recommend 分别实现什么功能", "expected_docs": ["doc_knowledge_bridge"]},
+    {"id": "q26", "category": "exact_term", "query": "auto_archive_pinned 置顶成果自动归档的来源 URL 格式", "expected_docs": ["doc_knowledge_bridge"]},
+    {"id": "q27", "category": "chinese_qa", "query": "知识库新增文档后专题 Wiki 怎么触发增量更新审核", "expected_docs": ["doc_knowledge_bridge"]},
+    {"id": "q28", "category": "semantic_paraphrase", "query": "新建工作空间时如何自动挂载常用知识库", "expected_docs": ["doc_knowledge_bridge"]},
+    {"id": "q29", "category": "exact_term", "query": "WorkspaceGraphState 软预算 wrapup_node 触发条件", "expected_docs": ["doc_agent_harness"]},
+    {"id": "q30", "category": "exact_term", "query": "SharedSqliteCheckpointer 怎么查询 run 的 checkpoint 状态", "expected_docs": ["doc_agent_harness"]},
+    {"id": "q31", "category": "chinese_qa", "query": "Agent 如何压缩历史工具输出防止 Token 膨胀", "expected_docs": ["doc_agent_harness"]},
+    {"id": "q32", "category": "semantic_paraphrase", "query": "大小模型分级路由和系统前缀缓存是怎么协同降低成本的", "expected_docs": ["doc_agent_harness"]},
+    {"id": "q33", "category": "exact_term", "query": "CSV_ANALYSIS 文件数量与体积上限是多少", "expected_docs": ["doc_csv_analysis"]},
+    {"id": "q34", "category": "exact_term", "query": "chart_safety.py 对 ECharts 看板配置做什么校验", "expected_docs": ["doc_csv_analysis"]},
+    {"id": "q35", "category": "troubleshooting", "query": "上传 GBK 或分号分隔的 CSV 文件乱码怎么处理", "expected_docs": ["doc_csv_analysis"]},
+    {"id": "q36", "category": "semantic_paraphrase", "query": "表格数据分析产物如何防止图表脚本注入风险", "expected_docs": ["doc_csv_analysis"]},
+    {"id": "q37", "category": "exact_term", "query": "UV_INDEX_URL UV_HTTP_TIMEOUT=20 国内镜像配置", "expected_docs": ["doc_repo_check"]},
+    {"id": "q38", "category": "chinese_qa", "query": "没有单元测试的代码仓库做体检会直接失败吗", "expected_docs": ["doc_repo_check"]},
+    {"id": "q39", "category": "troubleshooting", "query": "沙箱内首次 git clone 失败后的 Tarball 中转兜底机制", "expected_docs": ["doc_repo_check"]},
+    {"id": "q40", "category": "semantic_paraphrase", "query": "如何避免重型 GPU 依赖拖垮小内存沙箱的仓库检查", "expected_docs": ["doc_repo_check"]},
+    {"id": "q41", "category": "exact_term", "query": "WEB_DIGEST deep_research 使用哪些免密钥搜索引擎", "expected_docs": ["doc_web_digest"]},
+    {"id": "q42", "category": "exact_term", "query": "OFF_TOPIC 正文相关性拦截与内容安全 400 兜底", "expected_docs": ["doc_web_digest"]},
+    {"id": "q43", "category": "chinese_qa", "query": "抓取 GitHub 仓库页面失败时有什么换策略兜底", "expected_docs": ["doc_web_digest"]},
+    {"id": "q44", "category": "semantic_paraphrase", "query": "单页导读、字段提取和深度研究三种网页整理模式的区别", "expected_docs": ["doc_web_digest"]},
+    {"id": "q45", "category": "exact_term", "query": "WEB_COMPARE 并发数是多少，何时加沙箱锁", "expected_docs": ["doc_web_compare"]},
+    {"id": "q46", "category": "chinese_qa", "query": "多网页对比流式输出中断后如何自动恢复", "expected_docs": ["doc_web_compare"]},
+    {"id": "q47", "category": "semantic_paraphrase", "query": "对比报告怎么验证每个结论都对应真实来源页面", "expected_docs": ["doc_web_compare"]},
+    {"id": "q48", "category": "troubleshooting", "query": "多页面对比时缺失某些对比维度系统怎么处理", "expected_docs": ["doc_web_compare"]},
+    {"id": "q49", "category": "exact_term", "query": "ScheduleRunner 定时任务会话命名格式是什么", "expected_docs": ["doc_schedules_cron"]},
+    {"id": "q50", "category": "chinese_qa", "query": "为什么单进程部署必须保持 uvicorn --workers 1", "expected_docs": ["doc_schedules_cron"]},
+    {"id": "q51", "category": "semantic_paraphrase", "query": "周期性执行的任务结果怎么在同一个对话里归集查看", "expected_docs": ["doc_schedules_cron"]},
+    {"id": "q52", "category": "troubleshooting", "query": "多 Worker 进程导致定时任务重复跑一遍是什么原因", "expected_docs": ["doc_schedules_cron"]},
+    {"id": "q53", "category": "exact_term", "query": "scripts/audit_artifacts.py --apply 原子恢复原理", "expected_docs": ["doc_artifact_audit"]},
+    {"id": "q54", "category": "chinese_qa", "query": "生产环境 ARTIFACT_ROOT 路径配置有什么硬性要求", "expected_docs": ["doc_artifact_audit"]},
+    {"id": "q55", "category": "troubleshooting", "query": "数据库里有产物记录但磁盘文件丢失怎么只读核对和找回", "expected_docs": ["doc_artifact_audit"]},
+    {"id": "q56", "category": "semantic_paraphrase", "query": "文件下载接口怎么防范路径穿越攻击", "expected_docs": ["doc_artifact_audit"]},
+    {"id": "q57", "category": "exact_term", "query": "LLM_TRUST_ENV_PROXY=false 解决什么 TLS 报错", "expected_docs": ["doc_auth_proxy"]},
+    {"id": "q58", "category": "exact_term", "query": "SESSION_SECRET 不固定会导致重启后出现什么问题", "expected_docs": ["doc_auth_proxy"]},
+    {"id": "q59", "category": "troubleshooting", "query": "宿主机开了代理导致模型接口报 UNEXPECTED_EOF_WHILE_READING", "expected_docs": ["doc_auth_proxy"]},
+    {"id": "q60", "category": "chinese_qa", "query": "登录和创建任务接口有没有防刷限流保护", "expected_docs": ["doc_auth_proxy"]}
+  ]
+}

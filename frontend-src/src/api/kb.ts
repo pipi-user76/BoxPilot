@@ -10,8 +10,10 @@ import type {
   KbTaskIngestRequest,
   KnowledgeBaseCreate,
   KnowledgeBaseRecord,
+  KbLinkedWorkspacesResponse,
   KbRecommendation,
   TaskKbDocument,
+  WorkspaceRecord,
 } from '../types';
 
 export const kbApi = {
@@ -93,5 +95,11 @@ export const kbApi = {
   listMessages: (kbId: string, conversationId?: string, limit = 50) =>
     apiRequest<KbMessageRecord[]>(`/kb/${encodeURIComponent(kbId)}/messages`, {
       query: { conversation_id: conversationId, limit },
+    }),
+  linkedWorkspaces: (kbId: string) =>
+    apiRequest<KbLinkedWorkspacesResponse>(`/kb/${encodeURIComponent(kbId)}/linked-workspaces`),
+  openWorkspace: (kbId: string) =>
+    apiRequest<WorkspaceRecord>(`/kb/${encodeURIComponent(kbId)}/open-workspace`, {
+      method: 'POST',
     }),
 };

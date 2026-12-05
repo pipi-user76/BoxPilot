@@ -49,6 +49,10 @@ export const KbPage: React.FC = () => {
   const [bases, setBases] = useState<KnowledgeBaseRecord[]>([]);
   const [defaultKbIds, setDefaultKbIds] = useState<string[]>([]);
   const [defaultBusy, setDefaultBusy] = useState(false);
+  const [openingWs, setOpeningWs] = useState(false);
+  const [linkedWorkspaces, setLinkedWorkspaces] = useState<
+    { id: string; name: string; updated_at: string }[]
+  >([]);
   const [currentKbId, setCurrentKbId] = useState<string>('');
   const [documents, setDocuments] = useState<KbDocumentSummary[]>([]);
   const [conversations, setConversations] = useState<NormalizedConversation[]>([]);
@@ -268,6 +272,15 @@ export const KbPage: React.FC = () => {
     setHint('');
     setConversationId('default');
     setTurns([]);
+    setLinkedWorkspaces([]);
+    void kbApi
+      .linkedWorkspaces(currentKbId)
+      .then((res) => {
+        if (kbLoadSeqRef.current === kbSeq && Array.isArray(res?.workspaces)) {
+          setLinkedWorkspaces(res.workspaces);
+        }
+      })
+      .catch(() => {});
     void Promise.all([
       loadDocuments(currentKbId, kbSeq),
       loadConversations(currentKbId, kbSeq),
@@ -669,6 +682,19 @@ export const KbPage: React.FC = () => {
     }
   };
 
+  const handleOpenWorkspaceFromKb = async () => {
+    if (!currentKbId || openingWs) return;
+    setOpeningWs(true);
+    try {
+      const ws = await kbApi.openWorkspace(currentKbId);
+      navigate(`/agent?workspace=${encodeURIComponent(ws.id)}`);
+    } catch (err) {
+      setHint(errorMessage(err));
+    } finally {
+      setOpeningWs(false);
+    }
+  };
+
   const isCurrentDefault = Boolean(currentKbId && defaultKbIds.includes(currentKbId));
 
   const handleToggleDefaultKb = async () => {
@@ -808,6 +834,14 @@ export const KbPage: React.FC = () => {
           <button
             type="button"
             className="bp-btn small"
+            disabled={!currentKb || openingWs}
+            onClick={() => void handleOpenWorkspaceFromKb()}
+          >
+            {openingWs ? '创建中…' : '新建关联会话'}
+          </button>
+          <button
+            type="button"
+            className="bp-btn small"
             disabled={!currentKb}
             onClick={() => navigate(`/work?knowledge=${encodeURIComponent(currentKbId)}`)}
           >
@@ -860,6 +894,33 @@ export const KbPage: React.FC = () => {
         </div>
       </header>
 
+      {currentKbId && linkedWorkspaces.length > 0 && (
+        <div
+          className="bp-kb-linked-workspaces"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '6px',
+            padding: '6px 16px',
+            fontSize: '12px',
+            borderBottom: '1px solid var(--border-subtle, #e5e7eb)',
+            background: 'var(--bg-subtle, #f8fafc)',
+          }}
+        >
+          <span style={{ color: 'var(--text-muted, #64748b)' }}>已关联工作台会话：</span>
+          {linkedWorkspaces.slice(0, 6).map((ws) => (
+            <button
+              key={ws.id}
+              type="button"
+              className="bp-btn small"
+              onClick={() => navigate(`/agent?workspace=${encodeURIComponent(ws.id)}`)}
+            >
+              {ws.name} ↗
+            </button>
+          ))}
+        </div>
+      )}
       {currentKbId && (
         <KnowledgeTopics
           key={currentKbId}

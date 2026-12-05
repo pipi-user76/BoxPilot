@@ -45,7 +45,11 @@ LABELS = {
 
 def validate_config(params):
     goals = params.get("checks")
-    if not isinstance(goals, list) or not goals or any(g not in GOALS for g in goals):
+    if (
+        not isinstance(goals, list)
+        or not goals
+        or any(not isinstance(g, str) or g not in GOALS for g in goals)
+    ):
         raise ValueError("请至少选择一项有效检查目标")
     cfg = dict(params.get("check_options") or {})
     cfg["checks"] = list(dict.fromkeys(goals))

@@ -29,7 +29,7 @@ from backend.workspace.store import WorkspaceError, WorkspaceService
 AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {'type': 'function', 'function': {
         'name': 'execute_workflow',
-        'description': '按用户当前任务直接执行确定性专业流程并将完整原版成果（报告、图表、截图与结构化数据）带回本会话。CSV_ANALYSIS 可选 filenames 和 goal（秒级产出 report.md、summary.json 与全量图表）；WEB_DIGEST 需 url；WEB_COMPARE 需 urls 和 dimensions；REPO_CHECK 需 repo_url，可选 generate_wiki；WEB_ACCEPTANCE 需 url 和 checks。不会改写历史结论。',
+        'description': '按用户当前任务直接执行确定性专业流程并将完整原版成果（报告、图表、截图与结构化数据）带回本会话。CSV_ANALYSIS 可选 filenames 和 goal（秒级产出 report.md、summary.json 与全量图表）；WEB_DIGEST 需 url；WEB_COMPARE 需 urls 和 dimensions；REPO_CHECK 需 repo_url，可选 generate_wiki；WEB_ACCEPTANCE 需 url、checks（字符串数组，可选值：navigation, content, images, console, network, responsive, performance, title）及可选 check_options（如 expected_text, forbidden_text, selector）。不会改写历史结论。',
         'parameters': {'type': 'object', 'properties': {'task_type': {'type': 'string', 'enum': ['CSV_ANALYSIS', 'WEB_DIGEST', 'WEB_COMPARE', 'REPO_CHECK', 'WEB_ACCEPTANCE']}, 'params': {'type': 'object'}}, 'required': ['task_type', 'params']},
     }},
     {
@@ -821,6 +821,66 @@ class ToolGateway:
         }
 
     @staticmethod
+    def _normalize_web_acceptance_params(raw_params: dict[str, Any], valid_goals: dict[str, str]) -> dict[str, Any]:
+        """将大模型对话传入的字典形式或中英文别名 checks/选项归一化为 inspection.validate_config 标准结构。"""
+        params = dict(raw_params or {})
+        options = dict(params.get("check_options") or {}) if isinstance(params.get("check_options"), dict) else {}
+        for opt_key in ("expected_text", "forbidden_text", "selector", "wait_seconds", "observe_seconds"):
+            if opt_key in params and opt_key not in options and params[opt_key] not in (None, ""):
+                options[opt_key] = params.pop(opt_key)
+
+        alias_map = {
+            "navigation": "navigation", "availability": "navigation", "reachability": "navigation",
+            "reachable": "navigation", "status": "navigation", "http": "navigation",
+            "可达性": "navigation", "页面可达": "navigation", "页面状态": "navigation",
+            "content": "content", "text": "content", "body": "content",
+            "页面内容": "content", "主体内容": "content", "内容": "content",
+            "images": "images", "image": "images", "img": "images",
+            "图片": "images", "图片加载": "images",
+            "console": "console", "js": "console", "errors": "console",
+            "控制台": "console", "脚本异常": "console", "控制台与网络": "console",
+            "network": "network", "requests": "network", "api": "network",
+            "网络": "network", "网络请求": "network", "关键资源": "network",
+            "responsive": "responsive", "mobile": "responsive", "layout": "responsive", "mobile_layout": "responsive",
+            "移动端": "responsive", "移动端布局": "responsive", "移动端与布局": "responsive", "响应式": "responsive", "布局": "responsive",
+            "performance": "performance", "perf": "performance", "speed": "performance", "timing": "performance", "load_time": "performance",
+            "性能": "performance", "加载性能": "performance", "加载耗时": "performance",
+            "title": "title", "page_title": "title", "标题": "title", "页面标题": "title",
+        }
+
+        raw_checks = params.get("checks")
+        if isinstance(raw_checks, str):
+            raw_checks = [x.strip() for x in re.split(r"[,，、;；\s]+", raw_checks) if x.strip()]
+        normalized: list[str] = []
+        if isinstance(raw_checks, list):
+            for item in raw_checks:
+                if isinstance(item, dict):
+                    for k in ("expected_text", "forbidden_text", "selector"):
+                        if item.get(k) and not options.get(k):
+                            options[k] = str(item[k])
+                    if item.get("expected_title") and not params.get("expected_title"):
+                        params["expected_title"] = str(item["expected_title"])
+                    token = str(item.get("type") or item.get("name") or item.get("check") or item.get("goal") or "").strip()
+                else:
+                    token = str(item or "").strip()
+                low = token.lower()
+                mapped = alias_map.get(low) or alias_map.get(token)
+                if not mapped:
+                    for key, target in alias_map.items():
+                        if key in low or key in token:
+                            mapped = target
+                            break
+                if mapped and mapped in valid_goals and mapped not in normalized:
+                    normalized.append(mapped)
+                if token == "控制台与网络" and "network" not in normalized:
+                    normalized.append("network")
+
+        params["checks"] = normalized or ["navigation", "content", "images"]
+        if options:
+            params["check_options"] = options
+        return params
+
+    @staticmethod
     def _workflow_source_tag(task: Any, fallback_index: int = 0) -> str:
         """为多网页/多目标工作流产物提炼可读来源短标识，避免出现难以辨认的随机哈希前缀。"""
         from urllib.parse import urlparse
@@ -831,8 +891,12 @@ class ToolGateway:
         params = getattr(task, "params", None) or {}
         raw_title = str(summary.get("title") or "").strip()
         if raw_title and not raw_title.lower().startswith(("http://", "https://")):
-            # 去掉常见网站后缀与噪声符号，保留辨识度最高的标题片段
-            cleaned_title = re.split(r"\s*[-_|｜—]\s*(?:CSDN|知乎|掘金|博客园|简书|微信公众号).*$", raw_title, flags=re.I)[0].strip()
+            # 去掉常见网站前后缀与噪声符号，保留辨识度最高的标题片段
+            cleaned_title = re.sub(r"^GitHub\s*[-—:]\s*", "", raw_title, flags=re.I).strip()
+            cleaned_title = re.split(r"\s*[·|｜—]\s*GitHub\s*$", cleaned_title, flags=re.I)[0].strip()
+            if re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\s*[:：]", cleaned_title):
+                cleaned_title = cleaned_title.split(":", 1)[0].split("：", 1)[0].strip()
+            cleaned_title = re.split(r"\s*[-_|｜—]\s*(?:CSDN|知乎|掘金|博客园|简书|微信公众号).*$", cleaned_title, flags=re.I)[0].strip()
             candidate = cleaned_title or raw_title
         else:
             raw_url = str(params.get("url") or params.get("repo_url") or summary.get("url") or "").strip()
@@ -847,7 +911,12 @@ class ToolGateway:
                 candidate = f"目标{fallback_index}" if fallback_index > 0 else str(getattr(task, "id", ""))[:8]
 
         safe = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "_", candidate).strip("._-")
-        safe = re.sub(r"_+", "_", safe)[:28].strip("._-")
+        safe = re.sub(r"_+", "_", safe)
+        if len(safe) > 48:
+            cut = safe[:48].rfind("_")
+            safe = (safe[:cut] if cut >= 24 else safe[:48]).strip("._-")
+        else:
+            safe = safe.strip("._-")
         if not safe:
             safe = f"目标{fallback_index}" if fallback_index > 0 else str(getattr(task, "id", ""))[:8]
         return safe
@@ -882,8 +951,8 @@ class ToolGateway:
         if payload.task_type not in runner.supported_types():
             raise WorkspaceError('WORKFLOW_UNAVAILABLE', '该专业流程未启用', 422)
         if kind == 'WEB_ACCEPTANCE':
-            from backend.inspection import validate_config
-            payload.params.setdefault('checks', ['navigation', 'content', 'images'])
+            from backend.inspection import GOALS, validate_config
+            payload.params = self._normalize_web_acceptance_params(payload.params, GOALS)
             validate_config(payload.params)
         if kind == 'REPO_CHECK':
             payload.params.setdefault('install_deps', True)
@@ -950,9 +1019,36 @@ class ToolGateway:
                     'message': '已获取沙箱执行资源，开始执行任务',
                 })
 
+        def _on_step_progress(info: dict[str, Any]) -> None:
+            if ctx.progress is not None:
+                phase = info.get('phase')
+                step_name = str(info.get('step') or '')
+                step_idx = info.get('step_index')
+                step_cnt = info.get('step_count')
+                dur = info.get('duration_ms')
+                msg = (
+                    f'正在执行步骤 {step_idx}/{step_cnt}：{step_name}…'
+                    if phase == 'step_started'
+                    else f'已完成步骤 {step_idx}/{step_cnt}：{step_name}（{dur} ms）'
+                )
+                ctx.progress({
+                    'task_id': task.id,
+                    'step_id': f'step-{step_idx}',
+                    'stage': 'workflow_step',
+                    'status': 'RUNNING' if phase == 'step_started' else 'SUCCESS',
+                    'step': step_name,
+                    'duration_ms': dur,
+                    'message': msg,
+                })
+
         try:
             try:
-                runner.run(task.id, on_queue_wait=_on_queue_wait, on_queue_acquired=_on_queue_acquired)
+                runner.run(
+                    task.id,
+                    on_queue_wait=_on_queue_wait,
+                    on_queue_acquired=_on_queue_acquired,
+                    on_step_progress=_on_step_progress,
+                )
             except TypeError:
                 runner.run(task.id)
         finally:

@@ -438,22 +438,64 @@ class KnowledgeBaseService:
         except TypeError:
             return self.llm.embed([question])[0]
 
+    def retrieve(
+        self,
+        kb_id: str,
+        owner_id: str,
+        question: str,
+        *,
+        top_k: int = 6,
+        min_score: float = 0.0,
+        document_ids: list[str] | None = None,
+        kinds: list[str] | None = None,
+        mode: str = "rrf",
+    ) -> list[dict[str, Any]]:
+        """公开检索入口，支持 fts5 / vector / rrf 三路模式（用于问答与效果评测）。"""
+        self.require(kb_id, owner_id)
+        return self._retrieve(kb_id, question, top_k, min_score, document_ids, kinds, mode=mode)
+
     def _retrieve(
         self, kb_id: str, question: str, top_k: int, min_score: float,
         document_ids: list[str] | None, kinds: list[str] | None,
+        *, mode: str = "rrf",
     ) -> list[dict[str, Any]]:
+        selected_mode = (mode or "rrf").strip().lower()
+        if selected_mode not in {"fts5", "vector", "rrf"}:
+            raise ValueError(f"unsupported retrieval mode: {mode}")
+
         vector_hits: list[dict[str, Any]] = []
-        try:
-            vector = self._embed_query(question)
-            vector_hits = self.index.query(
-                kb_id=kb_id, embedding=vector, top_k=max(20, top_k * 4),
-                document_ids=document_ids, kinds=kinds,
+        if selected_mode in {"vector", "rrf"} and self.index is not None:
+            try:
+                vector = self._embed_query(question)
+                vector_hits = self.index.query(
+                    kb_id=kb_id, embedding=vector, top_k=max(20, top_k * 4),
+                    document_ids=document_ids, kinds=kinds,
+                )
+            except Exception as exc:
+                logger.warning("kb_embed_unavailable", extra={"error": str(exc)[:200]})
+
+        if selected_mode == "vector":
+            hits = [
+                {**hit, "rrf": float(hit.get("score", 0.0)), "vector_score": float(hit.get("score", 0.0))}
+                for hit in vector_hits
+            ]
+            if min_score > 0:
+                hits = [hit for hit in hits if hit["vector_score"] >= min_score]
+            hits.sort(key=lambda item: item["vector_score"], reverse=True)
+            return hits[:top_k]
+
+        keyword_hits: list[dict[str, Any]] = []
+        if selected_mode in {"fts5", "rrf"}:
+            keyword_hits = self.store.search_kb_chunks(
+                kb_id, question, limit=max(20, top_k * 4), document_ids=document_ids, kinds=kinds,
             )
-        except Exception as exc:
-            logger.warning("kb_embed_unavailable", extra={"error": str(exc)[:200]})
-        keyword_hits = self.store.search_kb_chunks(
-            kb_id, question, limit=20, document_ids=document_ids, kinds=kinds,
-        )
+
+        if selected_mode == "fts5":
+            return [
+                {**hit, "rrf": float(hit.get("rank", 0.0)), "vector_score": 0.0}
+                for hit in keyword_hits[:top_k]
+            ]
+
         fused: dict[tuple[str, str], dict[str, Any]] = {}
         for rank, hit in enumerate(vector_hits, start=1):
             key = (hit["document_id"], hit["text"][:80])

@@ -113,10 +113,44 @@ export interface AgentArtifactRecord {
   created_at: string;
 }
 
+export interface BoundKbSummary {
+  id: string;
+  name: string;
+  stale_topic_count: number;
+}
+
 export interface WorkspaceKnowledgeSettings {
   kb_ids: string[];
   auto_archive_pinned: boolean;
   auto_archive_kb_id: string;
+  bound_kb_summaries?: BoundKbSummary[];
+}
+
+export interface ArchiveProposalRecord {
+  id: string;
+  workspace_id: string;
+  kb_id: string;
+  kb_name?: string;
+  artifact_id: string;
+  sha256: string;
+  status: string;
+  document_id?: string | null;
+  affected_topics?: string[];
+}
+
+export interface KbLinkedWorkspacesResponse {
+  kb_id: string;
+  workspaces: { id: string; name: string; updated_at: string }[];
+  archived_sources: Record<
+    string,
+    {
+      proposal_id: string;
+      workspace_id: string;
+      workspace_name: string;
+      workspace_exists: boolean;
+      artifact_id: string;
+    }
+  >;
 }
 
 export interface KbRecommendation {

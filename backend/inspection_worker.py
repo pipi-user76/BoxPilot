@@ -81,6 +81,10 @@ def run(cfg, destination):
                 pending = {}
 
                 def guard(route):
+                    # 拦截非必要的大体积音视频媒体流，避免 2C4G 沙箱 Chromium 被音视频缓冲拖慢或 OOM
+                    if route.request.resource_type == "media":
+                        route.abort()
+                        return
                     p = urlsplit(route.request.url)
                     if p.scheme not in ("http", "https"):
                         route.abort()

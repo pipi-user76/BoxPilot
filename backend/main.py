@@ -111,9 +111,11 @@ def create_app(
             "artifact_root": str(selected_artifacts.root),
             "working_directory": str(Path.cwd()),
         })
+        is_queue_mode = settings.EXECUTION_MODE.strip().lower() == "queue"
         if isinstance(selected_store, SQLiteTaskStore):
             selected_store.init_db()
-            selected_store.recover_interrupted()
+            if not is_queue_mode:
+                selected_store.recover_interrupted()
         selected_artifacts.root.mkdir(parents=True, exist_ok=True)
         app.state.task_store = selected_store
         app.state.auth_store = selected_auth
@@ -185,8 +187,12 @@ def create_app(
             )
         else:
             fast_client = strong_client
-        # 若仓库体检与网页整理模板未显式注入专用模型，自动复用已就绪的 Agent 强/快模型，避免仅配置 AGENT_LLM_* 时误降级
-        for tpl_type, tpl_cls in ((TaskType.REPO_CHECK, RepoCheckTemplate), (TaskType.WEB_DIGEST, WebDigestTemplate)):
+        # 若仓库体检、网页整理与多网页对比模板未显式注入专用模型，自动复用已就绪的 Agent 强/快模型，避免仅配置 AGENT_LLM_* 时误降级
+        for tpl_type, tpl_cls in (
+            (TaskType.REPO_CHECK, RepoCheckTemplate),
+            (TaskType.WEB_DIGEST, WebDigestTemplate),
+            (TaskType.WEB_COMPARE, WebCompareTemplate),
+        ):
             tpl_obj = app.state.templates.get(tpl_type)
             if isinstance(tpl_obj, tpl_cls) and getattr(tpl_obj, "llm", None) is llm_client and strong_client is not None:
                 if getattr(strong_client, "available", lambda: False)():
@@ -209,15 +215,17 @@ def create_app(
             fast_llm=fast_client,
             checkpointer=lg_checkpointer,
         )
-        # 定时任务线程随应用启动/停止，避免测试或重启后残留后台扫描。
+        # 定时任务线程随应用启动/停止；queue 模式下由独立 Worker 进程独占调度，API 进程可安全多进程扩展。
         nonlocal selected_schedules
-        selected_schedules = ScheduleRunner(selected_store, selected_runner)
-        selected_schedules.start()
+        if not is_queue_mode:
+            selected_schedules = ScheduleRunner(selected_store, selected_runner)
+            selected_schedules.start()
         app.state.schedule_runner = selected_schedules
         try:
             yield
         finally:
-            selected_schedules.stop()
+            if selected_schedules is not None:
+                selected_schedules.stop()
             lg_checkpointer.close()
 
     app = FastAPI(

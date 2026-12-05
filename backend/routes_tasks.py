@@ -176,8 +176,9 @@ def create_task(
         "task_created",
         extra={"task_id": task.id, "task_type": task.task_type.value, "attempt": task.attempt},
     )
-    # 返回 202 表示任务已接收但尚未完成；后台任务随后驱动 PENDING -> RUNNING。
-    background_tasks.add_task(runner.run, task.id)
+    # 返回 202 表示任务已接收但尚未完成；inline 模式由后台线程驱动，queue 模式由独立 Worker 消费。
+    if settings.EXECUTION_MODE.strip().lower() != "queue":
+        background_tasks.add_task(runner.run, task.id)
     return task
 
 
@@ -244,7 +245,8 @@ def create_batch(
             deduplicated += 1
         else:
             created += 1
-            background_tasks.add_task(runner.run, task.id)
+            if settings.EXECUTION_MODE.strip().lower() != "queue":
+                background_tasks.add_task(runner.run, task.id)
         items.append(
             BatchCreateItem(
                 target=target,
@@ -392,7 +394,8 @@ def retry_task(task_id: str, background_tasks: BackgroundTasks, request: Request
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": exc.code, "message": exc.message},
         ) from exc
-    background_tasks.add_task(runner.run, retried.id)
+    if settings.EXECUTION_MODE.strip().lower() != "queue":
+        background_tasks.add_task(runner.run, retried.id)
     return retried
 
 

@@ -5,14 +5,14 @@
 ## 项目概述与核心原则
 
 BoxPilot 是基于 **AIO Sandbox** 的轻量任务执行与云端 Agent 协作工作台，采用「确定性工作流 + 受控智能探索」双模式架构，包含以下核心模块：
-- 统一对话工作台与云端 Agent 工作空间（V3.4，主入口 `/ui/work`、会话页 `/ui/agent`；旧版独立任务页 `/ui/tasks`、`/ui/create` 已下线并平滑重定向至 `/ui/work`）：基于 **LangGraph StateGraph + SqliteSaver（复用 `boxpilot.db`）× V2.1 六项 Harness 防线**，提供自然语言与 6 类能力卡片入口（非必填项标注选填）、多任务意图识别编排器（`backend/agent/planner.py`，保护显式网页整理意图不被仓库链接劫持）、Skill 确定性快路径（标准 CSV/网页/仓库/验收直连执行器，消除 ReAct 空转与 Token 超额）、编排层统一失败分类与跨策略兜底（含 `TIMEOUT` 止损与自动重试轮次标识）、实时命令行/工具轨迹与多会话排队提示、原子立即停止与原地继续执行/重新生成（`replace_run_id`）、L0(`memory.md`) / L1(`catalog.jsonl`) / L2(`wiki/*.md`) / L3(`sources/` & `artifacts/`) 四层知识空间、单会话成果编排（按轮次/类型双视图、主交付物/过程产物分层、多网页对称可读命名、版本叠放与持久化置顶）、KaTeX LaTeX 数学公式渲染（`MarkdownContent.tsx`）、ECharts 交互式图表与浮动预览、AI 智能会话标题与线性图标会话文件夹分组管理，以及 `ToolGateway`（含 `kb_search`、`repo_scan`、`web_fetch_guarded`、`web_search_optional`）。
-- 确定性任务类型：`WEB_DIGEST`（网页资料整理，支持单页导读/字段提取/有界深度研究三档；内置轻量直连退避重试、GitHub 仓库 API/README 换策略兜底、`digest.md` 模型超时降级结构化摘录，以及有界深研免密钥公网检索 DuckDuckGo/Bing/Wikipedia、检索词提炼、噪声路径与正文 `OFF_TOPIC` 相关性拦截及内容安全 400 合规重合成兜底）、`WEB_COMPARE`（多网页对比，支持 4 并发轻量抓取、维度自动补全、引用核验与流式失败自动回退非流式）、`CSV_ANALYSIS`（CSV 数据分析，支持多编码严格回退与 `;`/`\t` 分隔符归一化、核心分析结论置顶与交互式 ECharts 看板）、`REPO_CHECK`（代码仓库体检，支持一级子目录探测、`tomllib` 依赖解析、无测试仓库自动沙箱静态与冒烟体检、全栈国内镜像 `UV_INDEX_URL`/`UV_EXTRA_INDEX_URL`/`NPM_REGISTRY_URL`、`UV_HTTP_TIMEOUT=20` 与低并发防 OOM、首轮失败即切宿主机镜像 Tarball 中转、2 小时沙箱克隆缓存、0.1s 无测试预检与重型 AI/GPU 依赖熔断，以及可选轻量 DeepWiki 架构导读与 ECharts SVG 交互式思维导图）、`WEB_ACCEPTANCE`（网页检查与验收，瞬时导航异常自动重试 1 次且严格遵守不伪造结论红线）。
-- 平台与知识闭环能力：LLM 长连接网关（`llm.py` 支持 `LLM_TRUST_ENV_PROXY` 与 `chat_complete` 截断自愈续写）；既有知识库（Chroma + SQLite FTS5 混合检索 RAG），与工作台通过 `knowledge_bridge.py` 实现双向自动联动（默认常驻知识库 `/kb/defaults`、首页零模型意图推荐 `/kb/recommend`、置顶定稿一键沉淀入库、知识库专题 Wiki 概览自动注入 Agent 提示词、新增文档自动标记专题待更新与增量 Diff 提案）；定时任务支持自动创建/复用 `【定时】<任务名>` 历史会话并按轮次叠放成果；另含站内通知、用户账号与鉴权、产物持久化与打包下载，以及面向 2C4G60G 机型的 `bootstrap.sh` 限额/Swap 配置与 `scripts/cleanup_sandbox.sh` 定期清理脚本。
+- 统一对话工作台与云端 Agent 工作空间（V3.5，主入口 `/ui/work`、会话页 `/ui/agent`；旧版独立任务页 `/ui/tasks`、`/ui/create` 已下线并平滑重定向至 `/ui/work`）：基于 **LangGraph StateGraph + SqliteSaver（复用 `boxpilot.db`，支持 `/workspaces/{id}/runs/{run_id}/resume` 断点恢复）× V2.1 六项 Harness 防线**，提供自然语言与 6 类能力卡片入口（非必填项标注选填）、多任务意图识别编排器（`backend/agent/planner.py`，保护显式网页整理意图不被仓库链接劫持）、Skill 确定性快路径（标准 CSV/网页/仓库/验收直连执行器，消除 ReAct 空转与 Token 超额）、编排层统一失败分类与跨策略兜底（含 `TIMEOUT` 止损与自动重试轮次标识）、实时命令行/步骤耗时进度透传与多会话排队提示、事件驱动协作式取消（50ms 级响应）与原地继续执行/重新生成（`replace_run_id`）、L0(`memory.md`) / L1(`catalog.jsonl`) / L2(`wiki/*.md`) / L3(`sources/` & `artifacts/`) 四层知识空间、单会话成果编排（按轮次/类型双视图、主交付物/过程产物分层、多网页清晰可读命名、版本叠放与持久化置顶）、KaTeX LaTeX 数学公式渲染（`MarkdownContent.tsx`）、ECharts 交互式图表与浮动预览、AI 智能会话标题与线性图标会话文件夹分组管理，以及 `ToolGateway`（含 `kb_search`、`repo_scan`、`web_fetch_guarded`、`web_search_optional` 及 `WEB_ACCEPTANCE` 参数别名自动归一化）。
+- 确定性任务类型：`WEB_DIGEST`（网页资料整理，支持单页导读/字段提取/有界深度研究三档；32K 段落边界智能切片防腰斩、轻量直连 10s 超时与 25s 截图 + 首屏截图自动回退、GitHub 仓库 API/README 换策略兜底、`digest.md` 模型超时降级结构化摘录，以及有界深研双语精准检索词规划、并发检索、反泛科普相关性门禁与内容安全 400 合规重合成兜底）、`WEB_COMPARE`（多网页对比，支持 4 并发轻量抓取、快模型维度提炼、短文快路径跳卡、多页 4 并发抽卡、引用核验与流式失败自动回退非流式）、`CSV_ANALYSIS`（CSV 数据分析，支持多编码严格回退与 `;`/`\t` 分隔符归一化、核心分析结论置顶与交互式 ECharts 看板）、`REPO_CHECK`（代码仓库体检，支持一级子目录探测、`tomllib` 依赖解析、无测试仓库自动沙箱静态与冒烟体检、全栈国内镜像 `UV_INDEX_URL`/`UV_EXTRA_INDEX_URL`/`NPM_REGISTRY_URL`、持久化 `UV_CACHE_DIR`/`PIP_CACHE_DIR`/`npm` 缓存与 `UV_LINK_MODE=copy`、首轮失败即切宿主机镜像 Tarball 中转、2 小时沙箱克隆缓存、0.1s 无测试预检与重型 AI/GPU 依赖熔断，以及可选轻量 DeepWiki 架构导读与 ECharts SVG 交互式思维导图）、`WEB_ACCEPTANCE`（网页检查与验收，拦截非必要重媒体流、瞬时导航异常自动重试 1 次且严格遵守不伪造结论红线）。
+- 平台、调度与知识闭环能力：LLM 长连接网关（`llm.py` 支持 `LLM_TRUST_ENV_PROXY` 与 `chat_complete` 截断自愈续写）；CPU 密集型上传解析通过 `backend/async_offload.py` 有界线程池挪出事件循环；支持 `EXECUTION_MODE=inline`（默认单进程兼容）与 `EXECUTION_MODE=queue`（API 写 SQLite WAL 队列表，独立 `backend.worker` 进程维护租约心跳、崩溃回收与独占 `ScheduleRunner`）；既有知识库（Chroma + SQLite FTS5 + RRF 三路混合检索，配套 60 条评测集 `scripts/eval_kb_retrieval.py` 与 `docs/kb_retrieval_eval.md` 基准报告），与工作台通过 `knowledge_bridge.py` 实现双向联动（默认常驻知识库 `/kb/defaults`、首页零模型意图推荐 `/kb/recommend`、从知识库一键拉起预绑定会话 `/kb/{id}/open-workspace`、反向查询关联会话与归档溯源 `/kb/{id}/linked-workspaces`、置顶定稿一键沉淀入库、知识库专题 Wiki 概览自动注入 Agent 提示词、新增文档自动标记专题待更新与增量 Diff 提案）；定时任务支持自动创建/复用 `【定时】<任务名>` 历史会话并按轮次叠放成果；另含站内通知、用户账号与鉴权、产物持久化与打包下载，以及 `deploy/bootstrap.sh`、`deploy/deploy.sh`（一键发布与失败自动回滚）、`scripts/backup_boxpilot.sh`（SQLite 在线备份 + Chroma + 产物轮转）与 `.github/workflows/sandbox-nightly.yml` 真实沙箱 Nightly CI。
 
 核心设计红线：
 - **执行与 AI 解读解耦**：检查结论与观测数据必须由确定性规则和实际采集结果生成；AI 仅用于解读、导读与追问，**不得**在问答中重新访问外部网页或篡改检查结论。
 - **执行状态与检查结论分离**：任务“执行完成”不等于验收通过；`WEB_ACCEPTANCE` 结论严格区分 `PASS`、`FAIL`、`WARN`、`ERROR`、`NA`。
-- **单进程单 Worker**：后端内置调度与定时任务，运行与部署必须保持 `--workers 1`，禁止多 Worker 导致重复调度。
+- **调度防重复**：默认 `EXECUTION_MODE=inline` 下保持 `--workers 1`；若需多 API 进程或重启自动恢复，切换 `EXECUTION_MODE=queue` 并由单个独立 `backend.worker` 进程独占调度与任务消费。
 - **向后兼容与优雅降级**：保留旧版 `WEB_ACCEPTANCE` 请求与旧产物兼容（通过 `acceptance.json` 的 `report_version` 区分）；LLM 未配置或不可用时，不依赖 LLM 的核心能力应正常可用或显式标记 `degraded`，禁止填充无意义占位摘要。
 
 ## 技术栈与目录结构
@@ -82,6 +82,18 @@ BoxPilot 是基于 **AIO Sandbox** 的轻量任务执行与云端 Agent 协作�
   ```powershell
   uv run python scripts/test_sandbox.py
   $env:BOXPILOT_RUN_SANDBOX_TESTS='1'; uv run python -m unittest tests.test_sandbox_integration -v; Remove-Item Env:BOXPILOT_RUN_SANDBOX_TESTS
+  ```
+- **启动独立任务队列 Worker**（配合 `EXECUTION_MODE=queue`）：
+  ```powershell
+  uv run python -m backend.worker
+  ```
+- **运行知识库三路检索评测（FTS5 / Vector / RRF）**：
+  ```powershell
+  uv run python scripts/eval_kb_retrieval.py --output docs/kb_retrieval_eval.md
+  ```
+- **SQLite WAL 在线安全备份**：
+  ```powershell
+  uv run python scripts/backup_sqlite.py --source data/boxpilot.db --dest .tmp/boxpilot-backup.db
   ```
 - **产物目录只读审计**：
   ```powershell

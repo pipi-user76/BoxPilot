@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import operator
 import re
@@ -24,6 +25,8 @@ class DeepResearchState(TypedDict, total=False):
     max_hops: int
     max_sources: int
     sub_questions: list[str]
+    search_queries: list[str]
+    focus_terms: list[str]
     round_no: int
     pending_urls: list[dict[str, Any]]
     visited_urls: list[str]
@@ -42,6 +45,7 @@ class FetchTaskState(TypedDict):
     hop: int
     research_goal: str
     sub_questions: list[str]
+    focus_terms: list[str]
 
 
 def _merge_usage(acc: dict[str, int], delta: dict[str, int]) -> dict[str, int]:
@@ -201,23 +205,50 @@ def _build_clean_search_queries(goal: str, sub_questions: list[str]) -> list[str
     return queries or ([goal.strip()[:80]] if goal.strip() else [])
 
 
+_BROAD_UMBRELLA_TERMS: set[str] = {
+    "llm", "ai", "rag", "agent", "gpt", "nlp", "ml", "python", "github", "web",
+    "大模型", "大语言模型", "人工智能", "深度学习", "机器学习", "深度研究",
+}
+
+_INTRO_TUTORIAL_TITLE_RE = re.compile(
+    r"(?:什么是|一文搞清楚|一文看懂|基础知识|入门教程|入门指南|全栈学习路线|学习路线|概念简介|"
+    r"what\s+is\s+|introduction\s+to\s+|beginner'?s?\s+guide|tutorial\s+for\s+beginners)",
+    re.I,
+)
+
+
+def _is_beginner_definition_goal(goal: str) -> bool:
+    return bool(re.search(r"(?:什么是|是什么|入门|科普|基础概念|what\s+is\b)", goal or "", re.I))
+
+
 def _score_relevance(
     text: str,
     terms: list[str],
     *,
     title: str = "",
     url: str = "",
+    goal: str = "",
 ) -> tuple[float, int]:
-    """计算候选/正文与研究主题词的确定性相关性得分，返回 (加权分, 独立命中词数)。"""
+    """计算候选/正文与研究主题词的确定性相关性得分，返回 (加权分, 独立命中具体意图词数)。
+
+    关键防线：
+    - 宽泛伞词（如 LLM、大模型、AI）按 0.3x 降权，避免仅凭“LLM”就让入门科普文高分混入；
+    - 当研究目标非入门定义类问题时，对「什么是 XXX / 入门教程 / 学习路线」类泛科普标题施加惩罚。
+    """
     if not terms:
         return 1.0, 0
     low_title = (title or "").lower()
     low_url = (url or "").lower()
     low_body = (text or "").lower()
     score = 0.0
-    matched = 0
+    matched_specific = 0
+    matched_any = 0
+    has_specific_terms = any(t.lower() not in _BROAD_UMBRELLA_TERMS for t in terms)
+
     for term in terms:
         t = term.lower()
+        is_broad = t in _BROAD_UMBRELLA_TERMS
+        weight = 0.3 if (is_broad and has_specific_terms) else 1.0
         is_ascii_short = bool(re.fullmatch(r"[a-z0-9]{2}", t))
         if is_ascii_short:
             pat = re.compile(rf"\b{re.escape(t)}\b")
@@ -229,14 +260,27 @@ def _score_relevance(
             in_url = t in low_url
             in_body = t in low_body
         if in_title or in_url or in_body:
-            matched += 1
+            matched_any += 1
+            if not is_broad:
+                matched_specific += 1
         if in_title:
-            score += 3.0
+            score += 3.0 * weight
         if in_url:
-            score += 1.5
+            score += 1.5 * weight
         if in_body:
-            score += 1.0
-    return score, matched
+            score += 1.0 * weight
+
+    # 存在具体意图词但一篇候选连 1 个具体意图词都没命中（仅命中 LLM/大模型 等泛词），直接判 0 分过滤
+    if has_specific_terms and matched_specific == 0:
+        return 0.0, 0
+
+    # 对非入门类研究中的泛科普/学习路线标题进行明显降权
+    if not _is_beginner_definition_goal(goal) and _INTRO_TUTORIAL_TITLE_RE.search(title or ""):
+        if matched_specific < 2:
+            return 0.0, matched_specific
+        score = max(0.0, score - 4.0)
+
+    return round(score, 2), (matched_specific if has_specific_terms else matched_any)
 
 
 def _detect_blocked_or_shell_page(title: str, markdown: str) -> str:
@@ -316,6 +360,8 @@ def build_deep_research_graph(
     def plan_research_node(state: DeepResearchState) -> DeepResearchState:
         goal = str(state.get("research_goal") or "").strip()
         sub_qs: list[str] = []
+        search_queries: list[str] = []
+        focus_terms: list[str] = []
         usage = dict(state.get("token_usage") or {})
 
         if llm_ready and llm_fast is not None:
@@ -325,11 +371,18 @@ def build_deep_research_graph(
                     [
                         {
                             "role": "system",
-                            "content": "请将研究主题拆解为 3-4 个具体、可查证的中文子问题，返回 JSON：{\"sub_questions\": [\"...\", ...]}。",
+                            "content": (
+                                "你是资深技术研究规划专家。请针对研究目标返回严格 JSON：\n"
+                                "{\n"
+                                '  "sub_questions": ["3-4 个具体、可查证的中文子问题"],\n'
+                                '  "search_queries": ["4 条高信噪比搜索引擎查询词：2 条英文专业检索词 + 2 条中文精准检索词；每条 3-6 个核心词，必须包含具体机制/方法论，严禁只搜 LLM/大模型 等宽泛概念"],\n'
+                                '  "focus_terms": ["6-10 个用于判断文章是否切题的具体中英文关键术语（不要填 LLM/AI/大模型 这类泛词）"]\n'
+                                "}"
+                            ),
                         },
                         {"role": "user", "content": f"研究目标：{goal}"},
                     ],
-                    max_tokens=400,
+                    max_tokens=600,
                 )
                 usage = _merge_usage(usage, res.usage)
                 m = re.search(r"\{.*\}", res.text or "", re.S)
@@ -338,6 +391,16 @@ def build_deep_research_graph(
                     raw_qs = parsed.get("sub_questions")
                     if isinstance(raw_qs, list):
                         sub_qs = [str(x).strip() for x in raw_qs if str(x).strip()][:4]
+                    raw_sq = parsed.get("search_queries")
+                    if isinstance(raw_sq, list):
+                        search_queries = [str(x).strip()[:90] for x in raw_sq if str(x).strip()][:4]
+                    raw_ft = parsed.get("focus_terms")
+                    if isinstance(raw_ft, list):
+                        focus_terms = [
+                            str(x).strip()
+                            for x in raw_ft
+                            if str(x).strip() and len(str(x).strip()) >= 2
+                        ][:10]
             except Exception:  # noqa: BLE001
                 sub_qs = []
 
@@ -348,7 +411,14 @@ def build_deep_research_graph(
                 f"主要局限、争议或待核实缺口：{goal}",
             ]
 
-        return {"sub_questions": sub_qs, "round_no": 1, "visited_urls": [], "token_usage": usage}
+        return {
+            "sub_questions": sub_qs,
+            "search_queries": search_queries,
+            "focus_terms": focus_terms,
+            "round_no": 1,
+            "visited_urls": [],
+            "token_usage": usage,
+        }
 
     def confirm_plan_node(state: DeepResearchState) -> DeepResearchState:
         """独立的人机协同确认节点：恢复执行时绝不重复调用规划 LLM 浪费 Token。"""
@@ -377,7 +447,9 @@ def build_deep_research_graph(
 
         goal_text = str(state.get("research_goal") or "")
         sub_qs = list(state.get("sub_questions") or [])
-        topic_terms = _extract_topic_terms(goal_text, limit=10)
+        planned_queries = [str(q).strip() for q in (state.get("search_queries") or []) if str(q).strip()]
+        planned_focus = [str(t).strip() for t in (state.get("focus_terms") or []) if str(t).strip()]
+        topic_terms = list(dict.fromkeys([*planned_focus, *_extract_topic_terms(goal_text, limit=10)]))[:16]
 
         if round_no == 1:
             safe_seeds = _safe_public_urls(list(state.get("seed_urls") or []), limit=max_sources)
@@ -391,15 +463,24 @@ def build_deep_research_graph(
             use_api_search = search_cli.available() and len(candidates) < max_sources
             use_public_search = (not candidates) and (not use_api_search) and callable(getattr(search_cli, "search_public", None))
             if use_api_search or use_public_search:
-                queries = _build_clean_search_queries(goal_text, sub_qs)
+                queries = planned_queries[:4] if planned_queries else _build_clean_search_queries(goal_text, sub_qs)
                 scored_pool: list[tuple[float, int, str]] = []
                 pool_seen: set[str] = set(visited)
-                for q in queries:
-                    found_items = (
-                        search_cli.search(q, max_results=6)
+
+                def _run_search(q_str: str):
+                    return (
+                        search_cli.search(q_str, max_results=6)
                         if use_api_search
-                        else search_cli.search_public(q, max_results=6)
+                        else search_cli.search_public(q_str, max_results=6)
                     )
+
+                if len(queries) > 1:
+                    with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
+                        all_found = list(pool.map(_run_search, queries))
+                else:
+                    all_found = [_run_search(q) for q in queries]
+
+                for found_items in all_found:
                     for item in found_items:
                         if not item.url or item.url in pool_seen or is_low_value_search_url(item.url):
                             continue
@@ -409,8 +490,9 @@ def build_deep_research_graph(
                             topic_terms,
                             title=item.title,
                             url=item.url,
+                            goal=goal_text,
                         )
-                        # 有主题词时直接过滤完全无关的搜索结果（score == 0）
+                        # 有主题词时直接过滤完全无关或仅命中宽泛泛词（如 LLM 入门教程）的搜索结果
                         if topic_terms and score <= 0.0:
                             continue
                         scored_pool.append((score, matched, item.url))
@@ -455,6 +537,7 @@ def build_deep_research_graph(
                     "hop": int(item.get("hop") or 0),
                     "research_goal": str(state.get("research_goal") or ""),
                     "sub_questions": list(state.get("sub_questions") or []),
+                    "focus_terms": list(state.get("focus_terms") or []),
                 },
             )
             for item in pending
@@ -477,9 +560,11 @@ def build_deep_research_graph(
             cand_links = _safe_public_urls(list(fetched.get("links") or []), limit=8)
             excerpt = re.sub(r"\s+", " ", md).strip()[:500]
             blocked_reason = _detect_blocked_or_shell_page(title, md)
-            topic_text = " ".join([str(task.get("research_goal") or ""), *(str(q) for q in (task.get("sub_questions") or []))])
-            topic_terms = _extract_topic_terms(topic_text, limit=14)
-            rel_score, rel_matched = _score_relevance(md[:3000], topic_terms, title=title, url="")
+            goal_str = str(task.get("research_goal") or "")
+            topic_text = " ".join([goal_str, *(str(q) for q in (task.get("sub_questions") or []))])
+            planned_focus = [str(t).strip() for t in (task.get("focus_terms") or []) if str(t).strip()]
+            topic_terms = list(dict.fromkeys([*planned_focus, *_extract_topic_terms(topic_text, limit=14)]))[:18]
+            rel_score, rel_matched = _score_relevance(md[:4000], topic_terms, title=title, url="", goal=goal_str)
             # 对非用户手动指定的自动发现来源（hop > 0）执行跑题拦截：标题与正文必须真正命中主题词，不能仅靠 URL 擦边
             off_topic_reason = ""
             if not blocked_reason and int(task.get("hop") or 0) > 0 and topic_terms:

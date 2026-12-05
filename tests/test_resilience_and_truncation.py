@@ -407,7 +407,7 @@ class ResilienceAndTruncationTests(unittest.TestCase):
                     SearchResultItem("用户登录 - 某站点", "https://example.com/login", "请登录", "bing"),
                     SearchResultItem("今日美食菜谱推荐", "https://example.com/food-recipe", "红烧肉做法大全", "bing"),
                     SearchResultItem("LLM 幻觉控制与引用溯源最佳实践", "https://example.com/llm-citation-guide", "讲解 RAG 摘要可信度与引用溯源", "bing"),
-                    SearchResultItem("看似擦边但正文跑题的页面", "https://example.com/llm-clickbait", "LLM 广告", "bing"),
+                    SearchResultItem("看似擦边但正文跑题的页面", "https://example.com/llm-clickbait", "LLM 减少幻觉 广告", "bing"),
                 ]
 
         class _SimpleLLM:

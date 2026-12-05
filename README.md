@@ -423,14 +423,28 @@ data/ artifacts/ logs/   运行数据、产物和日志，部署时使用独立�
 - [知识库升级说明](docs/kb_upgrade_plan.md)
 - [SQLite 持久化与集成](docs/sqlite_integration.md)
 - [人工测试步骤](docs/manual_testing.md)
+- [知识库三路检索评测报告](docs/kb_retrieval_eval.md)
 - [部署与运维](docs/deployment.md)
 - [安全边界](docs/security.md)
 
 `docs/` 中带历史日期的报告和早期设计文档保留作过程记录；当前功能以本 README、上述专项说明及代码为准。
 
+## 知识库检索可证化基准
+
+基于 `samples/kb_eval_dataset.json`（15 篇核心领域文档 / 60 条「问题 - 必命中文档」样本）运行 `uv run python scripts/eval_kb_retrieval.py` 的离线确定性基准结果（详细分场景数据见 [知识库三路检索评测报告](docs/kb_retrieval_eval.md)）：
+
+| 检索路径 | Hit@1 | Hit@3 | Hit@5 | MRR@5 | 平均延迟 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `FTS5`（SQLite 全文词法） | 88.3% | 93.3% | 95.0% | 0.910 | 4.84 ms |
+| `VECTOR`（余弦向量） | 76.7% | 86.7% | 90.0% | 0.819 | 2.85 ms |
+| `RRF`（混合融合） | **90.0%** | **98.3%** | **100.0%** | **0.938** | 5.55 ms |
+
 ## 已知限制与排查
 
-- 使用单进程、单 Worker，避免多个进程重复调度。重启中断的任务会标记失败，可手动重试；取消在步骤边界生效，当前动作不会立即终止。
+- **执行模式与断点恢复**：默认 `EXECUTION_MODE=inline` 保持单进程单 Worker（便于开发与轻量部署）；生产需要重启不丢任务与多 API 进程时，可切换 `EXECUTION_MODE=queue` 并启用独立 Worker（`uv run python -m backend.worker` / `deploy/boxpilot-worker.service`），复用 SQLite WAL 队列租约与心跳自动回收超时 `RUNNING` 任务，并支持通过 `POST /workspaces/{id}/runs/{run_id}/resume` 从 LangGraph `SqliteSaver` checkpoint 断点续跑。
+- **取消边界说明**：已引入事件驱动的协作式取消（`TaskContext.check_cancelled()` 与 Agent `stream_operation` 50ms 级事件检查点），常规长循环与流式步骤在毫秒~秒级响应停止；若底层正处于单次外部同步 HTTP/沙箱阻塞调用中，则在该调用返回或超时前退出。
+- **事件循环与并发保护**：PDF 解析、大文件哈希与同步入库等 CPU 密集型操作已通过 `backend/async_offload.py` 有界线程池挪出 FastAPI 事件循环。
+- **自动化部署与备份**：生产发布优先使用 `deploy/deploy.sh`（自动数据备份 → 代码快照 → 停服更新 → `/health` 与前端资源一致性校验 → 失败自动回滚）及 `scripts/backup_boxpilot.sh`（基于 `sqlite3.Connection.backup()` 在线备份 + Chroma + 产物多份轮转）。
 - 网页检查是有限时间、有限范围的观测，不能替代完整业务端到端测试、真机测试或人工视觉复核。页面反爬、登录要求和网络波动会影响结果，应结合证据判断。
 - 沙箱网络出口可能导致仓库克隆、解释器或依赖安装失败；报告会保留原因，仓库体检应仅用于可信仓库及预设命令。
 - URL 检查限制内网目标与危险地址，文件与下载校验路径和产物登记；生产仍需沙箱隔离及网络访问控制，具体见安全文档。

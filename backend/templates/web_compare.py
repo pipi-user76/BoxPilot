@@ -35,9 +35,10 @@ COMPARE_SYSTEM = """你是严谨的对比分析助手，只依据已提供的来
 class WebCompareTemplate:
     name = "网页对比"
 
-    def __init__(self, sandbox: SandboxAdapter, llm=None, timeout_s: int | None = None) -> None:
+    def __init__(self, sandbox: SandboxAdapter, llm=None, timeout_s: int | None = None, *, fast_llm=None) -> None:
         self.sandbox = sandbox
         self.llm = llm if llm is not None else llm_client
+        self.fast_llm = fast_llm if fast_llm is not None else self.llm
         self.timeout_s = timeout_s
         self.steps = (
             StepDefinition("校验对比链接", self._validate),
@@ -283,7 +284,8 @@ class WebCompareTemplate:
                 "多页对比需要调用大模型做归纳分析，请先在 .env 配置 LLM_API_KEY 再重试。",
             )
 
-        # 未填对比维度时自动基于来源主题与用户关注点建议 4-5 个核心维度（无 LLM 时走默认维度）
+        fast_model = self.fast_llm if (self.fast_llm is not None and hasattr(self.fast_llm, "chat")) else self.llm
+        # 未填对比维度时自动基于来源主题与用户关注点建议 4-5 个核心维度（优先快模型）
         user_dims = context.params.get("dimensions")
         user_focus = str(context.params.get("focus") or context.params.get("goal") or "").strip()
         if not user_dims and pages:
@@ -291,13 +293,13 @@ class WebCompareTemplate:
                 titles_preview = "\n".join(f"[{p['index']}] {p['title']}" for p in pages[:8])
                 if user_focus:
                     titles_preview += f"\n\n用户重点要求：{user_focus[:300]}"
-                sug = self.llm.chat(
+                sug = fast_model.chat(
                     [
                         {"role": "system", "content": "请根据待对比页面主题和用户重点要求提炼 4-5 个最关键的横向对比维度，用中文顿号分隔输出一行，不要解释。"},
                         {"role": "user", "content": titles_preview},
                     ],
                     max_tokens=80,
-                    timeout=20,
+                    timeout=15,
                     retries=0,
                 )
                 auto_dims = [d.strip() for d in re.split(r"[、,，\n]+", (sug.text or "").strip()) if d.strip()][:6]
@@ -308,22 +310,33 @@ class WebCompareTemplate:
                 pass
 
         # 按维度选取有界片段，同时完整保留顺序正文直至上限（不再丢弃中间段落）。
-        blocks = []
-        matrix = []
+        excerpts: list[str] = []
         for page in pages:
             raw_source_text = page.get("visible_text") or page["markdown"]
             full_text = page["markdown"] if len(page["markdown"]) >= len(raw_source_text) * 0.75 else raw_source_text
             paragraphs = [p for p in re.split(r"\n\s*\n", full_text) if p.strip()]
             selected = [p for p in paragraphs if any(dim in p for dim in dims)]
             ordered_parts = list(dict.fromkeys([*selected, *paragraphs]))
-            excerpt = "\n\n".join(ordered_parts)[:7000]
-            dimensions = {}
-            if hasattr(self.llm, 'chat'):
+            joined = "\n\n".join(ordered_parts)
+            if len(joined) > 12_000:
+                cut = joined[:12_000].rfind("\n")
+                joined = joined[:cut].rstrip() if cut > 8000 else joined[:12_000]
+            excerpts.append(joined)
+
+        total_excerpt_chars = sum(len(ex) for ex in excerpts)
+        # 短文快路径：页面数 ≤ 4 且总正文 ≤ 10000 字时跳过逐页 LLM 抽卡，直接进入综合对比（省掉 N 次模型往返）
+        skip_per_page_cards = len(pages) <= 4 and total_excerpt_chars <= 10_000
+
+        def _extract_card(idx_page_excerpt: tuple[int, dict, str]) -> tuple[int, dict]:
+            idx, page, excerpt = idx_page_excerpt
+            context.check_cancelled()
+            dimensions: dict = {}
+            if not skip_per_page_cards and hasattr(fast_model, "chat"):
                 try:
-                    response = self.llm.chat([
+                    response = fast_model.chat([
                         {'role': 'system', 'content': '按给定维度从原文抽取事实，只输出 JSON 对象，每个维度为 {"summary":"简洁事实","quote":"原文连续摘录"}。未覆盖不填。不得推测。'},
                         {'role': 'user', 'content': '维度：' + '、'.join(dims) + '\n原文：' + excerpt},
-                    ], max_tokens=1400, timeout=25, retries=0)
+                    ], max_tokens=1200, timeout=20, retries=0)
                     raw = (response.text or '').strip().removeprefix('```json').removeprefix('```').removesuffix('```').strip()
                     parsed = json.loads(raw)
                     if isinstance(parsed, dict):
@@ -333,6 +346,23 @@ class WebCompareTemplate:
                                 dimensions[dim] = {'summary': fact['summary'][:500], 'quote': fact['quote'], 'verification': 'quote_located'}
                 except Exception:
                     logger.info('compare_source_card_unavailable', extra={'task_id': context.task_id, 'source': page['index']})
+            return idx, dimensions
+
+        card_by_idx: dict[int, dict] = {}
+        if skip_per_page_cards or len(pages) <= 1:
+            for idx, (page, excerpt) in enumerate(zip(pages, excerpts)):
+                _, dims_map = _extract_card((idx, page, excerpt))
+                card_by_idx[idx] = dims_map
+        else:
+            workers = max(1, min(4, len(pages)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for idx, dims_map in pool.map(_extract_card, [(i, p, ex) for i, (p, ex) in enumerate(zip(pages, excerpts))]):
+                    card_by_idx[idx] = dims_map
+
+        blocks = []
+        matrix = []
+        for idx, (page, excerpt) in enumerate(zip(pages, excerpts)):
+            dimensions = card_by_idx.get(idx, {})
             matrix.append({'source_index': page['index'], 'dimensions': dimensions})
             evidence = json.dumps(dimensions, ensure_ascii=False) if dimensions else excerpt
             blocks.append(f"[{page['index']}] {page['title']}（{page['url']}）\n{evidence}")

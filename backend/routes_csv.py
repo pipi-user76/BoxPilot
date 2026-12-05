@@ -8,6 +8,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Request, UploadFile, status
 
+from backend.async_offload import run_cpu_bound
 from backend.config import settings
 from backend.dedupe import build_dedupe_key
 from backend.models import TaskRecord, TaskStatus, TaskType, utc_now
@@ -59,7 +60,8 @@ async def create_csv_task(
         total_bytes += len(content)
         if total_bytes > settings.MAX_CSV_TOTAL_BYTES:
             raise _bad_request("CSV files exceed the 20 MB total limit", status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
-        prepared.append((original_name, content, hashlib.sha256(content).hexdigest()))
+        sha = await run_cpu_bound(lambda b: hashlib.sha256(b).hexdigest(), content)
+        prepared.append((original_name, content, sha))
 
     store = request.app.state.task_store
     artifact_store: ArtifactStore = request.app.state.artifact_store
@@ -84,7 +86,8 @@ async def create_csv_task(
                 "size_bytes": len(content),
             }
         )
-    task = store.create_task(
+    task = await run_cpu_bound(
+        store.create_task,
         TaskType.CSV_ANALYSIS,
         {
             "source_filename": prepared[0][0],
@@ -98,8 +101,11 @@ async def create_csv_task(
     if task.deduplicated:
         return task
     try:
-        for source, (_, content, _) in zip(sources, prepared):
-            artifact_store.write_bytes(task.id, source["artifact"], content, "text/csv")
+        def _persist_csvs() -> None:
+            for source, (_, content, _) in zip(sources, prepared):
+                artifact_store.write_bytes(task.id, source["artifact"], content, "text/csv")
+
+        await run_cpu_bound(_persist_csvs)
     except Exception as exc:
         store.start_task(task.id)
         store.finish_task(task.id, TaskStatus.FAILED, None, "INTERNAL_ERROR", str(exc))
@@ -108,5 +114,6 @@ async def create_csv_task(
             detail={"code": "INTERNAL_ERROR", "message": "failed to save uploaded CSV"},
         ) from exc
 
-    background_tasks.add_task(runner.run, task.id)
+    if settings.EXECUTION_MODE.strip().lower() != "queue":
+        background_tasks.add_task(runner.run, task.id)
     return task

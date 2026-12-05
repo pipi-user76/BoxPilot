@@ -1409,6 +1409,8 @@ class RepoCheckTemplate:
         """uv 命令的缓存、短 HTTP 超时、低并发防 OOM 与多源 Fallback 清单；不传 UV_EXTRA_INDEX_URL 防止单镜像异常拖死安装。"""
         parts: list[str] = [
             "UV_CACHE_DIR=/home/gem/.cache/uv",
+            "PIP_CACHE_DIR=/home/gem/.cache/pip",
+            "UV_LINK_MODE=copy",
             "UV_HTTP_TIMEOUT=20",
             "UV_CONCURRENT_DOWNLOADS=4",
         ]

@@ -162,15 +162,30 @@ class KnowledgeBridge:
             ).fetchone()
         auto_enabled = bool(row['auto_archive_pinned']) if row else False
         target_kb_id = str(row['auto_archive_kb_id'] or '') if row else ''
-        owned_ids = {k.id for k in self.kb.list(owner_id)}
-        if target_kb_id and target_kb_id not in owned_ids:
+        owned_kbs = {k.id: k for k in self.kb.list(owner_id)}
+        if target_kb_id and target_kb_id not in owned_kbs:
             target_kb_id = ''
         if not target_kb_id and kb_ids:
             target_kb_id = kb_ids[0]
+        bound_summaries = []
+        for kid in kb_ids:
+            kb_rec = owned_kbs.get(kid)
+            if kb_rec is None:
+                continue
+            try:
+                stale_cnt = sum(1 for t in self.topics(kid, owner_id) if t.get('needs_update'))
+            except Exception:  # noqa: BLE001
+                stale_cnt = 0
+            bound_summaries.append({
+                'id': kb_rec.id,
+                'name': kb_rec.name,
+                'stale_topic_count': stale_cnt,
+            })
         return {
             'kb_ids': kb_ids,
             'auto_archive_pinned': auto_enabled,
             'auto_archive_kb_id': target_kb_id,
+            'bound_kb_summaries': bound_summaries,
         }
 
     def update_binding_settings(
@@ -365,4 +380,85 @@ class KnowledgeBridge:
                 doc = self.kb.add_text(p['kb_id'], owner_id, title=art.filename, url=source, content=data.decode('utf-8') + '\n\n---\n来源快照：' + provenance)
             with self.store._connection(write=True) as db:
                 db.execute("UPDATE knowledge_archive_proposals SET status='committed', document_id=? WHERE id=?", (doc.id, proposal_id))
-            return {**p, 'status': 'committed', 'document_id': doc.id}
+            try:
+                affected_topics = [t['slug'] for t in self.topics(p['kb_id'], owner_id) if t.get('needs_update')]
+            except Exception:  # noqa: BLE001
+                affected_topics = []
+            return {**p, 'status': 'committed', 'document_id': doc.id, 'affected_topics': affected_topics}
+
+    def list_archive_proposals(self, workspace_id: str, owner_id: str) -> list[dict[str, Any]]:
+        """查询当前工作空间的产物归档状态，供工作台成果卡片展示已归档徽标。"""
+        self.workspace.require_workspace(workspace_id, owner_id)
+        kb_map = {k.id: k.name for k in self.kb.list(owner_id)}
+        with self.store._connection() as db:
+            rows = db.execute(
+                "SELECT id, workspace_id, kb_id, artifact_id, sha256, status, document_id "
+                "FROM knowledge_archive_proposals WHERE workspace_id=? AND owner_id=?",
+                (workspace_id, owner_id),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            if item['kb_id'] not in kb_map:
+                continue
+            item['kb_name'] = kb_map[item['kb_id']]
+            result.append(item)
+        return result
+
+    def linked_workspaces(self, kb_id: str, owner_id: str) -> dict[str, Any]:
+        """反向查询绑定了该知识库的工作台会话，以及由工作台沉淀入库文档的溯源映射。"""
+        self.kb.require(kb_id, owner_id)
+        all_ws = {w.id: w for w in self.workspace.store.list_workspaces(owner_id)}
+        with self.store._connection() as db:
+            bound_rows = db.execute(
+                "SELECT workspace_id FROM workspace_knowledge_bindings WHERE kb_id=?",
+                (kb_id,),
+            ).fetchall()
+            archive_rows = db.execute(
+                "SELECT id, workspace_id, artifact_id, document_id, status "
+                "FROM knowledge_archive_proposals WHERE kb_id=? AND owner_id=? AND status='committed' AND document_id IS NOT NULL",
+                (kb_id, owner_id),
+            ).fetchall()
+        workspaces = []
+        for r in bound_rows:
+            ws = all_ws.get(r['workspace_id'])
+            if ws is not None:
+                workspaces.append({
+                    'id': ws.id,
+                    'name': ws.name,
+                    'updated_at': ws.updated_at.isoformat() if hasattr(ws.updated_at, 'isoformat') else str(ws.updated_at),
+                })
+        workspaces.sort(key=lambda x: x['updated_at'], reverse=True)
+
+        archived_sources: dict[str, dict[str, Any]] = {}
+        for r in archive_rows:
+            ws = all_ws.get(r['workspace_id'])
+            archived_sources[str(r['document_id'])] = {
+                'proposal_id': r['id'],
+                'workspace_id': r['workspace_id'],
+                'workspace_name': ws.name if ws is not None else '已删除会话',
+                'workspace_exists': ws is not None,
+                'artifact_id': r['artifact_id'],
+            }
+        return {
+            'kb_id': kb_id,
+            'workspaces': workspaces,
+            'archived_sources': archived_sources,
+        }
+
+    def open_workspace_for_kb(self, kb_id: str, owner_id: str, name: str | None = None):
+        """一键从知识库拉起一个已自动绑定该知识库的工作台会话。"""
+        kb = self.kb.require(kb_id, owner_id)
+        base_name = (name or f'【知识库】{kb.name}').strip() or f'【知识库】{kb.name}'
+        unique_name = self.workspace.store.ensure_unique_workspace_name(owner_id, base_name)
+        created = self.workspace.create_workspace(
+            owner_id, unique_name, f'基于知识库「{kb.name}」发起的工作台会话'
+        )
+        merged_kbs = list(dict.fromkeys([kb.id, *self.default_kbs(owner_id)]))
+        self.update_binding_settings(
+            created.id,
+            owner_id,
+            kb_ids=merged_kbs,
+            auto_archive_kb_id=kb.id,
+        )
+        return created

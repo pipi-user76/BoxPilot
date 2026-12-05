@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
 import sqlite3
@@ -225,6 +225,7 @@ class SQLiteTaskStore:
         with self._connection(write=True) as db:
             version = db.execute('PRAGMA user_version').fetchone()[0]
             if version == SCHEMA_VERSION:
+                self._ensure_task_leases(db)
                 return
             if version == 1:
                 for statement in MIGRATION_V2:
@@ -632,6 +633,106 @@ class SQLiteTaskStore:
                  record.model_dump_json(), schedule_id),
             )
 
+    def _ensure_task_leases(self, db: sqlite3.Connection) -> None:
+        """轻量任务队列租约表（复用 SQLite WAL，支持 API 与独立 Worker 分离及崩溃回收）。"""
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS task_leases (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                worker_id TEXT NOT NULL,
+                claimed_at TEXT NOT NULL,
+                heartbeat_at TEXT NOT NULL
+            )"""
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS task_leases_hb_idx ON task_leases(heartbeat_at)")
+
+    def claim_next_pending_task(self, worker_id: str) -> TaskRecord | None:
+        """在写事务中原子领取最早一条未加租约的 PENDING 任务。"""
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        with self._connection(write=True) as db:
+            self._ensure_task_leases(db)
+            row = db.execute(
+                "SELECT t.* FROM tasks t "
+                "LEFT JOIN task_leases l ON l.task_id = t.id "
+                "WHERE t.status = 'PENDING' AND l.task_id IS NULL "
+                "ORDER BY t.created_at ASC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            db.execute(
+                "INSERT INTO task_leases (task_id, worker_id, claimed_at, heartbeat_at) VALUES (?,?,?,?)",
+                (row["id"], worker_id, now, now),
+            )
+            return self._task_models(db, [row])[0]
+
+    def heartbeat_task(self, task_id: str, worker_id: str) -> bool:
+        """刷新当前 Worker 持有的任务心跳时间戳。"""
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        with self._connection(write=True) as db:
+            self._ensure_task_leases(db)
+            cur = db.execute(
+                "UPDATE task_leases SET heartbeat_at = ? WHERE task_id = ? AND worker_id = ?",
+                (now, task_id, worker_id),
+            )
+            return cur.rowcount > 0
+
+    def release_lease(self, task_id: str) -> None:
+        """任务结束后释放队列租约。"""
+        with self._connection(write=True) as db:
+            self._ensure_task_leases(db)
+            db.execute("DELETE FROM task_leases WHERE task_id = ?", (task_id,))
+
+    def reclaim_stale_tasks(self, stale_seconds: int = 90) -> list[str]:
+        """回收心跳超时或无租约的孤儿 RUNNING/PENDING 任务，重新入队等待 Worker 续跑。"""
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(1, stale_seconds))).isoformat(
+            timespec="microseconds"
+        )
+        reclaimed: list[str] = []
+        with self._connection(write=True) as db:
+            self._ensure_task_leases(db)
+            # 1) 清理已终态任务的残留租约
+            db.execute(
+                "DELETE FROM task_leases WHERE task_id IN "
+                "(SELECT id FROM tasks WHERE status IN ('SUCCESS','FAILED','TIMEOUT','CANCELLED'))"
+            )
+            # 2) 找出心跳超时或无租约的 RUNNING 任务，重置为 PENDING 重新入队
+            stale_running = db.execute(
+                "SELECT t.id, t.payload FROM tasks t "
+                "LEFT JOIN task_leases l ON l.task_id = t.id "
+                "WHERE t.status = 'RUNNING' AND (l.task_id IS NULL OR l.heartbeat_at < ?)",
+                (cutoff,),
+            ).fetchall()
+            for row in stale_running:
+                task_id = row["id"]
+                record = TaskRecord.model_validate_json(row["payload"])
+                updated = record.model_copy(
+                    update={
+                        "status": TaskStatus.PENDING,
+                        "attempt": record.attempt + 1,
+                        "started_at": None,
+                        "finished_at": None,
+                        "error_code": None,
+                        "error_message": None,
+                    }
+                )
+                db.execute("DELETE FROM steps WHERE task_id = ?", (task_id,))
+                db.execute("DELETE FROM task_leases WHERE task_id = ?", (task_id,))
+                db.execute(
+                    "UPDATE tasks SET status = ?, payload = ? WHERE id = ?",
+                    (TaskStatus.PENDING.value, updated.model_dump_json(), task_id),
+                )
+                reclaimed.append(task_id)
+            # 3) 清理已超时的 PENDING 租约，让新 Worker 可重新领取
+            stale_pending = db.execute(
+                "SELECT l.task_id FROM task_leases l "
+                "JOIN tasks t ON t.id = l.task_id "
+                "WHERE t.status = 'PENDING' AND l.heartbeat_at < ?",
+                (cutoff,),
+            ).fetchall()
+            for row in stale_pending:
+                db.execute("DELETE FROM task_leases WHERE task_id = ?", (row["task_id"],))
+                reclaimed.append(row["task_id"])
+        return reclaimed
+
     def recover_interrupted(self):
         """Called at single-worker startup; unfinished operations can be retried manually."""
         with self._connection() as db:
@@ -982,7 +1083,18 @@ class SQLiteTaskStore:
         self, kb_id: str, query: str, limit: int = 20,
         document_ids: list[str] | None = None, kinds: list[str] | None = None,
     ) -> list[dict]:
-        tokens = [token for token in __import__("re").findall(r"\w+", query) if len(token) > 1][:8]
+        raw_tokens = [token for token in __import__("re").findall(r"\w+", query) if len(token) > 1]
+        tokens: list[str] = []
+        for token in raw_tokens:
+            if token not in tokens:
+                tokens.append(token)
+            # 对无空格的中文长片段补充 2-gram 词元，提升 FTS5 / 词法回退在中文问句下的召回率
+            if __import__("re").fullmatch(r"[\u4e00-\u9fff]{4,}", token):
+                for idx in range(0, min(len(token) - 1, 10)):
+                    bg = token[idx:idx + 2]
+                    if bg not in tokens:
+                        tokens.append(bg)
+        tokens = tokens[:12]
         if not tokens:
             return []
         filters = ["c.kb_id = ?"]

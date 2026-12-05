@@ -6,10 +6,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from backend.storage import ArtifactSpec, ArtifactStore
+
+
+class TaskCancelledError(RuntimeError):
+    """协作式取消检查点触发时抛出，供调度器立即中止当前步骤并清理状态。"""
 
 
 class StepExecutionError(RuntimeError):
@@ -35,11 +41,27 @@ class StepExecutionError(RuntimeError):
 
 @dataclass(frozen=True)
 class TaskContext:
-    """模板执行上下文；只暴露任务 ID、参数和产物存储。"""
+    """模板执行上下文；只暴露任务 ID、参数、产物存储与协作式取消事件。"""
     task_id: str
     params: dict[str, Any]
     artifact_store: ArtifactStore
     state: dict[str, Any] = field(default_factory=dict)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+    def is_cancelled(self) -> bool:
+        """检查是否收到取消信号（毫秒级无锁读取）。"""
+        return self.cancel_event.is_set()
+
+    def check_cancelled(self) -> None:
+        """协作式取消检查点：若已请求取消则立即抛出 TaskCancelledError。"""
+        if self.cancel_event.is_set():
+            raise TaskCancelledError("任务已收到协作式取消信号")
+
+    async def async_checkpoint(self, async_event: asyncio.Event | None = None) -> None:
+        """异步循环内的协作式取消检查点（每 N 次迭代调用一次，让出事件循环并检查取消）。"""
+        if self.cancel_event.is_set() or (async_event is not None and async_event.is_set()):
+            raise TaskCancelledError("任务已收到协作式取消信号")
+        await asyncio.sleep(0)
 
 
 @dataclass(frozen=True)

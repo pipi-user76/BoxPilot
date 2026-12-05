@@ -120,6 +120,28 @@ def _count_words(markdown: str) -> int:
     return len(_CJK.findall(plain)) + len(_WORD.findall(plain))
 
 
+def _slice_markdown_for_llm(text: str, limit: int = 32_000) -> str:
+    """按段落/换行边界为模型准备正文：未超限直接全文送入；超限时保留前 75% + 后 25%，绝不在单词中间腰斩。"""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    head_budget = int(limit * 0.75)
+    tail_budget = max(500, limit - head_budget - 80)
+
+    head_raw = cleaned[:head_budget]
+    cut_head = max(head_raw.rfind("\n\n"), head_raw.rfind("\n"))
+    head = head_raw[:cut_head].rstrip() if cut_head > int(head_budget * 0.6) else head_raw.rstrip()
+
+    tail_raw = cleaned[-tail_budget:]
+    cut_tail = tail_raw.find("\n\n")
+    if cut_tail == -1 or cut_tail > int(tail_budget * 0.4):
+        cut_tail = tail_raw.find("\n")
+    tail = tail_raw[cut_tail:].lstrip() if 0 <= cut_tail <= int(tail_budget * 0.4) else tail_raw.lstrip()
+
+    omitted = max(0, len(cleaned) - len(head) - len(tail))
+    return f"{head}\n\n[...原文较长，中段省略约 {omitted} 字符，以下保留文末内容...]\n\n{tail}"
+
+
 def _brief_text(markdown: str, limit: int = 180) -> str:
     """从正文抽取前两句话，作为模型导读失败时的可读摘要。"""
     plain = re.sub(r"```.*?```", " ", markdown, flags=re.S)
@@ -248,7 +270,7 @@ class WebDigestTemplate:
         if settings.WEB_LIGHTWEIGHT_FETCH and isinstance(self.sandbox, SandboxAdapter):
             from backend.web_fetch import fetch_public_html
 
-            light = fetch_public_html(target_url, timeout_s=settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS)
+            light = fetch_public_html(target_url, timeout_s=min(10, settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS))
             if light.get("ssrf_blocked"):
                 raise StepExecutionError("VALIDATION_ERROR", str(light.get("reason") or "URL 被安全策略拦截"))
             if light.get("ok"):
@@ -520,7 +542,7 @@ class WebDigestTemplate:
             if settings.WEB_LIGHTWEIGHT_FETCH and isinstance(self.sandbox, SandboxAdapter):
                 from backend.web_fetch import fetch_public_html
 
-                light = fetch_public_html(target_url, timeout_s=settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS)
+                light = fetch_public_html(target_url, timeout_s=min(10, settings.WEB_LIGHTWEIGHT_TIMEOUT_SECONDS))
                 if light.get("ok"):
                     md = _clean_stub_markdown(str(light.get("markdown") or ""))
                     if md:
@@ -606,21 +628,32 @@ class WebDigestTemplate:
         if context.state.get("skip_screenshot"):
             context.state.update(screenshot_spec=None, full_page=False)
             return StepOutcome(output="已通过备用通道获取正文，跳过浏览器整页截图")
-        """保存整页截图，页面较长时也能在预览中看到完整内容；轻量直连模式下沙箱浏览器不可达时优雅跳过截图。"""
+        """保存整页截图，页面较长时也能在预览中看到完整内容；整页截图失败时自动回退首屏截图。"""
         task_dir = context.artifact_store.ensure_task_dir(context.task_id)
         screenshot_path = task_dir / "screenshot.png"
+        full_page_used = True
         if context.state.get("lightweight_fetched"):
-            # 轻量直连已快速完成正文提取，截图仅设 10 秒快速尝试，失败立即跳过不拖慢交付
-            nav = self.sandbox.navigate(context.state["url"], timeout_s=min(10, self.timeout_s))
+            # 轻量直连已完成正文提取，给沙箱浏览器留足渲染时间（最多 25s，避免 GitHub 等站点 10s 即误超时）
+            nav_timeout = min(25, max(15, int(self.timeout_s or 25)))
+            nav = self.sandbox.navigate(context.state["url"], timeout_s=nav_timeout)
             if not nav.get("success"):
                 context.state.update(screenshot_spec=None, full_page=False)
-                return StepOutcome(output="直连抓取已完成正文提取，沙箱浏览器暂无法访问目标站，已跳过整页截图")
+                err_msg = str(((nav.get("error") or {}).get("message")) or "")[:120]
+                detail = f"（{err_msg}）" if err_msg else ""
+                return StepOutcome(output=f"直连抓取已完成正文提取，沙箱浏览器暂无法访问目标站{detail}，已跳过整页截图")
             result = self.sandbox.take_screenshot(screenshot_path, full_page=True)
+            if not result.get("success"):
+                # 超长页面整页截图可能超内存或超时，自动回退首屏截图以保障截图产物交付
+                full_page_used = False
+                result = self.sandbox.take_screenshot(screenshot_path, full_page=False)
             if not result.get("success"):
                 context.state.update(screenshot_spec=None, full_page=False)
                 return StepOutcome(output="直连抓取已完成正文提取，截图服务暂不可用，已跳过整页截图")
         else:
             result = self.sandbox.take_screenshot(screenshot_path, full_page=True)
+            if not result.get("success"):
+                full_page_used = False
+                result = self.sandbox.take_screenshot(screenshot_path, full_page=False)
             if not result["success"]:
                 error = result["error"]
                 raise StepExecutionError(error["code"], error["message"])
@@ -629,9 +662,10 @@ class WebDigestTemplate:
             content_type="image/png",
             size_bytes=screenshot_path.stat().st_size,
         )
-        context.state.update(screenshot_spec=spec, full_page=True)
+        context.state.update(screenshot_spec=spec, full_page=full_page_used)
         size_kb = max(1, round(spec.size_bytes / 1024))
-        return StepOutcome(output=f"整页截图已保存，大小约 {size_kb} KB", artifacts=[spec])
+        label = "整页截图" if full_page_used else "首屏截图（整页截图回退）"
+        return StepOutcome(output=f"{label}已保存，大小约 {size_kb} KB", artifacts=[spec])
 
     def _goal_instruction(self, context: TaskContext) -> str:
         raw = str(context.params.get("goal") or "").strip()
@@ -780,15 +814,16 @@ class WebDigestTemplate:
             else:
                 try:
                     _chat_fn = getattr(self.llm, "chat_complete", None) or self.llm.chat
+                    reading_body = _slice_markdown_for_llm(markdown, 32_000)
                     result = _chat_fn(
                         [
                             {"role": "system", "content": READING_SYSTEM},
                             {
                                 "role": "user",
-                                "content": f"阅读目标：{goal}\n\n正文（最多 10000 字）：\n{markdown[:10000]}",
+                                "content": f"阅读目标：{goal}\n\n正文：\n{reading_body}",
                             },
                         ],
-                        max_tokens=2200,
+                        max_tokens=2800,
                     )
                     reading = self._header(context, words, "目标精读") + result.text.strip() + "\n"
                     spec = context.artifact_store.write_bytes(
@@ -812,6 +847,7 @@ class WebDigestTemplate:
         else:
             try:
                 _chat_fn = getattr(self.llm, "chat_complete", None) or self.llm.chat
+                digest_body = _slice_markdown_for_llm(markdown, 32_000)
                 try:
                     intro = _chat_fn(
                         [
@@ -821,12 +857,12 @@ class WebDigestTemplate:
                                 "content": (
                                     f"页面标题：{context.state['title'] or '未获取'}\n"
                                     f"页面地址：{context.state['url']}\n\n"
-                                    f"正文（最多 12000 字）：\n{markdown[:12000]}"
+                                    f"正文：\n{digest_body}"
                                 ),
                             },
                         ],
-                        max_tokens=1800,
-                        timeout=45,
+                        max_tokens=2800,
+                        timeout=75,
                         retries=1,
                     )
                 except TypeError:
@@ -839,11 +875,11 @@ class WebDigestTemplate:
                                 "content": (
                                     f"页面标题：{context.state['title'] or '未获取'}\n"
                                     f"页面地址：{context.state['url']}\n\n"
-                                    f"正文（最多 12000 字）：\n{markdown[:12000]}"
+                                    f"正文：\n{digest_body}"
                                 ),
                             },
                         ],
-                        max_tokens=1800,
+                        max_tokens=2800,
                     )
                 lines = intro.text.strip().splitlines()
                 if lines and re.match(r"^标题[：:]", lines[0].strip()):

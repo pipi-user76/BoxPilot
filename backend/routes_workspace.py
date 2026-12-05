@@ -9,6 +9,7 @@ from fastapi import APIRouter, File, Query, Request, Response, UploadFile, statu
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from backend.agent.service import AgentService
+from backend.async_offload import run_cpu_bound
 from backend.config import settings
 from backend.skills.registry import SkillRegistry
 from backend.workspace.models import (
@@ -85,6 +86,14 @@ def update_knowledge_bindings(workspace_id: str, payload: KnowledgeBindingsUpdat
             auto_archive_pinned=payload.auto_archive_pinned,
             auto_archive_kb_id=payload.auto_archive_kb_id,
         )
+    except (WorkspaceError, KnowledgeBaseError) as exc:
+        return _err(exc)
+
+
+@router.get('/workspaces/{workspace_id}/archive-proposals')
+def list_archive_proposals(workspace_id: str, request: Request):
+    try:
+        return request.app.state.knowledge_bridge.list_archive_proposals(workspace_id, _uid(request))
     except (WorkspaceError, KnowledgeBaseError) as exc:
         return _err(exc)
 
@@ -264,7 +273,9 @@ async def upload_resource(workspace_id: str, request: Request, file: UploadFile 
     ws = _ws(request)
     data = await file.read()
     try:
-        return ws.upload_file(workspace_id, _uid(request), file.filename or "upload.txt", data)
+        return await run_cpu_bound(
+            ws.upload_file, workspace_id, _uid(request), file.filename or "upload.txt", data
+        )
     except WorkspaceError as exc:
         return _err(exc)
 
@@ -496,6 +507,9 @@ def cancel_run(workspace_id: str, run_id: str, request: Request):
         ok = ws.store.request_cancel(workspace_id, run_id)
         if not ok:
             raise WorkspaceError("RUN_NOT_FOUND", "运行记录不存在", 404)
+        agent = getattr(request.app.state, "agent_service", None)
+        if agent is not None and hasattr(agent, "signal_cancel"):
+            agent.signal_cancel(run_id)
         return {"cancelled": True, "run_id": run_id}
     except WorkspaceError as exc:
         return _err(exc)
@@ -665,5 +679,16 @@ def get_run_checkpoint(workspace_id: str, run_id: str, request: Request):
             "status": cv.get("status", ""),
             "soft_budget_triggered": bool(cv.get("soft_budget_triggered")),
         }
+    except WorkspaceError as exc:
+        return _err(exc)
+
+
+@router.post("/workspaces/{workspace_id}/runs/{run_id}/resume", response_model=AgentRunRecord)
+def resume_run_checkpoint(workspace_id: str, run_id: str, request: Request, model_tier: str = "auto"):
+    """从 LangGraph SqliteSaver 断点恢复中断或取消的 Agent 运行。"""
+    try:
+        return _agent(request).resume_run_from_checkpoint(
+            workspace_id, _uid(request), run_id, model_tier=model_tier
+        )
     except WorkspaceError as exc:
         return _err(exc)

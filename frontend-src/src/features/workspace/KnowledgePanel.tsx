@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { kbApi, workspaceApi } from '../../api';
 import { apiRequest } from '../../api/client';
-import type { KnowledgeBaseRecord } from '../../types';
+import type { BoundKbSummary, KnowledgeBaseRecord } from '../../types';
 
 export interface ArchiveTargetItem {
   id: string;
@@ -27,6 +27,7 @@ export function KnowledgePanel({
 }) {
   const [kbs, setKbs] = useState<KnowledgeBaseRecord[]>([]);
   const [bound, setBound] = useState<string[]>([]);
+  const [boundSummaries, setBoundSummaries] = useState<BoundKbSummary[]>([]);
   const [defaultKbs, setDefaultKbs] = useState<string[]>([]);
   const [autoArchivePinned, setAutoArchivePinned] = useState(false);
   const [autoArchiveKbId, setAutoArchiveKbId] = useState('');
@@ -59,6 +60,9 @@ export function KnowledgePanel({
         const defIds = Array.isArray(defaults?.kb_ids) ? defaults.kb_ids : [];
         setKbs(kbList);
         setBound(kbIds);
+        setBoundSummaries(
+          Array.isArray(binding?.bound_kb_summaries) ? binding.bound_kb_summaries : [],
+        );
         setDefaultKbs(defIds);
         setAutoArchivePinned(Boolean(binding?.auto_archive_pinned));
         setAutoArchiveKbId(binding?.auto_archive_kb_id || kbIds[0] || '');
@@ -111,6 +115,7 @@ export function KnowledgePanel({
     await perform(async () => {
       let okCount = 0;
       const errors: string[] = [];
+      const affectedTopics = new Set<string>();
       for (const id of ids) {
         try {
           const proposal = await apiRequest<{ id: string; status: string }>(
@@ -121,7 +126,13 @@ export function KnowledgePanel({
             },
           );
           if (proposal.status !== 'committed') {
-            await apiRequest(`/archive-proposals/${proposal.id}/commit`, { method: 'POST' });
+            const committed = await apiRequest<{ affected_topics?: string[] }>(
+              `/archive-proposals/${proposal.id}/commit`,
+              { method: 'POST' },
+            );
+            for (const slug of committed?.affected_topics || []) {
+              affectedTopics.add(slug);
+            }
           }
           okCount += 1;
         } catch (err) {
@@ -129,12 +140,16 @@ export function KnowledgePanel({
         }
       }
       setSavedCount(okCount);
+      const topicHint =
+        affectedTopics.size > 0
+          ? ` 专题 ${Array.from(affectedTopics).join('、')} 有新资料待复核更新。`
+          : '';
       if (errors.length && okCount === 0) {
         setNotice(errors[0]);
       } else if (errors.length) {
-        setNotice(`已保存 ${okCount} 份，${errors.length} 份跳过（${errors[0]}）`);
+        setNotice(`已保存 ${okCount} 份，${errors.length} 份跳过（${errors[0]}）${topicHint}`);
       } else {
-        setNotice(`已成功保存 ${okCount} 份文档到所选知识库，成为独立知识副本。`);
+        setNotice(`已成功保存 ${okCount} 份文档到所选知识库，成为独立知识副本。${topicHint}`);
         onDone?.();
       }
     });
@@ -306,6 +321,15 @@ export function KnowledgePanel({
                   </select>
                 )}
               </div>
+              {boundSummaries.some((s) => s.stale_topic_count > 0) && (
+                <p className="kb-stale-topics-hint" style={{ fontSize: '12px', marginTop: '6px' }}>
+                  {boundSummaries
+                    .filter((s) => s.stale_topic_count > 0)
+                    .map((s) => `「${s.name}」有 ${s.stale_topic_count} 个专题待复核更新`)
+                    .join('；')}
+                  ，可前往知识库页审核增量差异。
+                </p>
+              )}
             </>
           )}
           {notice && <p className="kb-archive-done" role="status">{notice}</p>}

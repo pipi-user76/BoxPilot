@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -118,6 +119,29 @@ class AgentService:
         self.strong_llm = strong_llm
         self.fast_llm = fast_llm
         self.checkpointer = checkpointer
+        self._cancel_lock = threading.Lock()
+        self._cancel_events: dict[str, threading.Event] = {}
+
+    def signal_cancel(self, run_id: str) -> None:
+        """立即触发进程内协作式取消事件，毫秒级唤醒等待中的流式操作与检查点。"""
+        with self._cancel_lock:
+            ev = self._cancel_events.setdefault(run_id, threading.Event())
+            ev.set()
+
+    def _get_cancel_event(self, run_id: str) -> threading.Event:
+        with self._cancel_lock:
+            return self._cancel_events.setdefault(run_id, threading.Event())
+
+    def _clear_cancel_event(self, run_id: str) -> None:
+        with self._cancel_lock:
+            self._cancel_events.pop(run_id, None)
+
+    def _is_run_cancelled(self, run_id: str) -> bool:
+        with self._cancel_lock:
+            ev = self._cancel_events.get(run_id)
+            if ev is not None and ev.is_set():
+                return True
+        return self.workspace.store.is_cancel_requested(run_id)
 
     def _bound_knowledge(self, workspace_id: str, owner_id: str) -> set[str]:
         if self.tools.kb_service is None:
@@ -309,7 +333,8 @@ class AgentService:
                 for event_type, payload in stream_operation(
                     lambda wf=wf_args: self.tools.execute('execute_workflow', wf, ctx),
                     progress_events,
-                    is_cancelled=lambda: self.workspace.store.is_cancel_requested(run.id),
+                    is_cancelled=lambda: self._is_run_cancelled(run.id),
+                    cancel_event=self._get_cancel_event(run.id),
                 ):
                     if event_type == '_result':
                         outcome = payload
@@ -356,7 +381,8 @@ class AgentService:
                         for event_type, payload in stream_operation(
                             lambda wf=fb_args: self.tools.execute('execute_workflow', wf, ctx),
                             progress_events,
-                            is_cancelled=lambda: self.workspace.store.is_cancel_requested(run.id),
+                            is_cancelled=lambda: self._is_run_cancelled(run.id),
+                    cancel_event=self._get_cancel_event(run.id),
                         ):
                             if event_type == '_result':
                                 fb_outcome = payload
@@ -641,7 +667,7 @@ class AgentService:
                 ctx=ctx,
                 compact_fn=_compact_messages_for_llm,
                 call_llm_fn=lambda c, m, t: self._call_llm(c, m, tools=t),
-                is_cancelled_fn=lambda: self.workspace.store.is_cancel_requested(run.id),
+                is_cancelled_fn=lambda: self._is_run_cancelled(run.id),
                 emit_fn=_buf_emit,
                 fallback_summary_fn=self._fallback_summary,
                 soft_steps=soft_steps,
@@ -677,7 +703,8 @@ class AgentService:
                 for event_type, payload in stream_operation(
                     execute_graph,
                     emitted_buf,
-                    is_cancelled=lambda: self.workspace.store.is_cancel_requested(run.id),
+                    is_cancelled=lambda: self._is_run_cancelled(run.id),
+                    cancel_event=self._get_cancel_event(run.id),
                 ):
                     if event_type == '_result':
                         final_state = payload
@@ -1505,3 +1532,147 @@ class AgentService:
             locs = "、".join(f"{e['filename']}({e['locator']})" for e in ctx.evidences[:5])
             return f"已检索并核查了以下资料证据：{locs}，但未能从模型获得完整文本总结，建议缩小问题范围或重试。"
         return "已完成工作空间资料核查，但当前资料中没有足够信息直接回答该问题。"
+
+    def recover_interrupted_runs(self) -> list[dict[str, Any]]:
+        """启动时扫描因进程崩溃/重启遗留在 running/queued 状态的 Agent 运行记录，标记可从 checkpoint 恢复。"""
+        recovered: list[dict[str, Any]] = []
+        with self.workspace.store._connection(write=True) as db:
+            rows = db.execute(
+                "SELECT id, workspace_id, owner_id, status FROM agent_runs WHERE status IN ('running', 'queued')"
+            ).fetchall()
+        for row in rows:
+            run_id = row["id"]
+            ws_id = row["workspace_id"]
+            cp_state = self.checkpointer.get_checkpoint_state(run_id) if self.checkpointer is not None else None
+            has_cp = cp_state is not None and bool((cp_state.get("channel_values") or {}).get("messages"))
+            msg = (
+                "服务重启中断了本次分析，已保留 LangGraph 执行断点，可调用恢复接口从断点继续。"
+                if has_cp
+                else "服务重启中断了本次分析，请重新发起或继续执行。"
+            )
+            self.workspace.store.finish_run(
+                run_id,
+                status="failed",
+                answer="",
+                activated_skills=[],
+                steps_used=int((cp_state.get("channel_values") or {}).get("steps_used", 0)) if has_cp else 0,
+                soft_budget_triggered=bool((cp_state.get("channel_values") or {}).get("soft_budget_triggered", False)) if has_cp else False,
+                model_used=str((cp_state.get("channel_values") or {}).get("model_used") or "") if has_cp else "",
+                token_usage=dict((cp_state.get("channel_values") or {}).get("usage_total") or {}) if has_cp else {},
+                evidences=[],
+                error_code="SERVICE_RESTARTED_RESUMABLE" if has_cp else "SERVICE_RESTARTED",
+                error_message=msg,
+            )
+            recovered.append({
+                "run_id": run_id,
+                "workspace_id": ws_id,
+                "has_checkpoint": has_cp,
+            })
+        return recovered
+
+    def resume_run_from_checkpoint(
+        self,
+        workspace_id: str,
+        owner_id: str,
+        run_id: str,
+        *,
+        model_tier: str = "auto",
+    ) -> AgentRunRecord:
+        """从 LangGraph SqliteSaver 保存的 checkpoint 断点续跑中断或取消的 Agent 运行。"""
+        self.workspace.require_workspace(workspace_id, owner_id)
+        run = self.workspace.store.get_run(workspace_id, run_id, include_events=False)
+        if run is None or run.owner_id != owner_id:
+            raise WorkspaceError("RUN_NOT_FOUND", "运行记录不存在或无权恢复", 404)
+        if run.status == "running":
+            raise WorkspaceError("RUN_IN_PROGRESS", "该运行正在进行中，无需恢复", 409)
+        if self.checkpointer is None:
+            raise WorkspaceError("CHECKPOINT_UNAVAILABLE", "未启用 LangGraph Checkpointer，无法断点恢复", 503)
+
+        cp_state = self.checkpointer.get_checkpoint_state(run_id)
+        if cp_state is None:
+            raise WorkspaceError("CHECKPOINT_NOT_FOUND", "该运行没有可用的执行断点记录", 404)
+        cv = cp_state.get("channel_values") or {}
+        saved_messages = list(cv.get("messages") or [])
+        if not saved_messages:
+            raise WorkspaceError("CHECKPOINT_EMPTY", "断点上下文为空，无法恢复", 409)
+
+        matched_skill = run.activated_skills[0] if run.activated_skills else None
+        llm = self._select_llm(model_tier, matched_skill, run.question)
+        with self.workspace.store._connection(write=True) as db:
+            db.execute(
+                "UPDATE agent_runs SET status='running', cancel_requested=0, error_code=NULL, error_message=NULL, finished_at=NULL WHERE id=?",
+                (run_id,),
+            )
+        self._clear_cancel_event(run_id)
+        ctx = ToolRunContext(
+            workspace_id=workspace_id,
+            run_id=run_id,
+            owner_id=owner_id,
+            allowed_kb_ids=self._bound_knowledge(workspace_id, owner_id),
+        )
+        soft_steps = max(2, int(getattr(settings, "AGENT_SOFT_STEPS", 8)))
+        hard_steps = max(soft_steps + 1, int(getattr(settings, "AGENT_HARD_STEPS", 10)))
+        token_budget = max(10_000, int(getattr(settings, "AGENT_MAX_TOKEN_BUDGET", 80_000)))
+        started_at = time.monotonic()
+
+        seq_box = [0]
+
+        def _noop_emit(event: str, data: dict[str, Any]) -> None:
+            seq_box[0] += 1
+            self.workspace.store.add_event(run_id, seq_box[0], event, data)
+
+        graph = build_workspace_graph(
+            llm=llm,
+            tool_gateway=self.tools,
+            ctx=ctx,
+            compact_fn=_compact_messages_for_llm,
+            call_llm_fn=lambda c, m, t: self._call_llm(c, m, tools=t),
+            is_cancelled_fn=lambda: self._is_run_cancelled(run_id),
+            emit_fn=_noop_emit,
+            fallback_summary_fn=self._fallback_summary,
+            soft_steps=soft_steps,
+            hard_steps=hard_steps,
+            token_budget=token_budget,
+            started_at=started_at,
+            checkpointer=self.checkpointer.get_saver(),
+        )
+        # 复用已有 checkpoint 中的对话上下文、步数与用量，从上次中断处继续推理
+        resume_state: dict[str, Any] = {
+            "messages": saved_messages,
+            "steps_used": int(cv.get("steps_used") or 0),
+            "soft_budget_triggered": bool(cv.get("soft_budget_triggered") or False),
+            "seen_signatures": dict(cv.get("seen_signatures") or {}),
+            "pending_tool_calls": [],
+            "usage_total": dict(cv.get("usage_total") or {}),
+            "model_used": str(cv.get("model_used") or getattr(llm, "model", "")),
+            "final_answer": "",
+            "status": "running",
+            "error_code": None,
+            "error_message": None,
+        }
+        try:
+            final_state = graph.invoke(
+                resume_state,
+                config={"configurable": {"thread_id": run_id}, "recursion_limit": hard_steps * 4 + 10},
+            )
+            self._auto_publish_work_files(ctx)
+            final_status = str(final_state.get("status") or "succeeded")
+            final_answer = str(final_state.get("final_answer") or "").strip() or self._fallback_summary(ctx)
+            self.workspace.store.finish_run(
+                run_id,
+                status=final_status,
+                answer=final_answer,
+                activated_skills=list(ctx.activated_skills),
+                steps_used=int(final_state.get("steps_used") or 0),
+                soft_budget_triggered=bool(final_state.get("soft_budget_triggered") or False),
+                model_used=str(final_state.get("model_used") or getattr(llm, "model", "")),
+                token_usage=dict(final_state.get("usage_total") or {}),
+                evidences=ctx.evidences,
+                error_code=final_state.get("error_code"),
+                error_message=final_state.get("error_message"),
+            )
+        finally:
+            self._clear_cancel_event(run_id)
+        resumed = self.workspace.store.get_run(workspace_id, run_id, include_events=True)
+        assert resumed is not None
+        return resumed
