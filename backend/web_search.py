@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import html
 import json
@@ -10,6 +12,7 @@ from typing import Any, Protocol
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 
 from backend.config import settings
 from backend.validation import validate_public_url
@@ -96,6 +99,25 @@ def _unwrap_ddg_href(href: str) -> str:
         target = (qs.get("uddg") or [""])[0]
         if target:
             return urllib.parse.unquote(target)
+    return raw
+
+
+def _unwrap_bing_href(href: str) -> str:
+    """解码 Bing 搜索结果中的 /ck/a?...&u=a1<base64> 跳转链接，还原真实目标 URL。"""
+    raw = html.unescape((href or "").strip())
+    parsed = urllib.parse.urlparse(raw)
+    if "bing.com" in (parsed.hostname or "").lower() and parsed.path.startswith("/ck/"):
+        qs = urllib.parse.parse_qs(parsed.query)
+        encoded = (qs.get("u") or [""])[0]
+        if encoded.startswith("a1") and len(encoded) > 4:
+            payload = encoded[2:]
+            payload += "=" * (-len(payload) % 4)
+            try:
+                decoded = base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8", errors="ignore").strip()
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+            except Exception:  # noqa: BLE001
+                pass
     return raw
 
 
@@ -191,21 +213,76 @@ class PluggableSearchProvider:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
     def _search_public_fallback(self, query: str, limit: int) -> list[SearchResultItem]:
-        """免密钥公网检索：依次尝试 DuckDuckGo HTML、Bing 搜索与 Wikipedia OpenSearch。"""
-        items: list[SearchResultItem] = []
-        for fn in (self._search_duckduckgo_html, self._search_bing_html, self._search_wikipedia):
-            if len(items) >= limit:
-                break
+        """免密钥公网检索：并发调用多个开放检索通道（Bing 解码、DuckDuckGo、HN Algolia、arXiv、Wikipedia 全文），6 秒快速收敛。"""
+        has_ascii_words = bool(re.search(r"[A-Za-z]{2,}", query))
+        engines: list[Any] = [
+            self._search_bing_html,
+            self._search_duckduckgo_html,
+            self._search_wikipedia,
+        ]
+        if has_ascii_words:
+            engines.insert(0, self._search_hackernews)
+            engines.insert(1, self._search_arxiv)
+
+        per_engine = max(3, min(6, limit))
+
+        def _call(fn) -> list[SearchResultItem]:
             try:
-                found = fn(query, limit - len(items))
-                items.extend(found)
+                return fn(query, per_engine)
             except Exception:  # noqa: BLE001
+                return []
+
+        items: list[SearchResultItem] = []
+        with ThreadPoolExecutor(max_workers=len(engines)) as pool:
+            for batch in pool.map(_call, engines):
+                items.extend(batch)
+                if len(items) >= limit * 2:
+                    break
+        return items[: limit * 2]
+
+    def _search_hackernews(self, query: str, limit: int) -> list[SearchResultItem]:
+        """Hacker News Algolia 官方免密钥检索 API：精准召回工程博客、技术评测与开源实践。"""
+        qs = urllib.parse.urlencode({"query": query[:120], "tags": "story", "hitsPerPage": str(max(4, limit * 2))})
+        raw = self._get_text(f"https://hn.algolia.com/api/v1/search?{qs}", timeout=min(self.timeout_s, 6))
+        data = json.loads(raw)
+        results: list[SearchResultItem] = []
+        for hit in data.get("hits") or []:
+            url = str(hit.get("url") or "").strip()
+            title = str(hit.get("title") or "").strip()[:160]
+            if not url.startswith(("http://", "https://")) or not title:
                 continue
-        return items
+            points = hit.get("points") or 0
+            comments = hit.get("num_comments") or 0
+            snippet = f"Hacker News 讨论（{points} 赞 / {comments} 评论）：{title}"
+            results.append(SearchResultItem(title=title, url=url, snippet=snippet, source="hackernews"))
+            if len(results) >= limit:
+                break
+        return results
+
+    def _search_arxiv(self, query: str, limit: int) -> list[SearchResultItem]:
+        """arXiv 官方免密钥检索 API：精准召回英文技术/算法研究论文。"""
+        ascii_terms = [t for t in re.findall(r"[A-Za-z][A-Za-z0-9_\-]{1,24}", query) if len(t) >= 2][:4]
+        if not ascii_terms:
+            return []
+        expr = " AND ".join(f"all:{t}" for t in ascii_terms)
+        qs = urllib.parse.urlencode({"search_query": expr, "max_results": str(max(3, limit)), "sortBy": "relevance"})
+        raw = self._get_text(f"https://export.arxiv.org/api/query?{qs}", timeout=min(self.timeout_s, 7))
+        root = ET.fromstring(raw)
+        ns = {"a": "http://www.w3.org/2005/Atom"}
+        results: list[SearchResultItem] = []
+        for entry in root.findall("a:entry", ns):
+            url = (entry.findtext("a:id", "", ns) or "").strip().replace("http://", "https://")
+            title = re.sub(r"\s+", " ", entry.findtext("a:title", "", ns) or "").strip()[:160]
+            summary = re.sub(r"\s+", " ", entry.findtext("a:summary", "", ns) or "").strip()[:320]
+            if url.startswith("https://") and title:
+                results.append(SearchResultItem(title=title, url=url, snippet=summary, source="arxiv"))
+            if len(results) >= limit:
+                break
+        return results
 
     def _search_duckduckgo_html(self, query: str, limit: int) -> list[SearchResultItem]:
         qs = urllib.parse.urlencode({"q": query})
-        body = self._get_text(f"https://html.duckduckgo.com/html/?{qs}", timeout=min(self.timeout_s, 10))
+        body = self._get_text(f"https://html.duckduckgo.com/html/?{qs}", timeout=min(self.timeout_s, 6))
         pattern = re.compile(
             r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
             re.I | re.S,
@@ -223,55 +300,53 @@ class PluggableSearchProvider:
         return results
 
     def _search_bing_html(self, query: str, limit: int) -> list[SearchResultItem]:
-        qs = urllib.parse.urlencode({"q": query, "count": str(limit + 2)})
-        body = self._get_text(f"https://www.bing.com/search?{qs}", timeout=min(self.timeout_s, 10))
+        qs = urllib.parse.urlencode({"q": query, "count": str(limit + 4)})
+        body = self._get_text(f"https://www.bing.com/search?{qs}", timeout=min(self.timeout_s, 6))
         results: list[SearchResultItem] = []
         for block in re.findall(r'<li[^>]+class="b_algo"[^>]*>(.*?)</li>', body, re.I | re.S):
             m = re.search(r'<h2[^>]*>.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.I | re.S)
             if not m:
                 continue
-            url = html.unescape(m.group(1).strip())
+            url = _unwrap_bing_href(m.group(1))
             title = _strip_tags(m.group(2))[:160]
             snip_m = re.search(r"<p[^>]*>(.*?)</p>", block, re.I | re.S)
             snippet = _strip_tags(snip_m.group(1))[:320] if snip_m else ""
-            if url.startswith(("http://", "https://")) and title:
+            if url.startswith(("http://", "https://")) and title and "bing.com/ck/" not in url.lower():
                 results.append(SearchResultItem(title=title, url=url, snippet=snippet, source="bing"))
             if len(results) >= limit:
                 break
         return results
 
     def _search_wikipedia(self, query: str, limit: int) -> list[SearchResultItem]:
+        """使用规范 Bot User-Agent 与 list=search 全文检索接口，避免 429 与前缀匹配空结果。"""
         has_cjk = bool(re.search(r"[\u4e00-\u9fff]", query))
         hosts = ["zh.wikipedia.org", "en.wikipedia.org"] if has_cjk else ["en.wikipedia.org", "zh.wikipedia.org"]
+        wiki_headers = {"User-Agent": "BoxPilotResearch/3.4 (https://github.com/pipi-user76/BoxPilot)"}
         results: list[SearchResultItem] = []
         for host in hosts:
             if len(results) >= limit:
                 break
             qs = urllib.parse.urlencode(
                 {
-                    "action": "opensearch",
-                    "search": query[:100],
-                    "limit": str(min(4, limit - len(results))),
-                    "namespace": "0",
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": query[:100],
+                    "srlimit": str(min(4, limit - len(results))),
                     "format": "json",
                 }
             )
             try:
-                raw = self._get_text(f"https://{host}/w/api.php?{qs}", timeout=min(self.timeout_s, 8))
+                raw = self._get_text(f"https://{host}/w/api.php?{qs}", headers=wiki_headers, timeout=min(self.timeout_s, 6))
                 parsed = json.loads(raw)
-                if not isinstance(parsed, list) or len(parsed) < 4:
-                    continue
-                titles, descs, urls = parsed[1], parsed[2], parsed[3]
-                for t, d, u in zip(titles, descs, urls):
-                    if isinstance(u, str) and u.startswith(("http://", "https://")):
-                        results.append(
-                            SearchResultItem(
-                                title=str(t or "")[:160],
-                                url=u.strip(),
-                                snippet=str(d or "")[:320],
-                                source="wikipedia",
-                            )
-                        )
+                hits = (parsed.get("query") or {}).get("search") or []
+                for item in hits:
+                    title = str(item.get("title") or "").strip()[:160]
+                    if not title:
+                        continue
+                    slug = urllib.parse.quote(title.replace(" ", "_"))
+                    url = f"https://{host}/wiki/{slug}"
+                    snippet = _strip_tags(str(item.get("snippet") or ""))[:320]
+                    results.append(SearchResultItem(title=title, url=url, snippet=snippet, source="wikipedia"))
             except Exception:  # noqa: BLE001
                 continue
         return results

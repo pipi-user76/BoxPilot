@@ -470,10 +470,17 @@ def build_deep_research_graph(
                     candidates.append({"url": u, "hop": 0})
                     visited.add(u)
 
-            # 若配置了外部搜索 API 且仍有配额，自动补充候选来源；
-            # 若用户未填任何种子 URL 且未配置商业 API，启用免密钥内置公网搜索兜底（全量过 url_guard）
-            use_api_search = search_cli.available() and len(candidates) < max_sources
-            use_public_search = (not candidates) and (not use_api_search) and callable(getattr(search_cli, "search_public", None))
+            # 只要已有种子未填满 max_sources 且允许外扩（无种子或 max_hops >= 1），
+            # 无论是否配置商业搜索 API，都自动联网检索补充高相关来源（全量过 url_guard）
+            max_hops = max(0, min(settings.DEEP_RESEARCH_MAX_HOPS, int(state.get("max_hops") if state.get("max_hops") is not None else settings.DEEP_RESEARCH_MAX_HOPS)))
+            allow_expand = (not candidates) or (max_hops >= 1)
+            use_api_search = allow_expand and search_cli.available() and len(candidates) < max_sources
+            use_public_search = (
+                allow_expand
+                and (len(candidates) < max_sources)
+                and (not use_api_search)
+                and callable(getattr(search_cli, "search_public", None))
+            )
             if use_api_search or use_public_search:
                 queries = planned_queries[:4] if planned_queries else _build_clean_search_queries(goal_text, sub_qs)
                 scored_pool: list[tuple[float, int, str]] = []
@@ -516,9 +523,10 @@ def build_deep_research_graph(
                     candidates.append({"url": url, "hop": 1})
                     visited.add(url)
         else:
-            # 第 2 轮（受控有界拓展，严格 ≤ max_hops 且总来源 ≤ max_sources，仅保留与主题相关的非噪声链接）
-            max_hops = max(0, min(settings.DEEP_RESEARCH_MAX_HOPS, int(state.get("max_hops") or settings.DEEP_RESEARCH_MAX_HOPS)))
-            remaining = max(0, max_sources - len(state.get("fetched_sources") or []))
+            # 第 2 轮（受控有界拓展：站内高相关扩链 + 缺口定向补搜双轨，严格 ≤ max_hops 且有效来源 ≤ max_sources）
+            max_hops = max(0, min(settings.DEEP_RESEARCH_MAX_HOPS, int(state.get("max_hops") if state.get("max_hops") is not None else settings.DEEP_RESEARCH_MAX_HOPS)))
+            ok_count = sum(1 for s in (state.get("fetched_sources") or []) if s.get("ok"))
+            remaining = max(0, max_sources - ok_count)
             if remaining > 0 and max_hops >= 1:
                 next_urls: list[str] = []
                 for src in state.get("fetched_sources") or []:
@@ -534,6 +542,41 @@ def build_deep_research_graph(
                 for _score, u in scored_links[:remaining]:
                     candidates.append({"url": u, "hop": round_no - 1})
                     visited.add(u)
+
+                # 若站内扩链仍未补足缺口，使用子问题关键词开展 1 轮定向补搜
+                if len(candidates) < remaining:
+                    use_api_r2 = search_cli.available()
+                    use_pub_r2 = (not use_api_r2) and callable(getattr(search_cli, "search_public", None))
+                    if use_api_r2 or use_pub_r2:
+                        r2_queries = _build_clean_search_queries(goal_text, sub_qs[1:] or sub_qs)[:2]
+                        r2_pool: list[tuple[float, int, str]] = []
+                        r2_seen: set[str] = set(visited)
+                        for q_str in r2_queries:
+                            items = (
+                                search_cli.search(q_str, max_results=6)
+                                if use_api_r2
+                                else search_cli.search_public(q_str, max_results=6)
+                            )
+                            for item in items:
+                                if not item.url or item.url in r2_seen or is_low_value_search_url(item.url):
+                                    continue
+                                r2_seen.add(item.url)
+                                sc, mc = _score_relevance(
+                                    item.snippet,
+                                    topic_terms,
+                                    title=item.title,
+                                    url=item.url,
+                                    goal=goal_text,
+                                )
+                                if topic_terms and sc <= 0.0:
+                                    continue
+                                r2_pool.append((sc, mc, item.url))
+                        r2_pool.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                        for _sc, _mc, url in r2_pool:
+                            if len(candidates) >= remaining:
+                                break
+                            candidates.append({"url": url, "hop": round_no - 1})
+                            visited.add(url)
 
         return {"pending_urls": candidates, "visited_urls": sorted(visited)}
 
@@ -613,20 +656,22 @@ def build_deep_research_graph(
         max_sources = max(1, min(settings.DEEP_RESEARCH_MAX_SOURCES, int(state.get("max_sources") or settings.DEEP_RESEARCH_MAX_SOURCES)))
         round_no = int(state.get("round_no") or 1)
         gaps: list[str] = []
+        target_min = min(4, max_sources)
         if not sources:
             gaps.append("未成功获取到任何可解析的公网来源正文")
-        elif len(sources) < 2 and round_no == 1 and len(sources) < max_sources:
-            gaps.append("有效来源数量偏少（<2 篇），建议沿候选链接开展 1 轮有界拓展交叉验证")
+        elif len(sources) < target_min and round_no == 1:
+            gaps.append(f"有效来源数量偏少（{len(sources)}/{target_min} 篇），将开展第 2 轮有界拓展与定向补搜")
         return {"gaps": gaps, "round_no": round_no + 1, "pending_urls": []}
 
     def route_after_gaps(state: DeepResearchState) -> str:
         round_no = int(state.get("round_no") or 2)
-        max_hops = max(0, min(settings.DEEP_RESEARCH_MAX_HOPS, int(state.get("max_hops") or settings.DEEP_RESEARCH_MAX_HOPS)))
+        max_hops = max(0, min(settings.DEEP_RESEARCH_MAX_HOPS, int(state.get("max_hops") if state.get("max_hops") is not None else settings.DEEP_RESEARCH_MAX_HOPS)))
         max_sources = max(1, min(settings.DEEP_RESEARCH_MAX_SOURCES, int(state.get("max_sources") or settings.DEEP_RESEARCH_MAX_SOURCES)))
         sources = [s for s in (state.get("fetched_sources") or []) if s.get("ok")]
         has_links = any(s.get("candidate_links") for s in sources)
+        can_search = search_cli.available() or callable(getattr(search_cli, "search_public", None))
         # 严格软预算：最多 2 轮采集，且不能超过 max_sources 和 max_hops
-        if round_no <= 2 and max_hops >= 1 and len(sources) < max_sources and has_links and state.get("gaps"):
+        if round_no <= 2 and max_hops >= 1 and len(sources) < max_sources and (has_links or can_search) and state.get("gaps"):
             return "discover_sources_node"
         return "synthesize_report_node"
 

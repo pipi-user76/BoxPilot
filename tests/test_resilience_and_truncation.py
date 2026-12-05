@@ -452,6 +452,82 @@ class ResilienceAndTruncationTests(unittest.TestCase):
         failed = [s for s in out["all_attempted_sources"] if not s.get("ok")]
         self.assertTrue(any("OFF_TOPIC" in str(s.get("error") or "") for s in failed))
 
+    def test_deep_research_still_searches_web_when_seed_urls_are_provided(self) -> None:
+        from backend.agent.graphs.deep_research_graph import run_deep_research_graph
+        from backend.web_search import SearchResultItem, _unwrap_bing_href
+        import base64
+
+        # 1) Bing 跳转链接 Base64 解码
+        real_url = "https://arxiv.org/abs/2405.02228"
+        b64 = base64.urlsafe_b64encode(real_url.encode("utf-8")).decode("ascii").rstrip("=")
+        self.assertEqual(_unwrap_bing_href(f"https://www.bing.com/ck/a?!&&u=a1{b64}&ntb=1"), real_url)
+
+        # 2) 用户给了 1 个种子 URL，max_sources=4，仍应通过 search_public 补充其他高相关来源
+        class _PublicOnlySearch:
+            def __init__(self) -> None:
+                self.called = 0
+
+            def available(self) -> bool:
+                return False
+
+            def search_public(self, query: str, *, max_results: int = 6):
+                self.called += 1
+                return [
+                    SearchResultItem(
+                        "FACTUM: Citation Hallucination Detection in RAG",
+                        "https://arxiv.org/abs/2601.05866",
+                        "Mechanism for RAG hallucination control and citation attribution.",
+                        "arxiv",
+                    ),
+                ]
+
+        class _SimpleLLM:
+            def available(self) -> bool:
+                return True
+
+            def chat(self, messages, **kwargs):
+                return ChatResult(text='{"sub_questions":["如何减少RAG幻觉"],"search_queries":["RAG citation hallucination"],"focus_terms":["citation","hallucination","幻觉","引用溯源"]}')
+
+        search_cli = _PublicOnlySearch()
+
+        def _fake_fetch(url: str):
+            return {
+                "ok": True,
+                "url": url,
+                "title": f"RAG citation hallucination guide ({url})",
+                "markdown": "本文详细探讨 RAG 系统中 hallucination 幻觉控制与 citation 引用溯源方法。" * 4,
+                "links": [],
+            }
+
+        out = run_deep_research_graph(
+            research_goal="RAG 减少幻觉与引用溯源方案",
+            seed_urls=["https://example.com/user-seed"],
+            strong_llm=_SimpleLLM(),
+            fast_llm=_SimpleLLM(),
+            fetch_url_fn=_fake_fetch,
+            search_provider=search_cli,
+            max_hops=1,
+            max_sources=4,
+        )
+        self.assertGreaterEqual(search_cli.called, 1)
+        urls = {s["url"] for s in out["sources"]}
+        self.assertIn("https://example.com/user-seed", urls)
+        self.assertIn("https://arxiv.org/abs/2601.05866", urls)
+
+        # 3) planner 对齐 deepresearch / 技术选型 触发 web-deep-research Skill
+        plan = build_execution_plan(
+            question="帮我做一次 deepresearch：RAG 减少幻觉与引用溯源技术选型",
+            cards=[],
+            matched_skill_name=None,
+            csv_names=[],
+            supported_types={"WEB_DIGEST", "WEB_COMPARE", "REPO_CHECK", "WEB_ACCEPTANCE"},
+            already_profiled_csv=False,
+        )
+        self.assertEqual(len(plan.workflows), 1)
+        self.assertEqual(plan.workflows[0].task_type, "WEB_DIGEST")
+        self.assertEqual(plan.workflows[0].params.get("mode"), "deep_research")
+        self.assertEqual(plan.workflows[0].skill, "web-deep-research")
+
 
 if __name__ == "__main__":
     unittest.main()
