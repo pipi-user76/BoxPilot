@@ -457,6 +457,204 @@ def _deterministic_fallback_wiki(
     )
 
 
+_MERMAID_BLOCK_RE = re.compile(r"```mermaid[ \t]*\r?\n(.*?)```", re.S | re.I)
+_FAKE_FOOTER_RE = re.compile(
+    r"(?im)^\s*(?:---\s*\r?\n)?\*?\s*generated\s+by\s+[^\r\n]+\*?\s*$"
+)
+_META_REVISION_LINE_RE = re.compile(
+    r"(?im)^[^\r\n]*(?:上一稿|本稿已删除|本次已删除|本次修正说明)[^\r\n]*$"
+)
+_FORBIDDEN_MERMAID_RE = re.compile(r"(?:^|\n)\s*click\b|%%\{|javascript:|https?://|<script\b", re.I)
+_UNQUOTED_RECT_NODE_RE = re.compile(r"(\b[A-Za-z][A-Za-z0-9_]*)\[([^\]\"\r\n]+)\]")
+
+
+def _strip_mermaid_fence(block: str) -> str:
+    s = (block or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```mermaid[ \t]*\r?\n", "", s, flags=re.I)
+        s = re.sub(r"\r?\n```[ \t]*$", "", s)
+    return s.strip()
+
+
+def _sanitize_mermaid_flowchart(body: str, project_name: str, repo_map: dict[str, Any]) -> str:
+    """清洗并校验 Mermaid flowchart/graph 块：消除中文弯引号、倒置 subgraph 与未引号特殊字符，严重损坏时回退确定性架构图。"""
+    fallback = _strip_mermaid_fence(_build_repo_flowchart(project_name, repo_map))
+    raw = (body or "").replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'").strip()
+    if not raw or len(raw) > 15000 or _FORBIDDEN_MERMAID_RE.search(raw):
+        return fallback
+
+    lines_out: list[str] = []
+    sg_idx = 0
+    sg_open = 0
+    sg_close = 0
+    has_edge = False
+
+    def _fix_rect_node(m: re.Match[str]) -> str:
+        nid = m.group(1)
+        label = m.group(2).strip()
+        # 保留圆柱节点 [(...)]、圆角 ([...]) 等合法形状
+        if label.startswith("(") and label.endswith(")"):
+            return m.group(0)
+        cleaned = label.replace("`", "").replace('"', "'")
+        cleaned = re.sub(r"<br\s*/?>", "<br/>", cleaned, flags=re.I)
+        if any(ch in cleaned for ch in ("/", "*", ":", "(", ")", ",", "<", ">", "·", "—")):
+            return f'{nid}["{cleaned}"]'
+        return f"{nid}[{cleaned}]"
+
+    for raw_line in raw.splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if not stripped:
+            lines_out.append("")
+            continue
+        indent = line[: len(line) - len(line.lstrip())]
+        if re.match(r"^subgraph\b", stripped, re.I):
+            sg_idx += 1
+            sg_open += 1
+            rest = stripped[len("subgraph") :].strip()
+            # 处理倒置写法：subgraph "前端层" [Frontend]
+            m_inv = re.match(r'^"([^"]+)"\s*\[([^\]]+)\]$', rest)
+            m_std = re.match(r'^([A-Za-z][A-Za-z0-9_]*)\s*\[\s*"?([^"\]]+)"?\s*\]$', rest)
+            if m_inv:
+                title = _mm_label(f"{m_inv.group(1)} · {m_inv.group(2)}", 36)
+                lines_out.append(f'{indent}subgraph S{sg_idx}["{title}"]')
+            elif m_std:
+                title = _mm_label(m_std.group(2), 36)
+                lines_out.append(f'{indent}subgraph {m_std.group(1)}["{title}"]')
+            else:
+                title = _mm_label(rest.strip('"'), 36)
+                lines_out.append(f'{indent}subgraph S{sg_idx}["{title}"]')
+            continue
+        if stripped == "end":
+            sg_close += 1
+            lines_out.append(f"{indent}end")
+            continue
+        cleaned_line = stripped.replace("`", "")
+        cleaned_line = re.sub(r"<br\s*/?>", "<br/>", cleaned_line, flags=re.I)
+        cleaned_line = _UNQUOTED_RECT_NODE_RE.sub(_fix_rect_node, cleaned_line)
+        if any(op in cleaned_line for op in ("-->", "---", "-.->", "==>")):
+            has_edge = True
+        lines_out.append(f"{indent}{cleaned_line}")
+
+    if sg_open != sg_close or not has_edge:
+        return fallback
+    return "\n".join(lines_out).strip()
+
+
+def _sanitize_mermaid_mindmap(body: str, project_name: str, repo_map: dict[str, Any]) -> str:
+    """清洗并校验 Mermaid mindmap 块：去除节点中的反引号与长路径，确保可被 ECharts 思维导图稳定解析。"""
+    fallback = _strip_mermaid_fence(_build_repo_mindmap(project_name, repo_map))
+    raw = (body or "").replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'").strip()
+    if not raw:
+        return fallback
+    raw_lines = [ln.rstrip() for ln in raw.splitlines() if ln.strip()]
+    if not raw_lines or not re.match(r"^mindmap\b", raw_lines[0].strip(), re.I):
+        return fallback
+
+    cleaned_lines = ["mindmap"]
+    has_root = False
+    child_count = 0
+    for ln in raw_lines[1:]:
+        indent = ln[: len(ln) - len(ln.lstrip())]
+        txt = ln.strip()
+        if not has_root and re.match(r"^root\s*\(", txt, re.I):
+            has_root = True
+            cleaned_lines.append(f"  {txt.replace('`', '')}")
+            continue
+        # 去除节点内夹带的反引号与代码路径，保留简洁业务名称
+        txt = re.sub(r"`[^`]+`", "", txt)
+        txt = re.sub(r"\b(?:[A-Za-z0-9_.\-]+/)+[A-Za-z0-9_.\-*]+\b", "", txt)
+        txt = " ".join(txt.split()).strip(" ·—-:,，：")
+        if not txt:
+            continue
+        child_count += 1
+        safe_indent = indent if len(indent) >= 4 else "    "
+        cleaned_lines.append(f"{safe_indent}{txt[:36]}")
+
+    if not has_root or child_count < 3 or child_count > 40:
+        return fallback
+    return "\n".join(cleaned_lines)
+
+
+def _normalize_wiki_markdown(
+    markdown: str,
+    *,
+    repo_url: str,
+    project_name: str,
+    test_status: str,
+    test_message: str,
+    repo_map: dict[str, Any],
+) -> str:
+    """对模型产出的架构导读执行确定性标准化后处理：闭合围栏、清理脏元文本、规范 Mermaid 与补齐残缺章节。"""
+    md = _unwrap_markdown_fence(markdown)
+    if not md:
+        return ""
+
+    # 1. 移除伪造生成器署名与泄漏的“上一稿修正说明”过程性语句
+    md = _FAKE_FOOTER_RE.sub("", md)
+    md = _META_REVISION_LINE_RE.sub("", md)
+    # 清理移除行后产生的连续多余空行或孤立分隔线
+    md = re.sub(r"\n{3,}", "\n\n", md).strip()
+
+    # 2. 闭合因截断产生的奇数代码围栏，并清理尾部被腰斩的残缺表格行
+    fence_count = len(re.findall(r"(?m)^```", md))
+    if fence_count % 2 == 1:
+        md = md.rstrip() + "\n```"
+    lines = md.splitlines()
+    while lines:
+        last = lines[-1].strip()
+        if last.startswith("|") and not last.endswith("|"):
+            lines.pop()
+            continue
+        break
+    md = "\n".join(lines).strip()
+
+    # 3. 规范一级标题
+    if not re.match(r"^#\s+", md):
+        md = f"# {project_name or '代码仓库'} 项目架构导读\n\n{md}"
+
+    # 4. 规范所有 Mermaid 代码块（损坏自动回退为确定性图表）
+    has_mindmap = False
+    has_flowchart = False
+
+    def _replace_mermaid(m: re.Match[str]) -> str:
+        nonlocal has_mindmap, has_flowchart
+        inner = (m.group(1) or "").strip()
+        first_line = inner.splitlines()[0].strip().lower() if inner else ""
+        if first_line.startswith("mindmap"):
+            has_mindmap = True
+            fixed = _sanitize_mermaid_mindmap(inner, project_name, repo_map)
+            return f"```mermaid\n{fixed}\n```"
+        if first_line.startswith(("flowchart", "graph ")):
+            has_flowchart = True
+            fixed = _sanitize_mermaid_flowchart(inner, project_name, repo_map)
+            return f"```mermaid\n{fixed}\n```"
+        return m.group(0)
+
+    md = _MERMAID_BLOCK_RE.sub(_replace_mermaid, md)
+
+    # 5. 确保至少包含合法的思维导图与分层架构图
+    if (repo_map or {}).get("total_files", 0) > 0:
+        if not has_mindmap:
+            mm = _build_repo_mindmap(project_name, repo_map)
+            md = f"{md}\n\n## 附：项目全景思维导图\n\n{mm}"
+        if not has_flowchart:
+            fc = _build_repo_flowchart(project_name, repo_map)
+            md = f"{md}\n\n## 附：系统分层架构图\n\n{fc}"
+
+    # 6. 若因极端截断缺失核心收尾章节（第五章体检联动），确定性补全以保证交付文档结构完整
+    if not re.search(r"(?m)^##\s*(?:五|5)[、.\s]", md):
+        md = (
+            md.rstrip()
+            + "\n\n## 五、本次体检联动与风险提示\n\n"
+            + f"- **仓库地址**：{repo_url}\n"
+            + f"- **确定性体检结论**：`{test_status}` — {test_message}\n"
+            + "- **说明**：以上体检结论由沙箱确定性执行结果直接生成，未做改写；如需排查测试明细请对照 `check-report.md` 与 `test.log`。\n"
+        )
+
+    return md.strip() + "\n"
+
+
 def run_repo_wiki_graph(
     *,
     repo_url: str,
@@ -499,11 +697,22 @@ def run_repo_wiki_graph(
         if tools:
             max_out = 1600
             req_timeout = min(35, max(20, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 120))))
-        else:
-            max_out = max(4096, int(getattr(settings, "AGENT_MAX_OUTPUT_TOKENS", 8192)))
-            req_timeout = min(90, max(45, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 120))))
+            if hasattr(client, "chat_with_tools"):
+                return client.chat_with_tools(msgs, tools=tools, max_tokens=max_out, timeout=req_timeout)
+            return client.chat(msgs, max_tokens=max_out, timeout=req_timeout)
+        max_out = max(4096, int(getattr(settings, "AGENT_MAX_OUTPUT_TOKENS", 8192)))
+        req_timeout = min(90, max(45, int(getattr(settings, "LLM_TIMEOUT_SECONDS", 120))))
+        # 最终写作阶段优先使用带截断自愈续写的 chat_complete，杜绝长文档中途腰斩
+        if hasattr(client, "chat_complete"):
+            return client.chat_complete(
+                msgs,
+                max_tokens=max_out,
+                timeout=req_timeout,
+                max_continuations=2,
+                continuation_tokens=2048,
+            )
         if hasattr(client, "chat_with_tools"):
-            return client.chat_with_tools(msgs, tools=tools, max_tokens=max_out, timeout=req_timeout)
+            return client.chat_with_tools(msgs, tools=None, max_tokens=max_out, timeout=req_timeout)
         return client.chat(msgs, max_tokens=max_out, timeout=req_timeout)
 
     def init_trace_node(state: RepoWikiState) -> RepoWikiState:
@@ -618,19 +827,33 @@ def run_repo_wiki_graph(
         if prev_cite.get("invalid"):
             bad_list = json.dumps(prev_cite["invalid"], ensure_ascii=False)
             retry_note = (
-                f"\n\n【重要修正要求】上一稿存在以下不存在或越界的文件/行号引用，必须删除或修正为 repo-map.json 中的真实路径与有效行号：\n{bad_list}"
+                "\n\n【重要修正要求】请静默修正或删除以下不存在/越界的文件或行号引用，只保留静态骨架中的真实路径与有效行号：\n"
+                f"{bad_list}\n"
+                "严禁在输出正文中提及“上一稿”“本次修正”“已删除”等修订过程说明，也不要把被删除的无效路径再次写入正文。"
             )
 
+        proj_title = state.get("project_name") or "代码仓库"
         prompt = (
             "请基于以下「确定性静态骨架」和「有界 ReAct 真实源码追踪笔记」，"
-            "撰写一份通俗易懂、高信息密度且可视化的中文项目架构导读（DeepWiki 风格，Markdown 格式）。\n"
-            "必须严格包含以下 5 个章节：\n"
-            "## 一、项目全景思维导图与核心定位（用 2-3 句话讲清项目定位；附 1 张精简的 ```mermaid mindmap``` 思维导图——仅 3-4 个一级分支、总数不超过 18 个简短中文节点，禁止把长文件路径堆进思维导图；再附 1 张使用 `subgraph` 分层的 ```mermaid flowchart TD``` 模块架构图）\n"
-            "## 二、整体如何启动与运行（从入口到核心请求/任务主链路）\n"
-            "## 三、核心模块职责、通信与数据流转（按业务领域用 Markdown 表格聚合说明，严禁机械堆砌文件名清单或罗列 `__init__.py`、大段原始目录树）\n"
-            "## 四、二次开发与新增功能修改指南（按常见扩展场景明确列出应修改的 2-4 个真实文件）\n"
-            "## 五、本次体检联动与风险提示（严格引用原始体检结论，绝不篡改）\n\n"
-            "强约束：所有代码文件路径与行号必须用反引号包裹（例如 `backend/main.py:L1-L40`），且必须真实存在于静态骨架中；未核实细节请明示“待核查”。不要把 repo-map.json 放进反引号。\n"
+            "撰写一份标准、清晰、高信息密度的中文项目架构导读（Markdown 格式，直接输出正文，不要输出外层代码块或开场白）。\n\n"
+            "### 文档结构规范（严格按以下标题组织，禁止把括号内的写作说明抄进标题中）\n"
+            f"- 一级标题固定为：`# {proj_title} 项目架构导读`\n"
+            "- `## 一、项目定位与全景架构`\n"
+            "  - 用 2-3 句话讲清项目定位与核心架构特征；\n"
+            "  - 附 1 张精简的 ```mermaid mindmap``` 思维导图（3-4 个一级分支、总数不超过 18 个简短中文节点，节点内禁止出现反引号或文件路径）；\n"
+            "  - 附 1 张 ```mermaid flowchart TD``` 模块分层架构图（严格使用 ASCII 子图 ID 与英文双引号：`subgraph L1[\"层名\"] ... end`，节点标签用英文双引号如 `A1[\"入口层 · main.py\"]`，禁止使用中文弯引号 `“”`、反引号或 `<br>` 未闭合标签）。\n"
+            "- `## 二、启动入口与核心运行链路`\n"
+            "  - 说明入口文件、关键装配步骤与核心请求/任务主链路。\n"
+            "- `## 三、核心模块职责与数据流转`\n"
+            "  - 按业务领域用 Markdown 表格聚合说明，严禁机械堆砌裸文件名清单、`__init__.py` 或大段目录树。\n"
+            "- `## 四、二次开发与扩展修改指南`\n"
+            "  - 按 3-4 个常见扩展场景，明确列出应修改的真实文件及改法（涉及建议新建的示例路径请标注“（新建）”）。\n"
+            "- `## 五、本次体检联动与风险提示`\n"
+            "  - 严格引用原始确定性体检结论（绝不篡改），补充 2-4 条基于源码核实的风险提示。\n\n"
+            "### 格式与事实强约束\n"
+            "1. 专业技术文档风格：禁止使用 Emoji 装饰图标，禁止在文末编造生成器署名或版本号（如 Generated by ...）。\n"
+            "2. 所有真实代码文件路径与行号用反引号包裹（如 `backend/main.py:L1-L40`），且必须真实存在于静态骨架中；未核实细节直接注明“待核查”。\n"
+            "3. 不要把 repo-map.json 写进反引号。\n"
             f"{retry_note}\n\n"
             f"### 确定性体检结论\n- 仓库：{state['repo_url']}\n- 状态：{state['test_status']}（{state['test_message']}）\n\n"
             f"### 静态骨架\n{map_text}\n\n"
@@ -640,21 +863,21 @@ def run_repo_wiki_graph(
         concise_map = _compact_repo_map_prompt(state["repo_map"], max_chars=3200)
         concise_notes = notes_text[:2400]
         concise_prompt = (
-            "请直接输出一份简洁清晰的中文项目架构导读（Markdown 格式，不要输出额外开场白），"
+            f"请直接输出标准中文项目架构导读（以 `# {proj_title} 项目架构导读` 开头，不使用 Emoji，不编造页脚），"
             "严格基于下方仓库骨架与追踪笔记写作，包含以下 5 个二级标题：\n"
-            "## 一、项目定位与核心技术栈\n"
-            "## 二、启动入口与主运行链路\n"
-            "## 三、核心模块职责与数据流转（使用 Markdown 表格）\n"
-            "## 四、二次开发修改指南\n"
-            "## 五、本次体检结论与风险提示\n\n"
-            "约束：所有文件路径用反引号包裹且必须来自下方静态骨架；无法确认的细节写“待核查”。\n"
+            "## 一、项目定位与全景架构\n"
+            "## 二、启动入口与核心运行链路\n"
+            "## 三、核心模块职责与数据流转\n"
+            "## 四、二次开发与扩展修改指南\n"
+            "## 五、本次体检联动与风险提示\n\n"
+            "约束：所有文件路径用反引号包裹且必须来自下方静态骨架；无法确认的细节写“待核查”；严禁提及“上一稿/本次修正”。\n"
             f"{retry_note}\n\n"
             f"仓库：{state['repo_url']} | 体检结论：{state['test_status']}（{state['test_message']}）\n"
             f"静态骨架：\n{concise_map}\n\n"
             f"源码追踪笔记：\n{concise_notes}"
         )
 
-        sys_msg = {"role": "system", "content": "你是严谨的中文技术文档与代码架构导读专家，严格基于真实源码证据写作，零编造。"}
+        sys_msg = {"role": "system", "content": "你是严谨的中文技术文档与代码架构导读专家，严格基于真实源码证据写作，格式标准、零编造、无多余修饰。"}
         usage = dict(state.get("token_usage") or {})
         md = ""
         first_err: Exception | None = None
@@ -686,19 +909,18 @@ def run_repo_wiki_graph(
                     first_err = exc2
 
         try:
-            md = _unwrap_markdown_fence(md)
+            md = _normalize_wiki_markdown(
+                md,
+                repo_url=state["repo_url"],
+                project_name=state.get("project_name") or "",
+                test_status=state.get("test_status") or "",
+                test_message=state.get("test_message") or "",
+                repo_map=state["repo_map"],
+            )
             if not md:
                 if first_err is not None:
                     raise first_err
                 raise LLMError("EMPTY_WIKI", _describe_empty_llm_reason(last_res))
-            # 确保 Wiki 始终包含可渲染的全景思维导图与分层架构图（若模型漏写则自动注入确定性图表）
-            if (state.get("repo_map") or {}).get("total_files", 0) > 0:
-                if "mindmap" not in md:
-                    mm = _build_repo_mindmap(state.get("project_name") or "", state["repo_map"])
-                    md = f"{md}\n\n## 附：项目全景思维导图\n\n{mm}\n"
-                if "flowchart" not in md and "graph " not in md:
-                    fc = _build_repo_flowchart(state.get("project_name") or "", state["repo_map"])
-                    md = f"{md}\n\n## 附：系统分层架构图\n\n{fc}\n"
             return {"wiki_markdown": md, "token_usage": usage, "wiki_status": "ready", "wiki_error": ""}
         except (LLMError, Exception) as exc:  # noqa: BLE001
             err_code = getattr(exc, "code", None) or type(exc).__name__

@@ -5,11 +5,11 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from backend.main import create_app
-from backend.sqlite_store import SQLiteTaskStore
 from backend.storage import ArtifactStore
 from tests.test_api import FakeSandbox
 
@@ -18,6 +18,10 @@ class KnowledgeBridgeLinkageTests(unittest.TestCase):
     def test_bidirectional_linkage_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            # 本测试聚焦 SQLite 双向联动，屏蔽 Chroma 本地持久化句柄以避免污染仓库目录或跨平台文件锁
+            p = patch("backend.main.ChromaIndex", side_effect=RuntimeError("disabled in linkage test"))
+            p.start()
+            self.addCleanup(p.stop)
             app = create_app(
                 database_path=tmp_path / "boxpilot.db",
                 artifact_store=ArtifactStore(tmp_path / "artifacts"),

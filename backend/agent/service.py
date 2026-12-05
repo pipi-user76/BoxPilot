@@ -1280,14 +1280,24 @@ class AgentService:
                 smoke_tail = f"；**已自动完成沙箱静态与冒烟体检**（{smoke_summary}）" if smoke_summary else ""
                 if test_status == "not_run":
                     detail = f"（{test_note}）" if test_note else ""
-                    repo_test_notices.append(
-                        f"**未检测到可运行的测试代码**{detail}：本仓库未执行单元测试{smoke_tail}；代码结构扫描与架构导读已正常生成。"
-                    )
+                    if "重型" in test_note:
+                        repo_test_notices.append(
+                            f"**已自动跳过重型 AI/GPU 依赖**{detail}{smoke_tail}；代码结构扫描与架构导读已正常生成。"
+                        )
+                    else:
+                        repo_test_notices.append(
+                            f"**未检测到可运行的测试代码**{detail}：本仓库未执行单元测试{smoke_tail}；代码结构扫描与架构导读已正常生成。"
+                        )
                 elif test_status == "error":
                     detail = f"（{test_note}）" if test_note else ""
-                    repo_test_notices.append(
-                        f"**测试环境未就绪**{detail}：测试命令未成功启动（不代表代码本身出错）{smoke_tail}，请查看右侧体检报告与日志。"
-                    )
+                    if "超过" in test_note and "超时" in test_note:
+                        repo_test_notices.append(
+                            f"**测试运行超时**{detail}{smoke_tail}，请查看右侧体检报告与 `test.log`。"
+                        )
+                    else:
+                        repo_test_notices.append(
+                            f"**测试环境未就绪**{detail}：测试命令未成功启动（不代表代码本身出错）{smoke_tail}，请查看右侧体检报告与日志。"
+                        )
                 elif test_status == "failed":
                     repo_test_notices.append(
                         f"**仓库测试存在失败用例**{smoke_tail}：请查看右侧体检报告与 `test.log` 定位具体失败项。"

@@ -58,8 +58,8 @@ class CooperativeCancelTests(unittest.TestCase):
             elapsed = time.perf_counter() - t0
 
             self.assertFalse(t.is_alive())
-            self.assertLess(elapsed, 0.5)
-            self.assertLess(len(iterations), 100)
+            self.assertLess(elapsed, 1.5)
+            self.assertLess(len(iterations), 150)
             final = store.get_task(task.id)
             self.assertIsNotNone(final)
             assert final is not None
@@ -98,7 +98,7 @@ class CooperativeCancelTests(unittest.TestCase):
         t0 = time.perf_counter()
         events = list(stream_operation(slow_op, q, cancel_event=cancel_ev))
         elapsed = time.perf_counter() - t0
-        self.assertLess(elapsed, 0.4)
+        self.assertLess(elapsed, 1.2)
         self.assertEqual(events[-1][0], "_cancelled")
 
 

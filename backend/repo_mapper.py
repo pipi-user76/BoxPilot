@@ -572,6 +572,31 @@ _CITATION_RE = re.compile(
     r"`([A-Za-z0-9_.\-/]+\.(?:py|ts|tsx|js|jsx|md|json|toml|yaml|yml|sh|go|rs|java|sql|css|html))(?::L?(\d+)(?:-L?(\d+))?)?`"
 )
 
+# BoxPilot 自身流程产物与占位示例路径不计入“仓库缺失文件”误报
+_INTERNAL_ARTIFACT_NAMES = frozenset({
+    "repo-map.json",
+    "repo-wiki.md",
+    "wiki-citations.json",
+    "check-report.md",
+    "check-report.json",
+    "test.log",
+    "install.log",
+    "clone.log",
+    "smoke-check.json",
+    "article.md",
+    "report.md",
+    "summary.json",
+    "compare.md",
+    "digest.md",
+})
+_PLACEHOLDER_PATH_RE = re.compile(r"(?:^|/|_|-)(?:xxx|example|sample|custom|your|foo|bar|placeholder)(?:_|-|\.)", re.I)
+_NEW_FILE_HINT_RE = re.compile(r"^\s*[（(]?\s*(?:新建|新增|示例|待创建|new)\b", re.I)
+
+
+def _is_ignored_build_path(rel: str) -> bool:
+    parts = [p.lower() for p in rel.split("/") if p]
+    return any(p in {"dist", "build", ".next", ".nuxt", "node_modules", ".venv"} for p in parts[:-1])
+
 
 def verify_wiki_citations(markdown: str, repo_map: dict[str, Any]) -> dict[str, Any]:
     """确定性校验 repo-wiki.md 中全部反引号代码路径与行号是否真实存在于 repo-map.json 中。"""
@@ -584,34 +609,60 @@ def verify_wiki_citations(markdown: str, repo_map: dict[str, Any]) -> dict[str, 
     seen: set[str] = set()
     valid: list[dict[str, Any]] = []
     invalid: list[dict[str, Any]] = []
+    text = markdown or ""
 
-    for m in _CITATION_RE.finditer(markdown or ""):
+    for m in _CITATION_RE.finditer(text):
         raw = m.group(0)
         if raw in seen:
             continue
         seen.add(raw)
         rel = m.group(1).replace("\\", "/").lstrip("./")
+        base_name = rel.rsplit("/", 1)[-1].lower()
         start_s, end_s = m.group(2), m.group(3)
-        if rel not in file_lines:
-            # 容忍仅写文件名且唯一命中
-            suffix_matches = [k for k in file_lines if k.endswith("/" + rel) or k == rel]
-            if len(suffix_matches) == 1:
-                rel = suffix_matches[0]
-            else:
+
+        # 跳过 BoxPilot 内部产物名、构建输出目录、占位符示例及紧跟“（新建）”标注的扩展建议路径
+        if base_name in _INTERNAL_ARTIFACT_NAMES or _is_ignored_build_path(rel):
+            continue
+        if _PLACEHOLDER_PATH_RE.search(rel):
+            continue
+        trailing = text[m.end() : m.end() + 18]
+        if _NEW_FILE_HINT_RE.match(trailing):
+            continue
+
+        matched_paths: list[str]
+        if rel in file_lines:
+            matched_paths = [rel]
+        else:
+            matched_paths = [k for k in file_lines if k.endswith("/" + rel) or k == rel]
+            if not matched_paths:
                 invalid.append({"citation": raw, "path": rel, "reason": "文件在仓库骨架中不存在"})
                 continue
-        total_lines = file_lines[rel]
+
         if start_s:
             start_no = int(start_s)
             end_no = int(end_s) if end_s else start_no
-            if start_no < 1 or end_no < start_no or (total_lines > 0 and start_no > total_lines):
+            if start_no < 1 or end_no < start_no:
                 invalid.append({
                     "citation": raw,
-                    "path": rel,
-                    "reason": f"行号范围越界（文件总行数={total_lines}）",
+                    "path": matched_paths[0],
+                    "reason": f"行号范围非法（L{start_no}-L{end_no}）",
                 })
                 continue
-        valid.append({"citation": raw, "path": rel})
+            ok_path = next(
+                (p for p in matched_paths if file_lines[p] == 0 or start_no <= file_lines[p]),
+                None,
+            )
+            if ok_path is None:
+                max_lines = max(file_lines[p] for p in matched_paths)
+                invalid.append({
+                    "citation": raw,
+                    "path": matched_paths[0],
+                    "reason": f"行号范围越界（文件总行数={max_lines}）",
+                })
+                continue
+            valid.append({"citation": raw, "path": ok_path})
+        else:
+            valid.append({"citation": raw, "path": matched_paths[0]})
 
     return {
         "total_checked": len(valid) + len(invalid),

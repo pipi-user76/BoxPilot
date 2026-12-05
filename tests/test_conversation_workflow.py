@@ -893,20 +893,26 @@ class ConversationWorkflowTests(unittest.TestCase):
             meta = json.loads(proc.stdout.strip())
             self.assertEqual(meta['name'], '')
 
-        # 3. 含重型 AI 依赖时自动熔断跳过安装（不调用 sandbox_install.sh），uv/npm 均含国内镜像源
+        # 3. 纯重型依赖时自动熔断跳过安装（不调用 sandbox_install.sh）；混合依赖时仅剥离重型包并安装其余轻量依赖
         class HeavySandbox:
-            def __init__(self):
+            def __init__(self, deps):
+                self.deps = deps
                 self.cmds: list[str] = []
 
             def write_text_file(self, task_id, rel, content):
                 return {'success': True, 'data': {'path': rel}, 'error': None}
+
+            def read_text_file(self, task_id, rel):
+                if rel == 'install-result.json':
+                    return {'success': True, 'data': {'content': json.dumps({'status': 'ok', 'python': '3.13.6', 'cached': False})}, 'error': None}
+                return {'success': True, 'data': {'content': ''}, 'error': None}
 
             def exec_shell(self, command, task_id, timeout_s=120, check_exit=True):
                 self.cmds.append(command)
                 if 'read_repo.py' in command:
                     return {
                         'success': True,
-                        'data': {'output': json.dumps({'name': '', 'source': 'backend/requirements.txt', 'dependencies': ['fastapi>=0.115', 'docling>=2.145'], 'requires_python': ''}), 'exit_code': 0},
+                        'data': {'output': json.dumps({'name': '', 'source': 'backend/requirements.txt', 'dependencies': self.deps, 'python_dependencies': self.deps, 'requires_python': ''}), 'exit_code': 0},
                         'error': None,
                     }
                 if 'uv python find' in command:
@@ -915,8 +921,9 @@ class ConversationWorkflowTests(unittest.TestCase):
                     return {'success': True, 'data': {'output': 'BOXPILOT_HAS_TESTS', 'exit_code': 0}, 'error': None}
                 return {'success': True, 'data': {'output': 'ok', 'exit_code': 0}, 'error': None}
 
-        hsb = HeavySandbox()
-        tpl = RepoCheckTemplate(hsb)  # type: ignore[arg-type]
+        # 3a. 纯重型 AI 依赖：直接熔断跳过 sandbox_install.sh
+        hsb_only = HeavySandbox(['docling>=2.145', 'torch==2.5.1'])
+        tpl = RepoCheckTemplate(hsb_only)  # type: ignore[arg-type]
         uv_env = tpl._uv_env()
         self.assertIn('UV_INDEX_URL=', uv_env)
         self.assertIn('BOXPILOT_PYPI_INDICES=', uv_env)
@@ -929,14 +936,26 @@ class ConversationWorkflowTests(unittest.TestCase):
             self.assertEqual(ctx.state['install_state'], 'skipped_heavy')
             self.assertEqual(ctx.state['test_status'], 'not_run')
             self.assertIn('docling', out.output)
-            self.assertFalse(any('sandbox_install.sh' in c for c in hsb.cmds))
+            self.assertFalse(any('sandbox_install.sh' in c for c in hsb_only.cmds))
+
+            # 3b. 混合依赖（常规 Web 依赖 + 单个重型包）：仅剔除 docling 后安装其余轻量依赖
+            hsb_mixed = HeavySandbox(['fastapi>=0.115', 'docling>=2.145'])
+            tpl_mixed = RepoCheckTemplate(hsb_mixed)  # type: ignore[arg-type]
+            ctx_m = TaskContext(task_id='t-heavy-mixed', params={'install_deps': True}, artifact_store=ArtifactStore(Path(tmp2)))
+            ctx_m.state['toolchain'] = 'python'
+            ctx_m.state['project_subdir'] = 'backend'
+            out_m = tpl_mixed._prepare_environment(ctx_m)
+            self.assertEqual(ctx_m.state['install_state'], 'installed')
+            self.assertEqual(ctx_m.state['skipped_heavy_deps'], ['docling'])
+            self.assertIn('docling', out_m.output)
+            self.assertTrue(any('BOXPILOT_SKIP_DEPS=docling' in c and 'sandbox_install.sh' in c for c in hsb_mixed.cmds))
 
             # Node 依赖安装注入国内镜像与缓存目录
             ctx_node = TaskContext(task_id='t-node', params={'install_deps': True}, artifact_store=ArtifactStore(Path(tmp2)))
             ctx_node.state['toolchain'] = 'node'
             ctx_node.state['project_subdir'] = 'frontend'
             tpl._install_node_dependencies(ctx_node)
-            self.assertTrue(any('registry.npmmirror.com' in c and '--cache /home/gem/.cache/npm' in c for c in hsb.cmds))
+            self.assertTrue(any('registry.npmmirror.com' in c and '--cache /home/gem/.cache/npm' in c for c in hsb_only.cmds))
 
         # 4. LLMClient 复用长连接池并响应 LLM_TRUST_ENV_PROXY 切换
         cli = LLMClient(base_url='https://example.invalid/v1', api_key='k', model='m')

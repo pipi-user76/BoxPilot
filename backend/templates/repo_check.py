@@ -80,45 +80,108 @@ def classify_clone_failure(raw_message: str) -> tuple[str, str]:
 # 测试命令因缺依赖直接退出时，结论应是“跑不起来”，不能算“测试未通过”。
 _DEPENDENCY_ERROR_MARKERS = ("modulenotfounderror", "no module named", "importerror")
 
-# GB 级重型 AI / GPU / 深度学习依赖：在 2C4G 轻量沙箱中现场下载解压极易超时或 OOM，
-# 自动熔断跳过重装并无缝切换为沙箱静态与冒烟体检 + 架构导读。
+# GB 级重型 AI / GPU / 深度学习依赖：在 2C4G 轻量沙箱中现场下载解压极易超时或 OOM。
+# 仅收录会拉取数百 MB~GB 级二进制/CUDA 轮子的包；纯 Python 轻量包（如 spacy、裸 transformers/diffusers/unstructured）不误杀。
 _HEAVY_ML_PACKAGES = frozenset({
     "torch", "torchvision", "torchaudio", "tensorflow", "tensorflow-gpu",
-    "docling", "vllm", "paddlepaddle", "paddlepaddle-gpu", "diffusers",
-    "transformers", "easyocr", "onnxruntime-gpu", "deepspeed", "bitsandbytes",
+    "docling", "vllm", "paddlepaddle", "paddlepaddle-gpu",
+    "easyocr", "onnxruntime-gpu", "deepspeed", "bitsandbytes",
     "flash-attn", "triton", "cupy", "jax", "jaxlib", "mxnet", "detectron2",
-    "mmdet", "mmcv", "spacy", "sentence-transformers", "unstructured",
+    "mmdet", "mmcv", "sentence-transformers",
 })
+_HEAVY_ML_EXTRAS: dict[str, frozenset[str]] = {
+    "transformers": frozenset({"torch", "tf", "tf-cpu", "flax", "deepspeed", "accelerate", "all"}),
+    "diffusers": frozenset({"torch", "flax", "all"}),
+    "unstructured": frozenset({"local-inference", "all-docs", "pdf", "paddleocr"}),
+}
 _HEAVY_ML_PREFIXES = ("nvidia-", "cuda-", "cudnn-", "cupy-")
+_EXTRA_MARKER_RE = re.compile(r"\bextra\s*==", re.I)
+
+
+def _extract_dep_pkg_and_extras(raw: str) -> tuple[str, set[str], bool]:
+    """解析单条 PEP 508 依赖声明，返回 (标准化包名, extras 集合, 是否为可选 extra 条件依赖)。"""
+    text = str(raw or "").strip()
+    if not text or text.startswith("#") or text.startswith("-"):
+        return "", set(), False
+    spec, sep, marker = text.partition(";")
+    is_optional_extra = bool(sep and _EXTRA_MARKER_RE.search(marker))
+    spec = spec.strip()
+    if not spec:
+        return "", set(), is_optional_extra
+    pkg = re.split(r"[\s\[=<>!~@]", spec, maxsplit=1)[0].strip().lower().replace("_", "-")
+    extras: set[str] = set()
+    m_ext = re.search(r"\[([^\]]+)\]", spec)
+    if m_ext:
+        for item in m_ext.group(1).split(","):
+            norm = item.strip().lower().replace("_", "-")
+            if norm:
+                extras.add(norm)
+    return pkg, extras, is_optional_extra
+
+
+def _is_heavy_ml_dep(pkg: str, extras: set[str]) -> bool:
+    if not pkg:
+        return False
+    if pkg in _HEAVY_ML_PACKAGES or pkg.startswith(_HEAVY_ML_PREFIXES):
+        return True
+    heavy_exts = _HEAVY_ML_EXTRAS.get(pkg)
+    if heavy_exts and (extras & heavy_exts):
+        return True
+    return False
 
 
 def detect_heavy_ml_deps(dependencies: list[str] | tuple[str, ...]) -> list[str]:
-    """从依赖声明中识别会导致 2C4G 轻量沙箱超时的重型 AI/GPU 依赖包名。"""
+    """从依赖声明中识别会导致 2C4G 轻量沙箱超时的重型 AI/GPU 依赖包名（忽略可选 extra 条件项）。"""
     found: list[str] = []
     seen: set[str] = set()
     for raw in dependencies or ():
-        spec = str(raw or "").strip().split(";", 1)[0].strip()
-        if not spec or spec.startswith("#"):
+        pkg, extras, is_optional_extra = _extract_dep_pkg_and_extras(raw)
+        if not pkg or is_optional_extra or pkg in seen:
             continue
-        pkg = re.split(r"[\s\[=<>!~@]", spec, maxsplit=1)[0].strip().lower().replace("_", "-")
-        if not pkg or pkg in seen:
-            continue
-        if pkg in _HEAVY_ML_PACKAGES or pkg.startswith(_HEAVY_ML_PREFIXES):
+        if _is_heavy_ml_dep(pkg, extras):
             seen.add(pkg)
             found.append(pkg)
     return found
 
 
+def partition_heavy_ml_deps(dependencies: list[str] | tuple[str, ...]) -> tuple[list[str], list[str]]:
+    """将依赖列表拆分为 (重型 AI/GPU 包名列表, 其余可安全安装的轻量依赖声明列表)。"""
+    heavy: list[str] = []
+    heavy_seen: set[str] = set()
+    light: list[str] = []
+    for raw in dependencies or ():
+        text = str(raw or "").strip()
+        pkg, extras, is_optional_extra = _extract_dep_pkg_and_extras(text)
+        if not pkg:
+            continue
+        if not is_optional_extra and _is_heavy_ml_dep(pkg, extras):
+            if pkg not in heavy_seen:
+                heavy_seen.add(pkg)
+                heavy.append(pkg)
+        else:
+            light.append(text)
+    return heavy, light
+
+
 # 在沙箱内解析仓库声明：依赖清单和 requires-python，统一输出一行 JSON。
 _REPO_INSPECTOR = r"""import json
+import os
 import re
 import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
 as_lines = len(sys.argv) > 2 and sys.argv[2] == "--lines"
+skip_deps_raw = os.environ.get("BOXPILOT_SKIP_DEPS", "")
+skip_deps = {
+    x.strip().lower().replace("_", "-")
+    for x in re.split(r"[\s,]+", skip_deps_raw)
+    if x.strip()
+}
 requires_python = ""
 dependencies = []
+python_dependencies = []
+python_deps_locked = False
 sources = []
 name = ""
 description = ""
@@ -127,17 +190,24 @@ scripts = {}
 IGNORED = {".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", "docs", ".github"}
 PRIO = ("backend", "server", "api", "app", "src", "python", "frontend", "frontend-src", "web", "client", "ui")
 
+def _dep_pkg_name(raw_spec: str) -> str:
+    spec = str(raw_spec or "").strip().split(";", 1)[0].strip()
+    if not spec or spec.startswith("#") or spec.startswith("-"):
+        return ""
+    return re.split(r"[\s\[=<>!~@]", spec, maxsplit=1)[0].strip().lower().replace("_", "-")
+
 def scan_dir(target: Path, prefix: str):
-    global requires_python, name, description
+    global requires_python, name, description, python_deps_locked
     req = target / "requirements.txt"
     pyp = target / "pyproject.toml"
     pkg = target / "package.json"
+    found_py = []
     if req.is_file():
         sources.append(prefix + "requirements.txt")
         for line in req.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and not line.startswith("-"):
-                dependencies.append(line)
+                found_py.append(line)
     elif pyp.is_file():
         sources.append(prefix + "pyproject.toml")
         text = pyp.read_text(encoding="utf-8", errors="ignore")
@@ -158,7 +228,7 @@ def scan_dir(target: Path, prefix: str):
                 if isinstance(raw_deps, list):
                     for item in raw_deps:
                         if isinstance(item, str) and item.strip():
-                            dependencies.append(item.strip())
+                            found_py.append(item.strip())
                 # 同步纳入测试/开发依赖组（如 pytest、httpx 等），避免仅装运行依赖跑不起测试
                 opt = proj.get("optional-dependencies")
                 if isinstance(opt, dict):
@@ -166,14 +236,14 @@ def scan_dir(target: Path, prefix: str):
                         if isinstance(opt.get(grp), list):
                             for item in opt[grp]:
                                 if isinstance(item, str) and item.strip():
-                                    dependencies.append(item.strip())
+                                    found_py.append(item.strip())
                 dep_groups = data.get("dependency-groups")
                 if isinstance(dep_groups, dict):
                     for grp in ("dev", "test", "tests"):
                         if isinstance(dep_groups.get(grp), list):
                             for item in dep_groups[grp]:
                                 if isinstance(item, str) and item.strip():
-                                    dependencies.append(item.strip())
+                                    found_py.append(item.strip())
                 parsed_ok = True
             tool_poetry = (data.get("tool") or {}).get("poetry") if isinstance(data, dict) else None
             if not parsed_ok and isinstance(tool_poetry, dict):
@@ -188,7 +258,7 @@ def scan_dir(target: Path, prefix: str):
                             if not requires_python and isinstance(v, str):
                                 requires_python = v.strip()
                         else:
-                            dependencies.append(str(k).strip())
+                            found_py.append(str(k).strip())
                 parsed_ok = True
         except Exception:
             parsed_ok = False
@@ -228,7 +298,13 @@ def scan_dir(target: Path, prefix: str):
             # 括号安全匹配：支持 "uvicorn[standard]>=0.30" 中的方括号，不在引号内的 ] 处截断
             m = re.search(r'dependencies\s*=\s*\[((?:[^\]"\']|"[^"]*"|\'[^\']*\')*)\]', clean_text, re.S)
             if m:
-                dependencies.extend(re.findall(r'["\']([^"\']+)["\']', m.group(1)))
+                found_py.extend(re.findall(r'["\']([^"\']+)["\']', m.group(1)))
+    if found_py:
+        dependencies.extend(found_py)
+        # 仅锁定主目标 Python 目录的依赖清单，避免示例/评测等无关子目录触发重型依赖误报
+        if not python_deps_locked:
+            python_dependencies.extend(found_py)
+            python_deps_locked = True
     if not as_lines and pkg.is_file():
         try:
             payload = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
@@ -271,8 +347,13 @@ if not dependencies or not as_lines:
         scan_dir(sub, sub.name + "/")
 
 deduped = list(dict.fromkeys(dependencies))
+py_deduped = list(dict.fromkeys(python_dependencies))
 if as_lines:
-    print("\n".join(deduped))
+    out_lines = [
+        item for item in deduped
+        if not (skip_deps and _dep_pkg_name(item) in skip_deps)
+    ]
+    print("\n".join(out_lines))
 else:
     print(json.dumps({
         "requires_python": requires_python,
@@ -280,6 +361,7 @@ else:
         "name": name,
         "description": description,
         "dependencies": deduped[:60],
+        "python_dependencies": py_deduped[:60],
         "scripts": scripts,
     }))
 """
@@ -298,6 +380,13 @@ from pathlib import Path
 repo_root = Path(sys.argv[1])
 out_file = Path(sys.argv[2])
 venv_ready = len(sys.argv) > 3 and sys.argv[3] == "1"
+skip_mods_raw = sys.argv[4] if len(sys.argv) > 4 else ""
+skip_mods = set()
+for _item in re.split(r"[\s,]+", skip_mods_raw):
+    _norm = _item.strip().lower().replace("-", "_")
+    if _norm:
+        skip_mods.add(_norm)
+        skip_mods.add(_norm.split("_", 1)[0])
 
 IGNORED_DIRS = {
     ".git", "node_modules", ".venv", "venv", "env", "__pycache__",
@@ -434,6 +523,34 @@ for dirpath, dirnames, filenames in os.walk(repo_root):
             except OSError:
                 pass
 
+def _is_type_checking_guard(test_node):
+    if isinstance(test_node, ast.Name) and test_node.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test_node, ast.Attribute) and test_node.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+def _collect_top_level_imports(stmts):
+    # 仅收集模块顶层（非函数内、非 try/except 保护块、非 TYPE_CHECKING 分支）的必需导入，
+    # 避免把延迟导入或独立沙箱环境依赖（如 playwright）误报为缺失包。
+    mods = []
+    for node in stmts:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                m = (alias.name or "").split(".")[0]
+                if m:
+                    mods.append(m)
+        elif isinstance(node, ast.ImportFrom):
+            if getattr(node, "level", 0) == 0 and node.module:
+                m = node.module.split(".")[0]
+                if m:
+                    mods.append(m)
+        elif isinstance(node, ast.If):
+            if not _is_type_checking_guard(node.test):
+                mods.extend(_collect_top_level_imports(node.body))
+            mods.extend(_collect_top_level_imports(node.orelse))
+    return mods
+
 syntax_errors = []
 third_party_imports = []
 seen_imports = set()
@@ -451,20 +568,17 @@ for fpath, rel in python_files:
         continue
     if is_test:
         continue
-    for node in ast.walk(tree):
-        mod_name = ""
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                mod_name = (alias.name or "").split(".")[0]
-                if mod_name and mod_name not in STDLIB and mod_name not in local_roots and mod_name not in seen_imports:
-                    seen_imports.add(mod_name)
-                    third_party_imports.append(mod_name)
-        elif isinstance(node, ast.ImportFrom):
-            if getattr(node, "level", 0) == 0 and node.module:
-                mod_name = node.module.split(".")[0]
-                if mod_name and mod_name not in STDLIB and mod_name not in local_roots and mod_name not in seen_imports:
-                    seen_imports.add(mod_name)
-                    third_party_imports.append(mod_name)
+    for mod_name in _collect_top_level_imports(getattr(tree, "body", [])):
+        norm_mod = mod_name.lower()
+        if (
+            mod_name
+            and mod_name not in STDLIB
+            and mod_name not in local_roots
+            and norm_mod not in skip_mods
+            and mod_name not in seen_imports
+        ):
+            seen_imports.add(mod_name)
+            third_party_imports.append(mod_name)
 
 missing_imports = []
 checked_imports = third_party_imports[:35]
@@ -1274,23 +1388,33 @@ class RepoCheckTemplate:
             )
             return StepOutcome(output=note)
 
-        # 预检 2：识别 GB 级重型 AI/GPU 依赖（如 torch/docling/transformers），防止 2C4G 沙箱下载解压超时或 OOM
-        heavy_deps = detect_heavy_ml_deps(info.get("dependencies") or [])
+        # 预检 2：识别目标 Python 项目的 GB 级重型 AI/GPU 依赖（仅检 python_dependencies，不误杀无关子目录与前端包）。
+        # 若同时存在常规轻量依赖，则仅剥离重型包后安装其余轻量依赖并尝试跑测；全为重型依赖时才整包跳过。
+        py_dep_source = (
+            info.get("python_dependencies")
+            if "python_dependencies" in info
+            else (info.get("dependencies") or [])
+        )
+        heavy_deps, light_deps = partition_heavy_ml_deps(py_dep_source)
         if heavy_deps and not context.params.get("allow_heavy_deps", False):
             listed = "、".join(heavy_deps[:4])
-            note = (
-                f"检测到重型 AI/GPU 依赖（{listed}），在轻量沙箱现场安装极易超时或内存不足，"
-                "已自动跳过依赖安装并转为沙箱静态与冒烟体检"
-            )
-            context.state.update(
-                install_state="skipped_heavy",
-                test_status="not_run",
-                test_command=None,
-                test_exit_code=None,
-                test_output=f"Skipped heavy ML/GPU dependencies: {', '.join(heavy_deps)}",
-                test_note=note,
-            )
-            return StepOutcome(output=note)
+            context.state["skipped_heavy_deps"] = heavy_deps
+            if not light_deps:
+                note = (
+                    f"检测到重型 AI/GPU 依赖（{listed}），在轻量沙箱现场安装极易超时或内存不足，"
+                    "已自动跳过依赖安装并转为沙箱静态与冒烟体检"
+                )
+                context.state.update(
+                    install_state="skipped_heavy",
+                    test_status="not_run",
+                    test_command=None,
+                    test_exit_code=None,
+                    test_output=f"Skipped heavy ML/GPU dependencies: {', '.join(heavy_deps)}",
+                    test_note=note,
+                )
+                return StepOutcome(output=note)
+            # 混合依赖仓库：仅剔除重型包，继续快速安装其余轻量依赖与 pytest，保留可运行测试与导入校验能力
+            return self._install_with_uv(context, requires, skip_deps=heavy_deps)
 
         return self._install_with_uv(context, requires)
 
@@ -1309,8 +1433,14 @@ class RepoCheckTemplate:
         out = str((res.get("data") or {}).get("output") or "")
         return "BOXPILOT_NO_TESTS" not in out
 
-    def _install_with_uv(self, context: TaskContext, requires: str) -> StepOutcome:
-        """上传安装脚本，在任务目录内建 .venv 并安装依赖。"""
+    def _install_with_uv(
+        self,
+        context: TaskContext,
+        requires: str,
+        *,
+        skip_deps: list[str] | None = None,
+    ) -> StepOutcome:
+        """上传安装脚本，在任务目录内建 .venv 并安装依赖（支持按需剥离重型 AI/GPU 包）。"""
         task_id = context.task_id
         for name, content in (
             ("read_repo.py", _REPO_INSPECTOR),
@@ -1321,8 +1451,9 @@ class RepoCheckTemplate:
                 raise StepExecutionError(uploaded["error"]["code"], uploaded["error"]["message"])
 
         repo_target = self._repo_target_dir(context)
+        skip_env = f"BOXPILOT_SKIP_DEPS={shlex.quote(','.join(skip_deps))} " if skip_deps else ""
         command = (
-            f"{self._uv_env()}sh sandbox_install.sh "
+            f"{self._uv_env()}{skip_env}sh sandbox_install.sh "
             f"{shlex.quote(context.state['python_spec'])} {shlex.quote(repo_target)}"
         )
 
@@ -1356,9 +1487,11 @@ class RepoCheckTemplate:
             )
             tooling = self._install_test_tooling(context)
             prefix = "命中沙箱预存依赖环境缓存" if cached else "依赖已安装并缓存到沙箱环境"
+            skip_tail = f"；已跳过重型 AI/GPU 依赖（{'、'.join(skip_deps[:4])}）" if skip_deps else ""
             return StepOutcome(
                 output=(
                     f"{prefix}（Python {payload.get('python') or context.state['python_spec']}）"
+                    + skip_tail
                     + (f"；{tooling}" if tooling else "")
                 )
             )
@@ -1451,12 +1584,12 @@ class RepoCheckTemplate:
                 notes.append("已补装 pytest" if ok else "pytest 未装好，测试可能跑不起来")
             else:
                 notes.append("pytest 已可用")
-        # 仅非共享缓存 venv 才执行 editable 安装；共享缓存运行测试时统一通过 PYTHONPATH=. 导入当前任务源码
+        # 仅非共享缓存软链（! -L .venv）的独占 venv 才执行 editable 安装，彻底杜绝跨任务污染
         if context.state.get("install_state") != "cached":
             repo_target = self._repo_target_dir(context)
             quoted_target = shlex.quote(repo_target)
             editable = self.sandbox.exec_shell(
-                f"{self._uv_env()}if [ -f {quoted_target}/pyproject.toml ] || [ -f {quoted_target}/setup.py ]; then "
+                f"{self._uv_env()}if [ ! -L .venv ] && ([ -f {quoted_target}/pyproject.toml ] || [ -f {quoted_target}/setup.py ]); then "
                 f"uv pip install -q --python .venv/bin/python --no-deps -e {quoted_target}; fi",
                 task_id=context.task_id,
                 timeout_s=90,
@@ -1641,6 +1774,21 @@ class RepoCheckTemplate:
             )
             return StepOutcome(output=note)
         if exit_code != 0 and missing_dependency(test_output):
+            skipped_heavy = context.state.get("skipped_heavy_deps") or []
+            if skipped_heavy:
+                listed = "、".join(skipped_heavy[:4])
+                note = (
+                    f"已自动跳过重型 AI/GPU 依赖（{listed}）并安装其余轻量依赖，"
+                    "但测试用例直接导入了被跳过的重型依赖，已自动转为沙箱静态与冒烟体检"
+                )
+                context.state.update(
+                    test_command=test_command,
+                    test_exit_code=exit_code,
+                    test_output=test_output,
+                    test_status="not_run",
+                    test_note=note,
+                )
+                return StepOutcome(output=note)
             context.state.update(
                 test_command=test_command,
                 test_exit_code=exit_code,
@@ -1649,11 +1797,18 @@ class RepoCheckTemplate:
                 test_note="沙箱环境未安装该仓库的依赖，测试无法运行",
             )
             return StepOutcome(output="沙箱环境未安装该仓库的依赖，测试无法运行")
+        skipped_heavy = context.state.get("skipped_heavy_deps") or []
+        passed_note = (
+            f"已跳过重型 AI/GPU 依赖（{'、'.join(skipped_heavy[:4])}）并安装其余轻量依赖，仓库测试通过"
+            if (exit_code == 0 and skipped_heavy)
+            else context.state.get("test_note", "")
+        )
         context.state.update(
             test_command=test_command,
             test_exit_code=exit_code,
             test_output=test_output,
             test_status="passed" if exit_code == 0 else "failed",
+            test_note=passed_note,
         )
         status_label = "测试通过" if context.state["test_status"] == "passed" else "测试未通过"
         return StepOutcome(output=f"{status_label}，退出码：{exit_code}")
@@ -1731,11 +1886,13 @@ class RepoCheckTemplate:
         out_path = "smoke-check.json"
         venv_ready = context.state.get("install_state") in {"installed", "cached"}
         venv_flag = "1" if venv_ready else "0"
+        skipped_heavy = context.state.get("skipped_heavy_deps") or []
+        skip_arg = shlex.quote(",".join(skipped_heavy)) if skipped_heavy else "''"
         try:
             self.sandbox.write_text_file(context.task_id, script_path, _SANDBOX_SMOKE_SCRIPT)
             py_cmd = (
-                f"[ -x .venv/bin/python ] && .venv/bin/python {script_path} repo {out_path} {venv_flag} "
-                f"|| python3 {script_path} repo {out_path} 0"
+                f"[ -x .venv/bin/python ] && .venv/bin/python {script_path} repo {out_path} {venv_flag} {skip_arg} "
+                f"|| python3 {script_path} repo {out_path} 0 {skip_arg}"
             )
             self.sandbox.exec_shell(
                 py_cmd,
@@ -1863,11 +2020,15 @@ class RepoCheckTemplate:
         requires_python = context.state.get("requires_python") or "未声明"
         parsed = report["log_summary"]
         counts = parsed["counts"]
+        skipped_heavy = context.state.get("skipped_heavy_deps") or []
+        install_display = install_labels.get(install_state, install_state)
+        if skipped_heavy and install_state in {"installed", "cached"}:
+            install_display = f"{install_display}（已跳过重型 AI/GPU 依赖：{'、'.join(skipped_heavy[:4])}）"
         meta_rows = [
             ["仓库地址", context.state["repo_url"]],
             ["项目名称 / 类型", f"{knowledge.name or '未识别'} · {toolchain_labels.get(context.state['toolchain'], context.state['toolchain'])}"],
             ["Python 要求 / 实际", f"{requires_python} / {python_version or '未知'}"],
-            ["依赖准备", install_labels.get(install_state, install_state)],
+            ["依赖准备", install_display],
             ["测试命令 / 退出码", f"`{context.state['test_command'] or '未执行'}` / {context.state['test_exit_code'] if context.state['test_exit_code'] is not None else '无'}"],
         ]
         if smoke_summary:

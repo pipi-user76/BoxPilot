@@ -26,14 +26,24 @@ class _TimedFastLLM:
         self.delay_s = delay_s
         self.lock = threading.Lock()
         self.calls = 0
+        self.active = 0
+        self.peak_active = 0
 
     def available(self) -> bool:
         return True
 
     def chat(self, messages, **_kwargs) -> ChatResult:
-        time.sleep(self.delay_s)
         with self.lock:
-            self.calls += 1
+            self.active += 1
+            if self.active > self.peak_active:
+                self.peak_active = self.active
+        try:
+            time.sleep(self.delay_s)
+            with self.lock:
+                self.calls += 1
+        finally:
+            with self.lock:
+                self.active -= 1
         user_text = str(messages[-1].get("content") or "")
         # 返回与原文匹配的摘录 JSON，验证并发抽取正常落盘
         snippet = user_text.split("原文：", 1)[-1][:20]
@@ -96,10 +106,11 @@ class PerformanceOptimizationsTests(unittest.TestCase):
             t0 = time.perf_counter()
             tpl._compare(ctx)
             elapsed = time.perf_counter() - t0
-            # 4 页各 0.12s：串行需 >=0.48s，4 并发应明显低于 0.42s
+            # 4 并发抽取应出现并行在途调用（peak_active >= 2），避免在 2C4G 容器 CPU 抖动下因绝对墙钟阈值误报
             self.assertEqual(fast.calls, 4)
             self.assertEqual(strong.calls, 1)
-            self.assertLess(elapsed, 0.42)
+            self.assertGreaterEqual(fast.peak_active, 2)
+            self.assertLess(elapsed, 1.5)
 
     def test_repo_check_uv_env_has_persistent_caches(self) -> None:
         tpl = RepoCheckTemplate(FakeSandbox())
